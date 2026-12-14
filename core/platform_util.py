@@ -1,0 +1,389 @@
+"""Cross-platform OS utilities for SBClaude (Windows 10/11 + macOS arm64/x64)."""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import webbrowser
+
+IS_WINDOWS = sys.platform == "win32"
+IS_MACOS = sys.platform == "darwin"
+MACHINE = platform.machine().lower()
+IS_ARM64 = MACHINE in ("arm64", "aarch64")
+
+# Bidirectional Windows TimeZone ID <-> IANA timezone mapping for geo/TZ consistency checks
+IANA_TO_WIN_TZ: dict[str, str] = {
+    "America/New_York": "Eastern Standard Time",
+    "America/Detroit": "Eastern Standard Time",
+    "America/Indiana/Indianapolis": "Eastern Standard Time",
+    "America/Toronto": "Eastern Standard Time",
+    "America/Chicago": "Central Standard Time",
+    "America/Winnipeg": "Central Standard Time",
+    "America/Denver": "Mountain Standard Time",
+    "America/Edmonton": "Mountain Standard Time",
+    "America/Phoenix": "US Mountain Standard Time",
+    "America/Los_Angeles": "Pacific Standard Time",
+    "America/Vancouver": "Pacific Standard Time",
+    "America/Anchorage": "Alaskan Standard Time",
+    "Pacific/Honolulu": "Hawaiian Standard Time",
+    "Europe/London": "GMT Standard Time",
+    "Europe/Berlin": "W. Europe Standard Time",
+    "Europe/Paris": "Romance Standard Time",
+    "Europe/Amsterdam": "W. Europe Standard Time",
+    "Asia/Tokyo": "Tokyo Standard Time",
+    "Asia/Singapore": "Singapore Standard Time",
+    "Asia/Seoul": "Korea Standard Time",
+    "Asia/Taipei": "Taipei Standard Time",
+    "Australia/Sydney": "AUS Eastern Standard Time",
+}
+
+WIN_GEOID_TO_COUNTRY: dict[str, str] = {
+    "244": "US",
+    "39": "CA",
+    "242": "GB",
+    "94": "DE",
+    "84": "FR",
+    "176": "NL",
+    "122": "JP",
+    "215": "SG",
+    "134": "KR",
+    "237": "TW",
+    "12": "AU",
+    "45": "CN",
+    "104": "HK",
+}
+
+RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_REG_NAME = "SBClaudePanel"
+MAC_LAUNCH_AGENT_LABEL = "com.sbclaude.panel"
+
+
+def run_quiet(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 12) -> subprocess.CompletedProcess:
+    """Execute a subprocess without flashing any console window on Windows."""
+    kwargs: dict = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+        "timeout": timeout,
+    }
+    if IS_WINDOWS:
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        kwargs["startupinfo"] = si
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return subprocess.run(cmd, **kwargs)
+
+
+def get_pythonw_exe() -> str:
+    """Return windowless Python executable (pythonw.exe on Windows, sys.executable on macOS)."""
+    if IS_WINDOWS:
+        pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if os.path.isfile(pyw):
+            return pyw
+    return sys.executable
+
+
+def get_local_route_ip() -> str:
+    """Zero-packet lookup of current default outbound interface IP to detect Wi-Fi/NIC switches."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 53))
+        return str(s.getsockname()[0] or "")
+    except OSError:
+        return ""
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def kill_pid_tree(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return True
+    try:
+        if IS_WINDOWS:
+            r = run_quiet(["taskkill", "/F", "/PID", str(int(pid)), "/T"], timeout=6)
+            return r.returncode == 0
+        # macOS / POSIX: terminate child group then PID
+        run_quiet(["pkill", "-TERM", "-P", str(int(pid))], timeout=4)
+        os.kill(int(pid), 9)
+        return True
+    except Exception:
+        return False
+
+
+def get_os_timezone_and_region() -> dict:
+    """Return host OS timezone ID/IANA and region country code."""
+    if IS_WINDOWS:
+        try:
+            tz = run_quiet(["tzutil", "/g"], timeout=5).stdout.strip()
+            geo_id = run_quiet(
+                ["powershell.exe", "-NoProfile", "-Command", "(Get-WinHomeLocation).GeoId"],
+                timeout=5,
+            ).stdout.strip()
+            country = WIN_GEOID_TO_COUNTRY.get(geo_id, "")
+            return {
+                "ok": bool(tz),
+                "platform": "windows",
+                "tz": tz,
+                "geo_id": geo_id,
+                "country": country,
+                "detail": f"Windows 时区={tz} | GeoId={geo_id} ({country or '未知'})",
+            }
+        except Exception as exc:
+            return {"ok": False, "platform": "windows", "tz": "", "geo_id": "", "country": "", "detail": str(exc)}
+
+    if IS_MACOS:
+        try:
+            iana = ""
+            if os.path.islink("/etc/localtime"):
+                target = os.readlink("/etc/localtime")
+                if "zoneinfo/" in target:
+                    iana = target.split("zoneinfo/", 1)[1].strip()
+            locale = run_quiet(["defaults", "read", "-g", "AppleLocale"], timeout=5).stdout.strip()
+            country = ""
+            if "_" in locale:
+                country = locale.split("_", 1)[1].split("@", 1)[0].upper()
+            return {
+                "ok": bool(iana),
+                "platform": "macos",
+                "tz": iana,
+                "geo_id": locale,
+                "country": country,
+                "detail": f"macOS 时区={iana or '未知'} | Locale={locale or '未知'} ({country or '未知'})",
+            }
+        except Exception as exc:
+            return {"ok": False, "platform": "macos", "tz": "", "geo_id": "", "country": "", "detail": str(exc)}
+
+    return {"ok": True, "platform": sys.platform, "tz": "", "geo_id": "", "country": "", "detail": "POSIX"}
+
+
+def compare_os_tz_with_exit_geo(os_info: dict, exit_geo: dict | None) -> dict:
+    """Verify host OS timezone & region match the measured exit IP's actual country & IANA timezone."""
+    if not exit_geo or not exit_geo.get("country"):
+        return {
+            "ok": bool(os_info.get("ok")),
+            "matched": None,
+            "summary": os_info.get("tz") or "待实测出口地理",
+            "detail": os_info.get("detail") or "",
+            "fix_hint": "",
+        }
+
+    exit_cc = str(exit_geo.get("country") or "").upper()
+    exit_iana = str(exit_geo.get("timezone") or "").strip()
+    os_tz = str(os_info.get("tz") or "").strip()
+    os_cc = str(os_info.get("country") or "").upper()
+
+    if exit_geo.get("blocked"):
+        return {
+            "ok": False,
+            "matched": False,
+            "summary": f"出口位于受限地区 ({exit_cc})",
+            "detail": f"出口归属 {exit_geo.get('summary')} 属于受限区域，请更换住宅代理",
+            "fix_hint": "请更换美国/欧洲/日本/新加坡等可用地区住宅代理",
+        }
+
+    if IS_WINDOWS:
+        expected_win_tz = IANA_TO_WIN_TZ.get(exit_iana, "")
+        tz_match = (not expected_win_tz) or (os_tz.lower() == expected_win_tz.lower())
+        cc_match = (not os_cc) or (os_cc == exit_cc)
+        ok = tz_match and cc_match
+        hints: list[str] = []
+        if not tz_match and expected_win_tz:
+            hints.append(f'同步时区: tzutil /s "{expected_win_tz}"')
+        if not cc_match:
+            hints.append(f"将 Windows 国家/地区调整为 {exit_cc}")
+        return {
+            "ok": ok,
+            "matched": ok,
+            "summary": f"{os_tz} ≈ {exit_iana}" if ok else f"时区/区域不匹配 ({os_tz} vs {exit_iana})",
+            "detail": f"系统={os_tz}/{os_cc or os_info.get('geo_id')} | 出口={exit_cc}/{exit_iana} ({exit_geo.get('isp', '')})",
+            "fix_hint": "；".join(hints),
+        }
+
+    tz_match = (not exit_iana) or (os_tz == exit_iana)
+    cc_match = (not os_cc) or (os_cc == exit_cc)
+    ok = tz_match and cc_match
+    fix_hint = "" if ok else f"sudo systemsetup -settimezone {exit_iana}"
+    return {
+        "ok": ok,
+        "matched": ok,
+        "summary": f"{os_tz} == {exit_iana}" if ok else f"时区/区域不匹配 ({os_tz} vs {exit_iana})",
+        "detail": f"系统={os_tz}/{os_cc} | 出口={exit_cc}/{exit_iana}",
+        "fix_hint": fix_hint,
+    }
+
+
+def open_app_window(url: str) -> bool:
+    """Open the control panel in a chromeless standalone app window if Edge/Chrome is installed, else default browser."""
+    if IS_WINDOWS:
+        browser_candidates = [
+            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
+        ]
+        for exe in browser_candidates:
+            if exe and os.path.isfile(exe):
+                try:
+                    subprocess.Popen(
+                        [exe, f"--app={url}", "--window-size=1120,820"],
+                        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+                    )
+                    return True
+                except OSError:
+                    pass
+    elif IS_MACOS:
+        mac_browsers = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ]
+        for exe in mac_browsers:
+            if os.path.isfile(exe):
+                try:
+                    subprocess.Popen([exe, f"--app={url}", "--window-size=1120,820"])
+                    return True
+                except OSError:
+                    pass
+    webbrowser.open(url)
+    return True
+
+
+def find_adspower_exe() -> str:
+    if IS_WINDOWS:
+        candidates = [
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "AdsPower Global", "AdsPower Global.exe"),
+            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "AdsPower Global", "AdsPower Global.exe"),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "AdsPower Global", "AdsPower Global.exe"),
+            r"D:\AdsPower Global\AdsPower Global.exe",
+        ]
+        for p in candidates:
+            if p and os.path.isfile(p):
+                return p
+    elif IS_MACOS:
+        p = "/Applications/AdsPower Global.app"
+        if os.path.exists(p):
+            return p
+    return ""
+
+
+def get_autostart_enabled() -> bool:
+    if IS_WINDOWS:
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ) as k:
+                val, _ = winreg.QueryValueEx(k, RUN_REG_NAME)
+                return bool(str(val or "").strip())
+        except OSError:
+            return False
+    if IS_MACOS:
+        plist = os.path.expanduser(f"~/Library/LaunchAgents/{MAC_LAUNCH_AGENT_LABEL}.plist")
+        return os.path.isfile(plist)
+    return False
+
+
+def set_autostart_enabled(enabled: bool, panel_script: str) -> bool:
+    if IS_WINDOWS:
+        import winreg
+        runner = get_pythonw_exe()
+        cmd = f'"{runner}" "{panel_script}" --no-browser'
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH) as k:
+            if enabled:
+                winreg.SetValueEx(k, RUN_REG_NAME, 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(k, RUN_REG_NAME)
+                except FileNotFoundError:
+                    pass
+        return get_autostart_enabled()
+
+    if IS_MACOS:
+        agents_dir = os.path.expanduser("~/Library/LaunchAgents")
+        plist = os.path.join(agents_dir, f"{MAC_LAUNCH_AGENT_LABEL}.plist")
+        if enabled:
+            os.makedirs(agents_dir, exist_ok=True)
+            body = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{MAC_LAUNCH_AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{sys.executable}</string>
+    <string>{panel_script}</string>
+    <string>--no-browser</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><false/>
+</dict>
+</plist>
+"""
+            with open(plist, "w", encoding="utf-8") as f:
+                f.write(body)
+            run_quiet(["launchctl", "load", plist], timeout=5)
+        else:
+            if os.path.isfile(plist):
+                run_quiet(["launchctl", "unload", plist], timeout=5)
+                backup = plist + ".disabled"
+                shutil.move(plist, backup)
+        return get_autostart_enabled()
+    return False
+
+
+def acquire_os_mutex(tag: str) -> tuple[bool, object | None, str]:
+    """Cross-platform non-blocking OS mutex preventing concurrent template updates."""
+    h = hashlib.sha1(os.path.normcase(os.path.abspath(tag)).encode("utf-8")).hexdigest()[:12]
+    mname = f"Local\\SBClaudeUpgrade_{h}"
+    if IS_WINDOWS:
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.WaitForSingleObject.restype = ctypes.c_uint32
+        k32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = k32.CreateMutexW(None, False, mname)
+        if not handle:
+            return False, None, "无法创建系统升级互斥锁"
+        rc = k32.WaitForSingleObject(handle, 0)
+        if rc in (0, 0x80):
+            return True, handle, mname
+        k32.CloseHandle(handle)
+        return False, None, f"另一个进程正在更新模板 ({mname})"
+
+    import fcntl
+    lock_path = os.path.join("/tmp", f"sbclaude-upgrade-{h}.lock")
+    fp = open(lock_path, "w", encoding="utf-8")
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True, fp, lock_path
+    except BlockingIOError:
+        fp.close()
+        return False, None, f"另一个进程正在更新模板 ({lock_path})"
+
+
+def release_os_mutex(handle: object | None) -> None:
+    if not handle:
+        return
+    if IS_WINDOWS:
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.ReleaseMutex(handle)
+            k32.CloseHandle(handle)
+        except Exception:
+            pass
+    else:
+        try:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)  # type: ignore[union-attr]
+            handle.close()  # type: ignore[union-attr]
+        except Exception:
+            pass

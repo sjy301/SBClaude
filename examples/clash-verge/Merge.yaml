@@ -1,0 +1,6 @@
+# SBClaude - Clash Verge 全局扩展覆写配置（Merge）参考模板
+# 注：仅供参考，需根据自身实际需求来完善。
+
+tcp-concurrent: true
+profile:
+  store-selected: true

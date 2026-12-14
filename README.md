@@ -1,0 +1,113 @@
+# SBClaude — Claude 本地安全网络保护装置（Windows / macOS）
+
+[![Cross-Platform CI](https://github.com/sjy301/SBClaude/actions/workflows/ci.yml/badge.svg)](https://github.com/sjy301/SBClaude/actions/workflows/ci.yml)
+
+> 开箱即用的本地 **Claude Desktop（桌面版）+ 付费 Claude Code CLI** 网络防封、防 IP 泄露与多账号同屏隔离装置。  
+> **单账号直接用，多账号一键扩展；全程无黑框，自带图形保护台与桌面快捷方式，零第三方 Python 依赖。**
+
+> [!IMPORTANT]
+> **免责与使用声明**：本项目**仅提供一种本地网络隔离与防泄露的技术参考方法，不保证 100% 防封号**（账号风控还受支付方式、注册资料、使用行为及平台策略变化影响）。**本工具无法去除本机硬件指纹（显卡/CPU/系统内核等），同一台电脑多开数量过多可能存在账号关联风险**，高价值账号请使用独立虚拟机隔离。**本项目不提供任何代理服务、住宅 IP 或节点，所有住宅 IP、代理节点与订阅均需用户自行合规准备。**  
+> **注册与支付提示**：可用 Proton 邮箱实现注册多个免费账号；**本工具无法保证支付不弹 KYC，目前网页直付除非有实体卡否则大概率触发 KYC，请自行寻找方法嘻嘻。**
+
+---
+
+## 🤖 懒人最推荐：直接让 AI 帮你部署并手把手带你用
+
+如果你电脑上装了 AI 编程助手（Antigravity / Cursor / Claude Code / Codex / Windsurf 等），下载解压本仓库后，把下面这句话直接发给 AI 即可：
+
+```text
+请完整阅读当前目录下的 AI_DEPLOY_GUIDE.md 和 README.md，按照里面的 Phase 0 到 Phase 5 严格执行，帮我在这台电脑上部署 SBClaude，并一步步引导我完成住宅代理配置、指纹浏览器注册、桌面端安全登录和防漏验收。
+```
+
+- 📘 **完整保姆级图文文字说明书**（含指纹浏览器注册、`claude://` 回调接力登录桌面端、付费 CLI 与多号防关联铁律）：[**`docs/USAGE_GUIDE.md`**](docs/USAGE_GUIDE.md)
+- 🤖 **AI 助手专用自动部署与带教手册**：[**`AI_DEPLOY_GUIDE.md`**](AI_DEPLOY_GUIDE.md)
+- 🔀 **Clash Verge 全局分流与防 DNS/WebRTC 泄露参考脚本（可选，仅供参考）**：[**`examples/clash-verge/`**](examples/clash-verge/README.md)
+
+---
+
+## 核心能力一览
+
+- **单号即用 & 多号完全隔离**：支持仅配置 1 个主力号开箱即用，也支持并排开启多个账号槽位（`slot-1`、`slot-2`…）。每个槽位拥有独立本地端口、独立住宅出口 IP（禁止重复绑定）、独立二进制副本、独立 `desktop-data` / `profile` / `APPDATA` / `TEMP` 目录。
+- **双引擎独立代理（不改主 Clash 配置）**：
+  - **独立轻量 Mihomo 模式（推荐）**：每槽位自拉起零 TUN、零控制端口的独立 Mihomo，直接支持 VLESS-Reality、Hysteria2、Trojan、`dialer-proxy` 链式中转以及单行 `IP:端口:用户名:密码`，内置硬拒绝 `downloads.claude.ai`、QUIC UDP 443、Anthropic IPv6 及内网 CIDR。
+  - **内置转发器模式（零额外依赖）**：纯 Python 硬化代理（`request_queue_size=128`、双线程 `SHUT_WR` 半关闭防 SSE 断流、内置 403 拦截更新与私网请求）。
+  - **外部端口模式**：直接对接您自备的 `127.0.0.1:<端口>` 监听。
+- **Fail-Closed 内核级防火墙死锁（Windows）& PF 锚点（macOS）**：
+  - Windows 下采用**数学补集端口锁**：封禁非 `127.0.0.1` 的全部 IPv4、全部 IPv6、全部回环 UDP，以及回环 TCP 的 `1..(Port-1)` 与 `(Port+1)..65535`，仅放行本槽位专属端口，杜绝串号与直连漏网。
+  - 凭据使用系统原生保险库加密落盘（Windows DPAPI / macOS Keychain），`slots.json` 零明文密码。
+- **独立绿色下载官方客户端（Desktop + 付费 Claude Code CLI）**：
+  - 全程经由您的独立住宅代理下载官方发行包，校验 **SHA-1 / SHA-256** 与 **Anthropic 官方数字签名**（Windows Authenticode / macOS `codesign`），绿色解压到 `desktop-template/` 与 `cli-template/`，不污染系统安装目录，不触碰 `Squirrel.exe`。
+  - 付费用户可直接在保护台选择项目目录一键拉起受防火墙死锁、全套 20 项防封环境变量与 `permissions.deny` 红线保护的 **Claude Code CLI** 终端。
+- **面向大众的一键上手体验**：
+  - **零黑框桌面图标**：Windows 通过 `.vbs` + `pythonw` + Edge/Chrome `--app` 独立应用窗口呈现；macOS 自动在 `~/Applications` 生成原生 `.app` 图标。
+  - **环境清理与安全接管**：一键扫描旧 Claude Desktop / CLI / `~/.claude.json` / 未受保护快捷方式，**全部安全归档（永不永久删除）**，并支持将旧桌面/开始菜单快捷方式和 `claude://` 回调接管为受保护入口。
+  - **时区 / 区域一致性检测**：自动比对宿主机 OS 时区/区域与实测出口 IP 所属国家及 IANA 时区，识别受限地区出口并给出同步命令提示。
+  - **实时看门狗 + 11 项自动深度体检 + 严格模式 & 一键安全升级**：监控网卡/Wi-Fi 切换、系统休眠唤醒、代理掉线与出口 IP 漂移，异常瞬间强杀并锁定（Fail-Closed）；每 30 分钟自动执行 11 项防漏深度体检；顶部支持一键切换 **「🔒 严格模式」**（开启后系统时区不一致或存在旧残留也将强制拦截启动）与 **「⬆️ 安全升级」**（自动检测新版 → 代理下载验签 → 停机同步 → 重锁防火墙）。
+  - **一键开关开机静默自启**：支持 Windows `HKCU\...\Run` 与 macOS `~/Library/LaunchAgents` 一键启停。
+
+---
+
+## 架构总览
+
+```mermaid
+flowchart LR
+  User["桌面无黑框图标 / 保护台 (127.0.0.1:18865)"] --> Gate["6 维 Fail-Closed 启动门禁"]
+  Gate --> WD["槽位看门狗 (断网/休眠/漂移即强杀)"]
+  WD --> Proxy["独立代理 (轻量 Mihomo / 内置转发器)<br/>127.0.0.1:18101+ (禁 UDP443/IPv6/自动更新)"]
+  WD --> App["隔离 Claude Desktop<br/>+ 付费 Claude Code CLI"]
+  App -- "Windows 补集防火墙死锁<br/>仅放行专属 127.0.0.1:Port" --> Proxy
+  Proxy --> ResIP["独立住宅出口 IP (按槽位锁死防串号)"]
+```
+
+---
+
+## 快速上手（3 分钟完成）
+
+### 环境要求
+- **Windows 10 / 11** 或 **macOS (Apple Silicon / Intel)**
+- **Python 3.10+**（无需 `pip install` 任何第三方包）
+- 一条纯净、非受限地区的独立住宅代理（Clash YAML 节点或 `IP:端口:用户名:密码` 均可）
+- （可选）若使用「独立轻量 Mihomo 模式」，安装 Clash Verge 或将 `mihomo` 可执行文件放入 `runtime/` 目录即可自动识别；无 Mihomo 也可直接选「内置转发器模式」。
+
+### Windows 启动步骤
+1. 双击根目录下的 **`启动-Claude保护台.vbs`**（全程无黑框，自动弹出独立保护台窗口）。
+2. （可选）双击 **`一键创建桌面快捷方式.bat`**，或在保护台点击 **「🧹 环境清理与快捷方式」→「🖥️ 生成桌面无黑框图标」**，即可在桌面生成：
+   - **`Claude 网络保护台`**
+   - **`Claude 桌面版 (安全防护)`**
+3. 在保护台点击 **「➕ 新建账号槽位」**：
+   - 粘贴住宅代理配置，点击 **「🔍 实测出口」** 自动识别出口公网 IP 与时区，保存初始化。
+4. 点击 **「⬇️ 下载官方桌面模板」**（付费 Claude Code 用户可同时点击 **「⬇️ 下载官方 CLI」**）。
+5. 点击 **「🧱 施加防火墙死锁」**（允许管理员 UAC 弹窗），确认 6 维绿灯后点击 **「🚀 受保护启动桌面端」**（或直接双击桌面图标）即可安全使用！
+
+### macOS 启动步骤
+1. 终端赋权并生成无终端窗口的原生 `.app` 图标：
+   ```bash
+   chmod +x start-macos.command scripts/macos/*.sh
+   bash scripts/macos/create_app_launchers.sh
+   ```
+2. 打开 `~/Applications/` 中的 **`Claude 网络保护台.app`**（或双击 `start-macos.command`），在保护台中完成新建槽位、下载官方 macOS 模板与一键启动。
+3. （可选）如需额外叠加系统级 Packet Filter 规则，可按保护台提示运行：
+   ```bash
+   sudo bash scripts/macos/apply_pf_lock.sh <slot_id> <local_port>
+   ```
+
+---
+
+## 安全登录建议（重要）
+- 首次登录账号时，Claude 会要求通过浏览器完成邮箱或 Google 登录授权。
+- 本工具内置了 **脏浏览器拦截器（`BROWSER` 环境变量）**，防止 Claude 直接拉起您日常暴露真实 IP 的系统浏览器。
+- 请在保护台点击 **「🌐 登录环境 / 复制代理」**，在独立指纹浏览器（如 AdsPower）中绑定当前槽位的 `http://127.0.0.1:<端口>` 完成网页授权，再将浏览器弹出的 `claude://...` 回调链接粘贴回保护台的 **「🔗 投递 claude:// 链接」**（单号模式也可在环境设置中直接绑定系统 `claude://` 到安全入口）。
+
+---
+
+## 坦诚声明与能力边界
+
+1. **宿主机同屏多开的硬件指纹边界**：SBClaude 通过独立出口 IP、独立本地端口、内核补集防火墙死锁、独立二进制副本与独立目录/Cookie 实现了完整的**网络层 + 软件层隔离**，足以覆盖日常单号防封与多号分担额度的绝大多数场景；但在同一台物理宿主机上直接多开桌面端时，底层显卡 WebGL、CPU 核心数、屏幕参数仍属于同一台机器。若您管理极高价值且**绝对不允许任何硬件关联**的账号，建议为高价值账号单独使用虚拟机（VirtualBox / VMware）隔离。
+2. **数据安全承诺 & 一键撤销系统改动**：SBClaude 的清理、模板升级与槽位重置功能**全部采用安全归档（移动至 `*-archive-*` / `backup-shortcuts/`）**，永不静默永久删除用户数据。若以后不再使用，可运行 `scripts/windows/Revert-SystemChanges.ps1`（管理员权限）或 `scripts/macos/revert_system_changes.sh` 一键干净撤回本工具创建的防火墙规则/PF 锚点与开机自启。
+3. **跨平台验证说明**：本项目已在 GitHub Actions 的 **真实 `windows-latest` 与真实 Apple Silicon `macos-latest`** 环境中自动运行全量单元测试与脚本静态语法校验（见顶部 CI 状态徽章）；涉及图形交互（macOS `.app` 双击 / Keychain 弹窗 / UAC 弹窗）欢迎社区实机反馈。
+
+---
+
+## 开源许可
+
+本项目基于 [MIT License](LICENSE) 开源，仅供个人合规网络隔离与隐私保护使用，请遵守 Anthropic 服务条款与当地法律法规。

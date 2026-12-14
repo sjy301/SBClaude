@@ -1,0 +1,400 @@
+"""Generic cross-platform configuration, slot store, and validation for SBClaude."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import sys
+import threading
+import urllib.parse
+import uuid
+
+CORE_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(CORE_DIR)
+SLOTS_DIR = os.path.join(REPO_ROOT, "slots")
+SLOTS_JSON = os.path.join(REPO_ROOT, "slots.json")
+PREFS_JSON = os.path.join(REPO_ROOT, "app_prefs.json")
+GEO_CACHE_FILE = os.path.join(REPO_ROOT, "ip_geo_cache.json")
+DEFAULT_DESKTOP_SOURCE = os.path.join(REPO_ROOT, "desktop-template")
+DEFAULT_CLI_SOURCE = os.path.join(REPO_ROOT, "cli-template")
+RUNTIME_DIR = os.path.join(REPO_ROOT, "runtime")
+ASSETS_DIR = os.path.join(REPO_ROOT, "assets")
+
+sys.path.insert(0, CORE_DIR)
+import platform_util
+import secret_store
+
+BLOCKER_SCRIPT = (
+    os.path.join(REPO_ROOT, "scripts", "windows", "block-dirty-browser.cmd")
+    if platform_util.IS_WINDOWS
+    else os.path.join(REPO_ROOT, "scripts", "macos", "block-dirty-browser.sh")
+)
+WIN_FW_SCRIPT = os.path.join(REPO_ROOT, "scripts", "windows", "Apply-Firewall-Lock.ps1")
+WIN_SHORTCUT_SCRIPT = os.path.join(REPO_ROOT, "scripts", "windows", "Create-Shortcuts.ps1")
+MAC_PF_SCRIPT = os.path.join(REPO_ROOT, "scripts", "macos", "apply_pf_lock.sh")
+MAC_APP_SCRIPT = os.path.join(REPO_ROOT, "scripts", "macos", "create_app_launchers.sh")
+
+PANEL_HOST = "127.0.0.1"
+PANEL_PORT = 18865
+DEFAULT_SLOT_PORT_START = 18101
+
+FORBIDDEN_PORTS = frozenset({53, 1053, 5353, PANEL_PORT})
+BLOCKED_COUNTRIES = frozenset({"CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU"})
+
+SLOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
+SLOT_NAME_RE = re.compile(r"^[\w\u4e00-\u9fff .-]{1,32}$")
+STORE_LOCK = threading.Lock()
+
+
+def is_public_ipv4(ip: str) -> bool:
+    if not isinstance(ip, str):
+        return False
+    try:
+        addr = ipaddress.IPv4Address(ip.strip())
+    except ValueError:
+        return False
+    if (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    ):
+        return False
+    if addr in ipaddress.IPv4Network("100.64.0.0/10"):
+        return False
+    return True
+
+
+def is_valid_ipv4(ip: str) -> bool:
+    try:
+        ipaddress.IPv4Address(ip.strip())
+        return True
+    except ValueError:
+        return False
+
+
+def validate_slot_id(slot_id: str) -> str:
+    sid = str(slot_id or "").strip().lower()
+    if not SLOT_ID_RE.match(sid):
+        raise ValueError("槽位 ID 仅支持 2-24 位小写字母、数字、- 或 _，且须以字母或数字开头")
+    return sid
+
+
+def validate_local_port(port: int) -> int:
+    try:
+        p = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("本地端口必须是 1024-65535 之间的整数") from exc
+    if p < 1024 or p > 65535:
+        raise ValueError("本地端口必须在 1024-65535 之间")
+    if p in FORBIDDEN_PORTS:
+        raise ValueError(f"端口 {p} 为保护台或 DNS 保留端口，请更换其他端口")
+    return p
+
+
+def complement_tcp_port_ranges(allowed_port: int) -> list[str]:
+    p = int(allowed_port)
+    if p < 1 or p > 65535:
+        raise ValueError("端口号超出 1-65535 范围")
+    ranges: list[str] = []
+    if p > 1:
+        ranges.append(f"1-{p - 1}")
+    if p < 65535:
+        ranges.append(f"{p + 1}-65535")
+    return ranges
+
+
+def parse_upstream_proxy(raw: str) -> dict:
+    """Parse 4-part (`IP:PORT:USER:PASS`) or URL (`http://` / `socks5://`) upstream proxy."""
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 1024:
+        raise ValueError("请输入有效的代理地址")
+    text = raw.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("代理地址包含非法控制字符或换行")
+
+    m4 = re.match(r"^(?:(http|socks5h?)://)?(\d+\.\d+\.\d+\.\d+):(\d{1,5}):([^:\s]+):(.+)$", text, re.IGNORECASE)
+    m_at = None if "://" in text else re.match(r"^([^:\s/@]+):([^@\s/]+)@(\d+\.\d+\.\d+\.\d+):(\d{1,5})$", text)
+    if m4:
+        scheme = "socks5" if (m4.group(1) or "").lower().startswith("socks5") else (m4.group(1) or "http").lower()
+        host = m4.group(2)
+        port = int(m4.group(3))
+        username = m4.group(4)
+        password = m4.group(5)
+    elif m_at:
+        scheme = "http"
+        username = m_at.group(1)
+        password = m_at.group(2)
+        host = m_at.group(3)
+        port = int(m_at.group(4))
+    else:
+        if "://" not in text:
+            raise ValueError("请输入 IP:端口:用户名:密码、用户:密码@IP:端口，或 http:// / socks5:// 格式的代理地址")
+        parsed = urllib.parse.urlsplit(text)
+        scheme = (parsed.scheme or "").lower()
+        if scheme == "socks5h":
+            scheme = "socks5"
+        if scheme not in ("http", "socks5"):
+            raise ValueError("仅支持 http://、socks5:// 或 socks5h:// 代理协议")
+        host = parsed.hostname or ""
+        try:
+            port = int(parsed.port or 0)
+        except ValueError as exc:
+            raise ValueError("代理端口无效") from exc
+        username = urllib.parse.unquote(parsed.username or "")
+        password = urllib.parse.unquote(parsed.password or "")
+
+    if not is_valid_ipv4(host):
+        raise ValueError("代理入口仅接受数字 IPv4 地址（避免域名解析泄露）")
+    if host != "127.0.0.1" and not is_public_ipv4(host):
+        raise ValueError("代理入口仅接受 127.0.0.1 或公网 IPv4 地址")
+    if port < 1 or port > 65535:
+        raise ValueError("代理端口超出 1-65535 范围")
+    if host == "127.0.0.1" and port in FORBIDDEN_PORTS:
+        raise ValueError(f"禁止使用保留端口 127.0.0.1:{port}")
+
+    return {
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "username": username,
+        "password": password,
+        "display": f"{scheme}://{host}:{port}" + (" (已认证)" if username else ""),
+    }
+
+
+def slot_paths(slot_id: str, slots_dir: str = SLOTS_DIR) -> dict[str, str]:
+    sid = validate_slot_id(slot_id)
+    root = os.path.join(slots_dir, sid)
+    desktop_dir = os.path.join(root, "desktop")
+    bin_dir = os.path.join(root, "bin")
+    env_dir = os.path.join(root, "env")
+    profile_dir = os.path.join(root, "profile")
+    if platform_util.IS_WINDOWS:
+        exe_name = f"cg-claude-{sid}.exe"
+        exe_path = os.path.join(desktop_dir, exe_name)
+        cli_exe_name = f"cg-claude-cli-{sid}.exe"
+        cli_exe_path = os.path.join(bin_dir, cli_exe_name)
+        launch_cli_script = os.path.join(root, "launch-cli.cmd")
+    else:
+        exe_name = f"cg-claude-{sid}"
+        exe_path = os.path.join(desktop_dir, "Claude.app", "Contents", "MacOS", "Claude")
+        cli_exe_name = f"cg-claude-cli-{sid}"
+        cli_exe_path = os.path.join(bin_dir, cli_exe_name)
+        launch_cli_script = os.path.join(root, "launch-cli.sh")
+    return {
+        "root": root,
+        "desktop_dir": desktop_dir,
+        "exe_name": exe_name,
+        "exe_path": exe_path,
+        "bin_dir": bin_dir,
+        "cli_exe_name": cli_exe_name,
+        "cli_exe_path": cli_exe_path,
+        "launch_cli_script": launch_cli_script,
+        "user_data_dir": os.path.join(root, "desktop-data"),
+        "profile_dir": profile_dir,
+        "settings_path": os.path.join(profile_dir, "settings.json"),
+        "env_dir": env_dir,
+        "appdata_dir": os.path.join(env_dir, "appdata"),
+        "localappdata_dir": os.path.join(env_dir, "localappdata"),
+        "temp_dir": os.path.join(env_dir, "temp"),
+        "lock_state_path": os.path.join(root, "lock_state.json"),
+        "log_path": os.path.join(root, "shield.log"),
+        "history_path": os.path.join(root, "exit_ip_history.json"),
+        "proxy_state_path": os.path.join(root, "proxy_state.json"),
+        "mihomo_dir": os.path.join(root, "mihomo"),
+        "watchdog_state_path": os.path.join(root, "watchdog_state.json"),
+        "stderr_log_path": os.path.join(root, "desktop-stderr.log"),
+    }
+
+
+def load_prefs(path: str = PREFS_JSON) -> dict:
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_prefs(updates: dict, path: str = PREFS_JSON) -> dict:
+    cur = load_prefs(path)
+    cur.update(updates)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{uuid.uuid4().hex[:6]}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cur, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return cur
+
+
+class SlotStore:
+    """Thread-safe atomic JSON store for isolated Claude account slots."""
+
+    def __init__(self, path: str = SLOTS_JSON):
+        self.path = path
+        self._items: list[dict] = []
+        self.reload()
+
+    def reload(self) -> list[dict]:
+        with STORE_LOCK:
+            if not os.path.exists(self.path):
+                self._items = []
+                return []
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, list):
+                raise ValueError("slots.json 格式损坏")
+            self._items = data
+            return list(self._items)
+
+    def list_slots(self) -> list[dict]:
+        self.reload()
+        return [dict(x) for x in self._items]
+
+    def get(self, slot_id: str) -> dict | None:
+        sid = validate_slot_id(slot_id)
+        for item in self.list_slots():
+            if item.get("id") == sid:
+                return item
+        return None
+
+    def get_default_slot(self, prefs_path: str = PREFS_JSON) -> dict | None:
+        slots = self.list_slots()
+        if not slots:
+            return None
+        pref_id = str(load_prefs(prefs_path).get("default_slot_id") or "")
+        for s in slots:
+            if s["id"] == pref_id:
+                return s
+        return slots[0]
+
+    def next_free_port(self) -> int:
+        used = {int(x.get("local_port", 0)) for x in self.list_slots()} | set(FORBIDDEN_PORTS)
+        port = DEFAULT_SLOT_PORT_START
+        while port in used and port < 65000:
+            port += 1
+        return port
+
+    def _commit(self, items: list[dict]) -> None:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        tmp = f"{self.path}.{uuid.uuid4().hex}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+        self._items = items
+
+    def upsert(
+        self,
+        *,
+        slot_id: str,
+        name: str,
+        mode: str,
+        local_port: int,
+        expected_exit_ip: str,
+        upstream_raw: str = "",
+        tz: str = "America/Los_Angeles",
+        lang: str = "en-US",
+        desktop_source: str = DEFAULT_DESKTOP_SOURCE,
+        keep_existing_secret: bool = False,
+    ) -> dict:
+        sid = validate_slot_id(slot_id)
+        clean_name = str(name or "").strip()
+        if not SLOT_NAME_RE.match(clean_name):
+            raise ValueError("槽位名称限 1-32 个中英文、数字、空格或 . - _")
+
+        clean_mode = str(mode or "mihomo").strip().lower()
+        if clean_mode not in ("mihomo", "bridge", "external"):
+            raise ValueError("代理模式仅支持 mihomo、bridge 或 external")
+
+        port = validate_local_port(local_port)
+        exit_ip = str(expected_exit_ip or "").strip()
+        if not is_public_ipv4(exit_ip):
+            raise ValueError("预期出口 IP 必须是公网 IPv4 地址")
+
+        with STORE_LOCK:
+            current = list(self._items)
+            existing = next((x for x in current if x.get("id") == sid), None)
+            others = [x for x in current if x.get("id") != sid]
+
+            if any(x.get("name", "").lower() == clean_name.lower() for x in others):
+                raise ValueError("槽位名称已存在")
+            if any(int(x.get("local_port", 0)) == port for x in others):
+                raise ValueError(f"本地端口 {port} 已被其他槽位占用")
+            if any(x.get("expected_exit_ip") == exit_ip for x in others):
+                raise ValueError(f"出口 IP {exit_ip} 已分配给其他槽位，禁止多号共用同一出口")
+            if existing and existing.get("expected_exit_ip") != exit_ip:
+                raise ValueError("已创建槽位不允许直接改绑出口 IP（防串号），请新建槽位")
+
+            upstream_enc = ""
+            upstream_display = ""
+            if clean_mode == "mihomo":
+                if upstream_raw.strip():
+                    import slot_mihomo
+                    _, names = slot_mihomo.normalize_and_extract_proxy_names(upstream_raw)
+                    upstream_enc = secret_store.encrypt_secret(upstream_raw.strip(), key_hint=f"{sid}:mihomo")
+                    upstream_display = f"mihomo://{len(names)}节点 ({', '.join(names[:2])}{'...' if len(names) > 2 else ''})"
+                elif keep_existing_secret and existing and existing.get("mode") == "mihomo" and existing.get("upstream_enc"):
+                    upstream_enc = existing["upstream_enc"]
+                    upstream_display = existing.get("upstream_display", "")
+                else:
+                    raise ValueError("Mihomo 模式必须粘贴至少 1 条节点配置（YAML 或 IP:端口:用户:密码）")
+            elif clean_mode == "bridge":
+                if upstream_raw.strip():
+                    parsed = parse_upstream_proxy(upstream_raw)
+                    upstream_enc = secret_store.encrypt_secret(json.dumps(parsed, ensure_ascii=False), key_hint=f"{sid}:bridge")
+                    upstream_display = parsed["display"]
+                elif keep_existing_secret and existing and existing.get("mode") == "bridge" and existing.get("upstream_enc"):
+                    upstream_enc = existing["upstream_enc"]
+                    upstream_display = existing.get("upstream_display", "")
+                else:
+                    raise ValueError("内置转发模式必须填写独立住宅代理地址")
+            else:
+                upstream_display = f"external://127.0.0.1:{port}"
+
+            record = {
+                "id": sid,
+                "name": clean_name,
+                "mode": clean_mode,
+                "local_port": port,
+                "expected_exit_ip": exit_ip,
+                "upstream_enc": upstream_enc,
+                "upstream_display": upstream_display,
+                "tz": str(tz or "America/Los_Angeles").strip() or "America/Los_Angeles",
+                "lang": str(lang or "en-US").strip() or "en-US",
+                "desktop_source": str(desktop_source or DEFAULT_DESKTOP_SOURCE).strip(),
+            }
+            new_items = [record if x.get("id") == sid else x for x in current] if existing else [*current, record]
+            self._commit(new_items)
+            return dict(record)
+
+    def decrypt_upstream(self, slot: dict):
+        mode = slot.get("mode")
+        if mode == "external":
+            return None
+        enc = slot.get("upstream_enc") or ""
+        if not enc:
+            raise ValueError("槽位缺少加密的上游代理配置")
+        plain = secret_store.decrypt_secret(enc)
+        if mode == "mihomo":
+            return plain
+        if mode == "bridge":
+            return json.loads(plain)
+        raise ValueError(f"不支持的槽位代理模式: {mode}")
+
+    def remove(self, slot_id: str) -> bool:
+        """Remove slot entry from slots.json ONLY (never deletes slot directory on disk)."""
+        sid = validate_slot_id(slot_id)
+        with STORE_LOCK:
+            new_items = [x for x in self._items if x.get("id") != sid]
+            if len(new_items) == len(self._items):
+                return False
+            self._commit(new_items)
+            return True

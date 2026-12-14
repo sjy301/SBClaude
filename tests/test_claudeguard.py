@@ -1,0 +1,850 @@
+"""Comprehensive unit & integration test suite for SBClaude (public GitHub edition).
+
+Runs completely isolated inside temporary directories — never touches host firewall,
+host Desktop shortcuts, host Startup registry, or any personal directories.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+import re
+import socket
+import socketserver
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+import zipfile
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CORE_DIR = os.path.join(REPO_ROOT, "core")
+sys.path.insert(0, CORE_DIR)
+
+import config
+import env_cleaner
+import panel_server
+import platform_util
+import secret_store
+import slot_audit
+import slot_guard
+import slot_mihomo
+from slot_proxy import SlotProxyServer
+import slot_watchdog
+import template_downloader
+
+
+class _MockHttpProxy(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, expected_user: str = "", expected_pass: str = ""):
+        self.expected_auth = (
+            "Basic " + base64.b64encode(f"{expected_user}:{expected_pass}".encode()).decode()
+            if expected_user
+            else ""
+        )
+        super().__init__(("127.0.0.1", 0), self._make_handler())
+
+    @property
+    def port(self) -> int:
+        return int(self.server_address[1])
+
+    def _make_handler(self):
+        srv_ref = self
+
+        class _H(socketserver.BaseRequestHandler):
+            def handle(self):
+                req = self.request
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = req.recv(4096)
+                    if not chunk:
+                        return
+                    data += chunk
+                hdr, rest = data.split(b"\r\n\r\n", 1)
+                lines = hdr.decode("latin-1").split("\r\n")
+                if srv_ref.expected_auth:
+                    auth_ok = any(
+                        ln.lower().startswith("proxy-authorization:") and srv_ref.expected_auth in ln
+                        for ln in lines[1:]
+                    )
+                    if not auth_ok:
+                        req.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\n\r\n")
+                        return
+                method, target, ver = lines[0].split(" ", 2)
+                if method == "CONNECT":
+                    h, p = target.rsplit(":", 1)
+                    up = socket.create_connection((h, int(p)), timeout=5)
+                    req.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    if rest:
+                        up.sendall(rest)
+                    self._pipe(req, up)
+                else:
+                    u = urllib.parse.urlsplit(target)
+                    h, p = u.hostname or "127.0.0.1", u.port or 80
+                    rel = (u.path or "/") + (f"?{u.query}" if u.query else "")
+                    up = socket.create_connection((h, p), timeout=5)
+                    out = [f"{method} {rel} {ver}"] + [ln for ln in lines[1:] if not ln.lower().startswith("proxy-")]
+                    up.sendall(("\r\n".join(out) + "\r\n\r\n").encode("latin-1") + rest)
+                    self._pipe(req, up)
+
+            @staticmethod
+            def _pipe(a: socket.socket, b: socket.socket):
+                def _cp(src, dst):
+                    try:
+                        while True:
+                            buf = src.recv(16384)
+                            if not buf:
+                                break
+                            dst.sendall(buf)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            dst.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+
+                t = threading.Thread(target=_cp, args=(a, b), daemon=True)
+                t.start()
+                _cp(b, a)
+                t.join(timeout=2)
+                b.close()
+
+        return _H
+
+
+class _MockSocks5Proxy(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, expected_user: str, expected_pass: str):
+        self.expected_user = expected_user
+        self.expected_pass = expected_pass
+        self.seen_atyp: list[int] = []
+        super().__init__(("127.0.0.1", 0), self._make_handler())
+
+    @property
+    def port(self) -> int:
+        return int(self.server_address[1])
+
+    def _make_handler(self):
+        srv_ref = self
+
+        class _H(socketserver.BaseRequestHandler):
+            def handle(self):
+                s = self.request
+                hdr = s.recv(2)
+                nmethods = hdr[1]
+                s.recv(nmethods)
+                s.sendall(b"\x05\x02")
+                _ver = s.recv(1)
+                ulen = s.recv(1)[0]
+                user = s.recv(ulen).decode()
+                plen = s.recv(1)[0]
+                pwd = s.recv(plen).decode()
+                if user != srv_ref.expected_user or pwd != srv_ref.expected_pass:
+                    s.sendall(b"\x01\x01")
+                    return
+                s.sendall(b"\x01\x00")
+                req = s.recv(4)
+                atyp = req[3]
+                srv_ref.seen_atyp.append(atyp)
+                if atyp == 1:
+                    host = socket.inet_ntoa(s.recv(4))
+                elif atyp == 3:
+                    ln = s.recv(1)[0]
+                    host = s.recv(ln).decode()
+                else:
+                    return
+                port = struct.unpack("!H", s.recv(2))[0]
+                up = socket.create_connection(("127.0.0.1" if host == "localhost" else host, port), timeout=5)
+                s.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+
+                def _cp(src, dst):
+                    try:
+                        while True:
+                            buf = src.recv(16384)
+                            if not buf:
+                                break
+                            dst.sendall(buf)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            dst.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+
+                t = threading.Thread(target=_cp, args=(s, up), daemon=True)
+                t.start()
+                _cp(up, s)
+                t.join(timeout=2)
+                up.close()
+
+        return _H
+
+
+class TestSBClaude(unittest.TestCase):
+    def test_config_store_and_dpapi_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sjson = os.path.join(tmp, "slots.json")
+            pjson = os.path.join(tmp, "prefs.json")
+            store = config.SlotStore(sjson)
+
+            # Secret roundtrip (on Windows DPAPI always works; on headless macOS CI Keychain may be locked)
+            use_mock_vault = False
+            if platform_util.IS_WINDOWS:
+                enc = secret_store.encrypt_secret("secret-pass-123", "unit-test")
+                self.assertTrue(enc.startswith("dpapi:"))
+                self.assertEqual(secret_store.decrypt_secret(enc), "secret-pass-123")
+            elif platform_util.IS_MACOS:
+                try:
+                    enc = secret_store.encrypt_secret("secret-pass-123", "unit-test")
+                    self.assertTrue(enc.startswith("keychain:"))
+                    self.assertEqual(secret_store.decrypt_secret(enc), "secret-pass-123")
+                except RuntimeError:
+                    use_mock_vault = True
+
+            orig_enc, orig_dec = secret_store.encrypt_secret, secret_store.decrypt_secret
+            if use_mock_vault:
+                mem_vault: dict[str, str] = {}
+                secret_store.encrypt_secret = lambda s, key_hint="default": (mem_vault.__setitem__(key_hint, s) or f"mock:{key_hint}")
+                secret_store.decrypt_secret = lambda p: mem_vault[p.split(":", 1)[1]]
+
+            try:
+                rec1 = store.upsert(
+                    slot_id="slot-1",
+                    name="Primary Account",
+                    mode="bridge",
+                    local_port=18101,
+                    expected_exit_ip="8.8.4.4",
+                    upstream_raw="1.2.3.4:12345:alice:pass123",
+                )
+                self.assertEqual(rec1["id"], "slot-1")
+                dec = store.decrypt_upstream(rec1)
+                self.assertEqual(dec["username"], "alice")
+                self.assertEqual(dec["password"], "pass123")
+
+                # Collision rejections: same port, same exit IP, forbidden port, mutating exit IP
+                with self.assertRaises(ValueError):
+                    store.upsert(slot_id="slot-2", name="S2", mode="external", local_port=18101, expected_exit_ip="9.9.9.9")
+                with self.assertRaises(ValueError):
+                    store.upsert(slot_id="slot-2", name="S2", mode="external", local_port=18102, expected_exit_ip="8.8.4.4")
+                with self.assertRaises(ValueError):
+                    store.upsert(slot_id="slot-2", name="S2", mode="external", local_port=config.PANEL_PORT, expected_exit_ip="9.9.9.9")
+                with self.assertRaises(ValueError):
+                    store.upsert(slot_id="slot-1", name="Primary Account", mode="bridge", local_port=18101, expected_exit_ip="1.1.1.1", keep_existing_secret=True)
+
+                # Default slot pref
+                rec2 = store.upsert(slot_id="slot-2", name="Second", mode="external", local_port=18102, expected_exit_ip="9.9.9.9")
+                config.save_prefs({"default_slot_id": rec2["id"]}, path=pjson)
+                self.assertEqual(store.get_default_slot(prefs_path=pjson)["id"], "slot-2")
+
+                # Remove only removes JSON record
+                self.assertTrue(store.remove("slot-2"))
+                self.assertIsNone(store.get("slot-2"))
+            finally:
+                secret_store.encrypt_secret, secret_store.decrypt_secret = orig_enc, orig_dec
+
+            # Vendor proxy shorthand formats: socks5h:// and user:pass@IP:PORT
+            p_s5h = config.parse_upstream_proxy("socks5h://alice:pw@1.2.3.4:1080")
+            self.assertEqual((p_s5h["scheme"], p_s5h["host"], p_s5h["port"]), ("socks5", "1.2.3.4", 1080))
+            p_at = config.parse_upstream_proxy("bob:sec@1.2.3.5:8080")
+            self.assertEqual((p_at["scheme"], p_at["host"], p_at["port"], p_at["username"]), ("http", "1.2.3.5", 8080, "bob"))
+
+    def test_hardened_slot_proxy_http_socks5_and_blocking(self):
+        self.assertGreaterEqual(SlotProxyServer.request_queue_size, 128)
+
+        # Simple backend HTTP server
+        class _Echo(BaseHTTPRequestHandler):
+            def log_message(self, *a): return
+            def do_GET(self):
+                body = b"198.51.100.77"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        backend = ThreadingHTTPServer(("127.0.0.1", 0), _Echo)
+        bport = backend.server_address[1]
+        threading.Thread(target=backend.serve_forever, daemon=True).start()
+
+        mock_http = _MockHttpProxy("u1", "p1")
+        threading.Thread(target=mock_http.serve_forever, daemon=True).start()
+
+        mock_s5 = _MockSocks5Proxy("s5u", "s5p")
+        threading.Thread(target=mock_s5.serve_forever, daemon=True).start()
+
+        # 1) HTTP upstream proxy + blocking checks
+        up_http = config.parse_upstream_proxy(f"http://u1:p1@127.0.0.1:{mock_http.port}")
+        br_block = SlotProxyServer(0, up_http, allow_loopback_targets=False, allow_downloads_claude=False)
+        threading.Thread(target=br_block.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        try:
+            # downloads.claude.ai must be 403 blocked
+            c = http.client.HTTPConnection("127.0.0.1", br_block.bound_port, timeout=5)
+            c.request("GET", "http://downloads.claude.ai/releases/RELEASES", headers={"Host": "downloads.claude.ai"})
+            r = c.getresponse()
+            self.assertEqual(r.status, 403)
+            self.assertIn("BlockedDomain", r.getheader("X-SBClaude-Blocked") or "")
+            c.close()
+
+            # Private IP must be 403 blocked
+            c2 = http.client.HTTPConnection("127.0.0.1", br_block.bound_port, timeout=5)
+            c2.request("GET", "http://192.168.1.1/", headers={"Host": "192.168.1.1"})
+            self.assertEqual(c2.getresponse().status, 403)
+            c2.close()
+        finally:
+            br_block.shutdown_and_sever()
+
+        # 2) SOCKS5 upstream with remote DNS ATYP=3 (localhost domain)
+        up_s5 = config.parse_upstream_proxy(f"socks5://s5u:s5p@127.0.0.1:{mock_s5.port}")
+        br_s5 = SlotProxyServer(0, up_s5, allow_loopback_targets=True)
+        threading.Thread(target=br_s5.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        try:
+            c3 = http.client.HTTPConnection("127.0.0.1", br_s5.bound_port, timeout=5)
+            c3.request("GET", f"http://localhost:{bport}/ip", headers={"Host": f"localhost:{bport}"})
+            resp = c3.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.read().decode().strip(), "198.51.100.77")
+            self.assertIn(3, mock_s5.seen_atyp)  # Remote DNS ATYP=3 verified
+            c3.close()
+        finally:
+            br_s5.shutdown_and_sever()
+            mock_s5.shutdown()
+            mock_s5.server_close()
+            mock_http.shutdown()
+            mock_http.server_close()
+            backend.shutdown()
+            backend.server_close()
+
+    def test_mihomo_yaml_dialer_proxy_shorthand_and_syntax(self):
+        # 1) Single-line 4-part shorthand auto-converts
+        yml_1, names_1 = slot_mihomo.build_mihomo_config_yaml(18111, "1.2.3.4:1080:bob:sec")
+        self.assertEqual(names_1, ["Slot-Node"])
+        self.assertIn("DOMAIN-SUFFIX,downloads.claude.ai,REJECT", yml_1)
+        self.assertIn("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT", yml_1)
+        self.assertIn("IP-CIDR6,2607:6bc0::/48,REJECT,no-resolve", yml_1)
+        self.assertIn("enable: false", yml_1)
+
+        # 2) Multi-node with dialer-proxy excludes relay hop from SLOT-PROXY
+        chain_yaml = """
+- {name: Relay-Hop, type: socks5, server: 1.2.3.4, port: 1080, username: r, password: p}
+- {name: US-Landing, type: socks5, server: 1.2.3.5, port: 1080, username: u, password: p, dialer-proxy: Relay-Hop}
+"""
+        yml_2, names_2 = slot_mihomo.build_mihomo_config_yaml(18112, chain_yaml)
+        self.assertEqual(names_2, ["US-Landing"])
+        self.assertNotIn('- "Relay-Hop"', yml_2)
+        self.assertIn('- "US-Landing"', yml_2)
+
+        # 3) Nested braces before name: & trailing proxy-groups:/rules: cleanly handled
+        nested_yaml = """proxies:
+  - {reality-opts: {public-key: abc123, short-id: 01}, name: "US-Reality-01", type: vless, server: 1.2.3.4, port: 443}
+proxy-groups:
+  - name: IGNORED
+rules:
+  - MATCH,IGNORED
+"""
+        blk_n, names_n = slot_mihomo.normalize_and_extract_proxy_names(nested_yaml)
+        self.assertEqual(names_n, ["US-Reality-01"])
+        self.assertNotIn("proxy-groups:", blk_n)
+
+        # 4) Forbidden top-level keys rejected
+        with self.assertRaises(ValueError):
+            slot_mihomo.normalize_and_extract_proxy_names("tun:\n  enable: true\n- {name: X, type: http, server: 1.1.1.1, port: 80}")
+
+        # 4) If real mihomo binary exists on host, run -t syntax verification in temp dir
+        src_mh = slot_mihomo.find_source_mihomo()
+        if src_mh:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                cfg_p = os.path.join(tmp, "test.yaml")
+                with open(cfg_p, "w", encoding="utf-8") as f:
+                    f.write(yml_2)
+                ok, out = slot_mihomo.test_mihomo_config_syntax(cfg_p, tmp, mihomo_exe=src_mh)
+                self.assertTrue(ok, f"mihomo -t failed: {out}")
+
+    def test_env_cleaner_scan_and_safe_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = os.path.join(tmp, "home")
+            fake_local = os.path.join(tmp, "local")
+            fake_roam = os.path.join(tmp, "roaming")
+            os.makedirs(os.path.join(fake_home, ".claude", "skills"), exist_ok=True)
+            os.makedirs(os.path.join(fake_roam, "Claude"), exist_ok=True)
+            with open(os.path.join(fake_home, ".claude.json"), "w", encoding="utf-8") as f:
+                f.write('{"oauthAccount": "old"}')
+            with open(os.path.join(fake_home, ".claude", "history.jsonl"), "w", encoding="utf-8") as f:
+                f.write('{"prompt":"old"}\n')
+
+            scan = env_cleaner.scan_legacy_residue(
+                home_dir=fake_home,
+                local_appdata=fake_local,
+                roaming_appdata=fake_roam,
+                check_system=False,
+            )
+            self.assertFalse(scan["clean_files"])
+            found_paths = [it["path"] for it in scan["items"]]
+            self.assertIn(os.path.join(fake_home, ".claude.json"), found_paths)
+            self.assertIn(os.path.join(fake_home, ".claude"), found_paths)
+            if platform_util.IS_WINDOWS:
+                self.assertIn(os.path.join(fake_roam, "Claude"), found_paths)
+
+            arch = env_cleaner.archive_legacy_residue(found_paths, archive_parent=tmp)
+            self.assertTrue(arch["ok"])
+            self.assertTrue(os.path.isdir(arch["archive_dir"]))
+            self.assertFalse(os.path.exists(os.path.join(fake_home, ".claude.json")))
+
+            # Clean ~/.claude (only skills + settings.json) should NOT trigger residue
+            os.makedirs(os.path.join(fake_home, ".claude", "skills"), exist_ok=True)
+            with open(os.path.join(fake_home, ".claude", "settings.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+            scan2 = env_cleaner.scan_legacy_residue(
+                home_dir=fake_home, local_appdata=fake_local, roaming_appdata=fake_roam, check_system=False
+            )
+            self.assertTrue(scan2["clean_files"])
+
+            # Verify unshielded global claude on PATH is detected while slot bin/ is excluded
+            fake_global = os.path.join(tmp, "global-bin")
+            os.makedirs(fake_global, exist_ok=True)
+            g_name = "claude.cmd" if platform_util.IS_WINDOWS else "claude"
+            g_bin = os.path.join(fake_global, g_name)
+            with open(g_bin, "w", encoding="utf-8") as f:
+                f.write("@echo off\n" if platform_util.IS_WINDOWS else "#!/bin/sh\n")
+            if not platform_util.IS_WINDOWS:
+                os.chmod(g_bin, 0o755)
+            orig_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = fake_global + os.pathsep + orig_path
+            try:
+                hits = env_cleaner._find_unshielded_global_claude_bins(slots_root=os.path.join(tmp, "slots"))
+                self.assertTrue(any(os.path.normcase(p) == os.path.normcase(g_bin) for p in hits))
+            finally:
+                os.environ["PATH"] = orig_path
+
+    def test_os_tz_vs_exit_geo_consistency(self):
+        us_geo = {"ok": True, "blocked": False, "country": "US", "timezone": "America/Los_Angeles", "isp": "AT&T"}
+        cn_geo = {"ok": False, "blocked": True, "country": "CN", "timezone": "Asia/Shanghai", "summary": "CN"}
+
+        if platform_util.IS_WINDOWS:
+            os_match = {"ok": True, "tz": "Pacific Standard Time", "country": "US", "geo_id": "244", "detail": ""}
+            os_mismatch = {"ok": True, "tz": "China Standard Time", "country": "CN", "geo_id": "45", "detail": ""}
+            r_ok = platform_util.compare_os_tz_with_exit_geo(os_match, us_geo)
+            self.assertTrue(r_ok["ok"])
+            r_bad = platform_util.compare_os_tz_with_exit_geo(os_mismatch, us_geo)
+            self.assertFalse(r_bad["ok"])
+            self.assertIn("Pacific Standard Time", r_bad["fix_hint"])
+            r_blk = platform_util.compare_os_tz_with_exit_geo(os_match, cn_geo)
+            self.assertFalse(r_blk["ok"])
+        else:
+            os_match = {"ok": True, "tz": "America/Los_Angeles", "country": "US", "geo_id": "en_US", "detail": ""}
+            os_mismatch = {"ok": True, "tz": "Asia/Shanghai", "country": "CN", "geo_id": "zh_CN", "detail": ""}
+            self.assertTrue(platform_util.compare_os_tz_with_exit_geo(os_match, us_geo)["ok"])
+            r_bad = platform_util.compare_os_tz_with_exit_geo(os_mismatch, us_geo)
+            self.assertFalse(r_bad["ok"])
+            self.assertIn("America/Los_Angeles", r_bad["fix_hint"])
+            self.assertFalse(platform_util.compare_os_tz_with_exit_geo(os_match, cn_geo)["ok"])
+
+    def test_slot_guard_fw_validation_dual_probe_settings_cli_reset(self):
+        # 1) Full-attribute firewall field validation (including Windows 127.0.0.0/255.0.0.0 normalization)
+        self.assertTrue(slot_guard.validate_fw_rule_fields("PublicIPv4", "Any", "Any", "0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255", 18101))
+        self.assertTrue(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 18101))
+        self.assertTrue(slot_guard.validate_fw_rule_fields("LoopbackUDP", "UDP", "Any", "127.0.0.0/255.0.0.0", 18101))
+        self.assertTrue(slot_guard.validate_fw_rule_fields("LoopbackOtherPorts", "TCP", "1-18100,18102-65535", "127.0.0.0/255.0.0.0", 18101))
+        self.assertFalse(slot_guard.validate_fw_rule_fields("LoopbackOtherPorts", "TCP", "1-18101,18103-65535", "127.0.0.0/255.0.0.0", 18101))
+
+        # 2) Dual-probe fallback when primary probe fails
+        class _ProbeSrv(BaseHTTPRequestHandler):
+            def log_message(self, *a): return
+            def do_GET(self):
+                if self.path == "/fail":
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                body = b"8.8.8.8"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        psrv = ThreadingHTTPServer(("127.0.0.1", 0), _ProbeSrv)
+        pport = psrv.server_address[1]
+        threading.Thread(target=psrv.serve_forever, daemon=True).start()
+        mh = _MockHttpProxy()
+        threading.Thread(target=mh.serve_forever, daemon=True).start()
+        try:
+            res = slot_guard.probe_exit_ip_via_local_port(
+                mh.port,
+                probe_urls=(f"http://127.0.0.1:{pport}/fail", f"http://127.0.0.1:{pport}/fail"),
+                fallback_ipv4_url=f"http://127.0.0.1:{pport}/fallback",
+                fallback_dual_url=f"http://127.0.0.1:{pport}/fallback2",
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["fallback"])
+            self.assertEqual(res["ip"], "8.8.8.8")
+        finally:
+            mh.shutdown()
+            mh.server_close()
+            psrv.shutdown()
+            psrv.server_close()
+
+        # 3) Provisioning, settings self-heal, read-only claude-code blocker, CLI sync, archive_reset
+        with tempfile.TemporaryDirectory() as tmp:
+            slots_dir = os.path.join(tmp, "slots")
+            cli_tpl = os.path.join(tmp, "cli-tpl")
+            os.makedirs(cli_tpl, exist_ok=True)
+            cli_name = "claude-cli-core.exe" if platform_util.IS_WINDOWS else "claude-cli-core"
+            with open(os.path.join(cli_tpl, cli_name), "wb") as f:
+                f.write(b"MZ-fake-cli")
+
+            slot = {"id": "slot-1", "name": "T1", "mode": "external", "local_port": 18105, "expected_exit_ip": "8.8.8.8", "tz": "America/New_York"}
+            slot_guard.provision_slot_files(slot, slots_dir=slots_dir)
+            paths = config.slot_paths("slot-1", slots_dir)
+            self.assertTrue(os.path.isfile(os.path.join(paths["user_data_dir"], "claude-code")))
+
+            with open(paths["settings_path"], "r", encoding="utf-8") as f:
+                st = json.load(f)
+            self.assertEqual(st["env"]["DISABLE_TELEMETRY"], "1")
+            self.assertIn("Bash(*NetFirewallRule*)", st["permissions"]["deny"])
+
+            cli_res = slot_guard.provision_slot_cli(slot, slots_dir=slots_dir, cli_source_dir=cli_tpl)
+            self.assertTrue(os.path.isfile(cli_res["cli_exe_path"]))
+            self.assertTrue(os.path.isfile(cli_res["launch_cli_script"]))
+            shim_file = os.path.join(paths["bin_dir"], "claude.cmd" if platform_util.IS_WINDOWS else "claude")
+            self.assertTrue(os.path.isfile(shim_file))
+            proc_env = slot_watchdog.build_slot_process_env(slot, slots_dir=slots_dir)
+            self.assertTrue(proc_env["PATH"].startswith(paths["bin_dir"] + os.pathsep))
+            self.assertEqual(proc_env["npm_config_https_proxy"], "http://127.0.0.1:18105")
+            self.assertEqual(proc_env["GLOBAL_AGENT_HTTPS_PROXY"], "http://127.0.0.1:18105")
+            win_cmd = slot_watchdog.build_windows_cli_cmd(slot, cli_res["cli_exe_path"])
+            self.assertNotIn(">", win_cmd)
+            self.assertNotIn("<", win_cmd)
+
+            # Simulate logged-in state & verify archive_reset_slot moves profile credentials while keeping settings.json
+            with open(os.path.join(paths["profile_dir"], ".claude.json"), "w", encoding="utf-8") as f:
+                f.write('{"logged":true}')
+            with open(os.path.join(paths["profile_dir"], ".credentials.json"), "w", encoding="utf-8") as f:
+                f.write('{"tok":"x"}')
+            self.assertTrue(slot_guard.detect_slot_logged_in("slot-1", slots_dir)["logged_in"])
+            ar = slot_guard.archive_reset_slot("slot-1", slots_dir)
+            self.assertFalse(os.path.exists(os.path.join(paths["profile_dir"], ".claude.json")))
+            self.assertFalse(os.path.exists(os.path.join(paths["profile_dir"], ".credentials.json")))
+            self.assertTrue(os.path.isfile(paths["settings_path"]))
+            self.assertTrue(os.path.isfile(os.path.join(ar["archived_to"], "profile", ".claude.json")))
+
+            # 4) Strict mode vs Standard mode in run_six_dim_gate (TZ mismatch + legacy residue)
+            os.makedirs(os.path.dirname(paths["exe_path"]), exist_ok=True)
+            with open(paths["exe_path"], "wb") as f:
+                f.write(b"MZ-fake-desktop")
+            dirty_res = {"ok": False, "clean_files": False, "items": [{"path": "x"}], "msix_packages": [], "unprotected_shortcuts": [], "summary": "发现 1 处旧残留"}
+            cn_tz = {"ok": True, "tz": "China Standard Time", "country": "CN", "geo_id": "45", "detail": "CN"}
+            us_geo_cache = os.path.join(tmp, "geo.json")
+            with open(us_geo_cache, "w", encoding="utf-8") as f:
+                json.dump({"8.8.8.8": {"ok": True, "blocked": False, "country": "US", "timezone": "America/Los_Angeles", "isp": "ISP", "ts": 9999999999}}, f)
+            orig_geo_file = config.GEO_CACHE_FILE
+            config.GEO_CACHE_FILE = us_geo_cache
+            try:
+                psrv2 = ThreadingHTTPServer(("127.0.0.1", 0), _ProbeSrv)
+                pport2 = psrv2.server_address[1]
+                threading.Thread(target=psrv2.serve_forever, daemon=True).start()
+                mh2 = _MockHttpProxy()
+                threading.Thread(target=mh2.serve_forever, daemon=True).start()
+                slot_m = dict(slot, local_port=mh2.port)
+                try:
+                    g_std = slot_guard.run_six_dim_gate(
+                        slot_m, [slot_m], slots_dir=slots_dir, require_firewall=False, strict_mode=False,
+                        probe_urls=(f"http://127.0.0.1:{pport2}/ok", f"http://127.0.0.1:{pport2}/ok"),
+                        os_tz_override=cn_tz, residue_override=dirty_res,
+                    )
+                    self.assertTrue(g_std["ok"])
+                    self.assertTrue(g_std["dims"][1]["warn"])
+                    self.assertTrue(g_std["dims"][5]["warn"])
+
+                    g_strict = slot_guard.run_six_dim_gate(
+                        slot_m, [slot_m], slots_dir=slots_dir, require_firewall=False, strict_mode=True,
+                        probe_urls=(f"http://127.0.0.1:{pport2}/ok", f"http://127.0.0.1:{pport2}/ok"),
+                        os_tz_override=cn_tz, residue_override=dirty_res,
+                    )
+                    self.assertFalse(g_strict["ok"])
+                    if platform_util.IS_WINDOWS:
+                        self.assertFalse(g_strict["dims"][1]["ok"])
+                    self.assertFalse(g_strict["dims"][5]["ok"])
+                finally:
+                    mh2.shutdown()
+                    mh2.server_close()
+                    psrv2.shutdown()
+                    psrv2.server_close()
+            finally:
+                config.GEO_CACHE_FILE = orig_geo_file
+
+    def test_template_downloaders_desktop_and_cli(self):
+        # Build mock .nupkg zip
+        nupkg_buf = io.BytesIO()
+        with zipfile.ZipFile(nupkg_buf, "w") as zf:
+            zf.writestr("lib/net45/claude.exe", b"MZ-official-desktop")
+            zf.writestr("lib/net45/Squirrel.exe", b"skip-me")
+            zf.writestr("lib/net45/resources/app.asar", b"asar-data")
+        nupkg_bytes = nupkg_buf.getvalue()
+        nupkg_sha1 = hashlib.sha1(nupkg_bytes).hexdigest().upper()
+        releases_txt = f"{nupkg_sha1} AnthropicClaude-1.9.0-full.nupkg {len(nupkg_bytes)}\n".encode()
+
+        cli_bytes = b"MZ-official-cli-binary"
+        cli_sha256 = hashlib.sha256(cli_bytes).hexdigest().upper()
+        plat_key = "win32-x64" if platform_util.IS_WINDOWS else ("darwin-arm64" if platform_util.IS_ARM64 else "darwin-x64")
+        remote_bin = "claude.exe" if platform_util.IS_WINDOWS else "claude"
+        manifest_bytes = json.dumps({"platforms": {plat_key: {"checksum": cli_sha256, "size": len(cli_bytes)}}}).encode()
+
+        class _DistSrv(BaseHTTPRequestHandler):
+            def log_message(self, *a): return
+            def do_GET(self):
+                if self.path == "/win/RELEASES-REDIRECT":
+                    self.send_response(302)
+                    self.send_header("Location", "/win/RELEASES")
+                    self.end_headers()
+                    return
+                routes = {
+                    "/ip": b"8.8.4.4",
+                    "/win/RELEASES": releases_txt,
+                    "/win/AnthropicClaude-1.9.0-full.nupkg": nupkg_bytes,
+                    "/cli/latest": b"2.1.12",
+                    "/cli/2.1.12/manifest.json": manifest_bytes,
+                    f"/cli/2.1.12/{plat_key}/{remote_bin}": cli_bytes,
+                }
+                if self.path in routes:
+                    body = routes[self.path]
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        dist = ThreadingHTTPServer(("127.0.0.1", 0), _DistSrv)
+        dport = dist.server_address[1]
+        threading.Thread(target=dist.serve_forever, daemon=True).start()
+        mh = _MockHttpProxy()
+        threading.Thread(target=mh.serve_forever, daemon=True).start()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tpl_dir = os.path.join(tmp, "desktop-template")
+            cli_dir = os.path.join(tmp, "cli-template")
+            try:
+                # 1) Desktop download + Squirrel skip + version check
+                res = template_downloader.download_official_template(
+                    mode="external",
+                    external_port=mh.port,
+                    template_dir=tpl_dir,
+                    base_url=f"http://127.0.0.1:{dport}/win/",
+                    probe_urls=(f"http://127.0.0.1:{dport}/ip", f"http://127.0.0.1:{dport}/ip"),
+                    signature_verifier=lambda _p: (True, "Valid|CN=Anthropic"),
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["version"], "1.9.0")
+                self.assertTrue(os.path.isfile(os.path.join(tpl_dir, "claude-core.exe")))
+                self.assertFalse(os.path.exists(os.path.join(tpl_dir, "Squirrel.exe")))
+
+                chk = template_downloader.check_latest_template_version(
+                    mode="external",
+                    external_port=mh.port,
+                    template_dir=tpl_dir,
+                    base_url=f"http://127.0.0.1:{dport}/win/",
+                    probe_urls=(f"http://127.0.0.1:{dport}/ip", f"http://127.0.0.1:{dport}/ip"),
+                )
+                self.assertEqual(chk["latest_version"], "1.9.0")
+                if platform_util.IS_WINDOWS:
+                    self.assertFalse(chk["update_available"])
+
+                # 2) Zip-slip protection check
+                bad_zip = os.path.join(tmp, "evil.nupkg")
+                with zipfile.ZipFile(bad_zip, "w") as zf:
+                    zf.writestr("lib/net45/../../escape.exe", b"evil")
+                with self.assertRaises(RuntimeError):
+                    template_downloader._safe_extract_nupkg(bad_zip, os.path.join(tmp, "out"))
+
+                # 3) Paid CLI download + SHA-256 verification + 302 redirect via proxy check
+                redir_data, _, _ = template_downloader._http_get_via_local_proxy(mh.port, f"http://127.0.0.1:{dport}/win/RELEASES-REDIRECT")
+                self.assertEqual(redir_data, releases_txt)
+                cli_res = template_downloader.download_official_cli_template(
+                    mode="external",
+                    external_port=mh.port,
+                    cli_dir=cli_dir,
+                    bucket_url_override=f"http://127.0.0.1:{dport}/cli",
+                    probe_urls=(f"http://127.0.0.1:{dport}/ip", f"http://127.0.0.1:{dport}/ip"),
+                    signature_verifier=lambda _p: (True, "Valid|CN=Anthropic"),
+                )
+                self.assertTrue(cli_res["ok"])
+                self.assertEqual(cli_res["version"], "2.1.12")
+                self.assertTrue(template_downloader.get_cli_template_info(cli_dir)["ready"])
+            finally:
+                mh.shutdown()
+                mh.server_close()
+                dist.shutdown()
+                dist.server_close()
+
+    def test_audit_classify_and_anthropic_probe(self):
+        self.assertTrue(slot_audit.classify_tcp_connection("127.0.0.1", 18101, "Established", 18101)[0])
+        self.assertTrue(slot_audit.classify_tcp_connection("0.0.0.0", 0, "Bound", 18101)[0])
+        self.assertFalse(slot_audit.classify_tcp_connection("127.0.0.1", 17890, "Established", 18101)[0])
+        self.assertFalse(slot_audit.classify_tcp_connection("160.79.104.10", 443, "Established", 18101)[0])
+
+        class _CfSrv(BaseHTTPRequestHandler):
+            def log_message(self, *a): return
+            def do_GET(self):
+                if self.path == "/clean":
+                    self.send_response(401)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"auth_required"}')
+                else:
+                    self.send_response(403)
+                    self.send_header("cf-mitigated", "challenge")
+                    self.end_headers()
+                    self.wfile.write(b"<title>Just a moment...</title>")
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _CfSrv)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        mh = _MockHttpProxy()
+        threading.Thread(target=mh.serve_forever, daemon=True).start()
+        try:
+            ok1, _ = slot_audit.probe_anthropic_endpoints_via_local_port(mh.port, endpoints=(f"http://127.0.0.1:{port}/clean",))
+            ok2, msg2 = slot_audit.probe_anthropic_endpoints_via_local_port(mh.port, endpoints=(f"http://127.0.0.1:{port}/cf",))
+            self.assertTrue(ok1)
+            self.assertFalse(ok2)
+            self.assertIn("CF", msg2)
+        finally:
+            mh.shutdown()
+            mh.server_close()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_panel_server_endpoints_and_csrf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sjson = os.path.join(tmp, "slots.json")
+            sdir = os.path.join(tmp, "slots")
+            state = panel_server.PanelState(sjson, sdir, 0)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), panel_server.make_handler(state))
+            port = srv.server_address[1]
+            state.port = port
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/")
+                r = c.getresponse()
+                self.assertEqual(r.status, 200)
+                self.assertIn("SBClaude", r.read().decode("utf-8"))
+
+                c.request("GET", "/favicon.ico")
+                r_ico = c.getresponse()
+                self.assertEqual(r_ico.status, 200)
+                self.assertEqual(r_ico.read(4), b"\x00\x00\x01\x00")
+
+                c.request("GET", "/api/health")
+                h = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(h["ok"])
+                self.assertEqual(h["app"], "SBClaude")
+
+                c.request("GET", "/api/overview")
+                ov = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(ov["ok"])
+
+                c.request("GET", "/api/env/scan")
+                es = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(es["ok"])
+                self.assertIn("residue", es)
+
+                # CSRF Origin check MUST block foreign Origin with 403
+                c.request("POST", "/api/slot/save", body="{}", headers={"Content-Type": "application/json", "Origin": "https://evil.example"})
+                r_csrf = c.getresponse()
+                r_csrf.read()
+                self.assertEqual(r_csrf.status, 403)
+
+                # Save a slot and verify Fail-Closed rejects start without desktop/firewall
+                payload = json.dumps({
+                    "id": "slot-1", "name": "Test Slot", "mode": "external",
+                    "local_port": 18199, "expected_exit_ip": "1.1.1.1",
+                })
+                c.request("POST", "/api/slot/save", body=payload, headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
+                r_save = c.getresponse()
+                self.assertEqual(r_save.status, 200)
+                r_save.read()
+
+                c.request("POST", "/api/slot/start", body=json.dumps({"slot_id": "slot-1"}), headers={"Content-Type": "application/json"})
+                r_start = c.getresponse()
+                r_start.read()
+                self.assertEqual(r_start.status, 400)
+
+                # Strict mode toggle persists to scoped prefs_json and appears in /api/overview
+                c.request("POST", "/api/strict_mode/toggle", body=json.dumps({"enabled": True}), headers={"Content-Type": "application/json"})
+                r_st = c.getresponse()
+                self.assertEqual(r_st.status, 200)
+                self.assertTrue(json.loads(r_st.read().decode("utf-8"))["strict_mode"])
+
+                c.request("GET", "/api/overview")
+                ov2 = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(ov2["strict_mode"])
+                self.assertIn("upgrade_state", ov2)
+
+                # Diagnostic report MUST redact public exit IPs while keeping 127.0.0.1
+                slot_guard.append_slot_log("slot-1", "test exit ip 1.1.1.1 via 127.0.0.1:18199", "INFO", sdir)
+                c.request("GET", "/api/diagnostic/export?slot_id=slot-1")
+                diag = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(diag["ok"])
+                self.assertIn("[REDACTED_IP]", diag["markdown"])
+                self.assertNotIn("1.1.1.1", diag["markdown"])
+                self.assertIn("127.0.0.1:18199", diag["markdown"])
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_repo_privacy_sanitization(self):
+        """Assert ZERO real secrets, private keys, personal paths, or non-allowlisted public IPs exist anywhere in the repo."""
+        allowed_ips = {
+            "0.0.0.0", "1.1.1.1", "1.2.3.4", "1.2.3.5",
+            "8.8.4.4", "8.8.8.8", "9.9.9.9",
+            "10.0.0.0", "100.64.0.0", "119.29.29.29",
+            "126.255.255.255", "127.0.0.0", "127.0.0.1", "128.0.0.0",
+            "153.61.224.0", "160.79.104.0", "160.79.104.10",
+            "169.254.0.0", "172.16.0.0", "192.168.0.0", "192.168.1.1",
+            "198.18.0.1", "198.51.100.77", "223.5.5.5",
+            "255.0.0.0", "255.255.255.255",
+        }
+        generic_patterns = [
+            ("real_uuid", re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")),
+            ("private_key", re.compile(r"-----BEGIN [A-Z ]+PRIVATE KEY-----")),
+            ("gh_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+            ("api_key", re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}\b")),
+            ("proxy_uri", re.compile(r"(?:vless|vmess|trojan|hysteria2|hy2|tuic)://[^\s\"']+")),
+            ("win_user_path", re.compile(r"[A-Za-z]:\\Users\\[^\s\"'<>]+")),
+        ]
+        ipv4_re = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+        skip_exts = {".png", ".ico", ".pyc", ".exe"}
+        hits: list[str] = []
+        for root, dirs, files in os.walk(REPO_ROOT):
+            dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git", "slots", "desktop-template", "cli-template", "runtime")]
+            for fn in files:
+                if os.path.splitext(fn)[1].lower() in skip_exts:
+                    continue
+                full = os.path.join(root, fn)
+                rel = os.path.relpath(full, REPO_ROOT)
+                with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+                for label, pat in generic_patterns:
+                    if pat.search(content):
+                        hits.append(f"{rel} matched {label}")
+                for ip in set(ipv4_re.findall(content)):
+                    if ip not in allowed_ips:
+                        hits.append(f"{rel} contains unexpected IP {ip}")
+                if os.path.getsize(full) < 20:
+                    hits.append(f"{rel} is unexpectedly empty/truncated ({os.path.getsize(full)}B)")
+        self.assertEqual(hits, [], f"Privacy or integrity check failed: {hits}")
+
+
+if __name__ == "__main__":
+    unittest.main()
