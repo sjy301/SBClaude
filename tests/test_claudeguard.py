@@ -917,6 +917,22 @@ rules:
                 self.assertTrue(dk["ok"])
                 c.request("POST", "/api/slot/refresh_quota", body=json.dumps({"slot_id": "slot-1"}), headers={"Content-Type": "application/json"})
                 self.assertEqual(c.getresponse().status, 200)
+
+                # v2.1 diagnose & 1-click auto_fix endpoints
+                c.request("GET", "/api/slot/diagnose?slot_id=slot-1")
+                dg = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(dg["ok"])
+                self.assertEqual(len(dg["checks"]), 6)
+
+                slot_guard.set_lock_state("slot-1", True, "test lock", slots_dir=sdir)
+                c.request("POST", "/api/slot/auto_fix", body=json.dumps({
+                    "slot_id": "slot-1", "fix_firewall": False, "fix_tz": False, "flush_dns": False,
+                }), headers={"Content-Type": "application/json"})
+                af = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(af["ok"])
+                self.assertFalse(slot_guard.get_lock_state("slot-1", sdir)["locked"])
+                self.assertGreaterEqual(len(af["fixed"]), 2)
+
                 c.request("POST", "/api/slot/open_folder", body=json.dumps({"archive_path": os.path.abspath(os.sep)}), headers={"Content-Type": "application/json"})
                 rtrav = c.getresponse()
                 rtrav.read()

@@ -50,6 +50,8 @@ def scan_unprotected_shortcuts() -> list[dict]:
     if not platform_util.IS_WINDOWS:
         return []
     ps = r"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 $ws = New-Object -ComObject WScript.Shell
 $roots = @(
   [Environment]::GetFolderPath('Desktop'),

@@ -8,118 +8,92 @@
 <link rel="stylesheet" href="/ui/app.css" />
 </head>
 <body>
-<div class="shell">
-  <!-- Deep Espresso Sidebar Rail -->
-  <aside class="rail" id="sidebarRail">
-    <div class="rail-brand">
-      <div class="brand-emblem" aria-hidden="true">
-        <svg viewBox="0 0 44 44" width="38" height="38" class="emblem-svg">
-          <defs>
-            <linearGradient id="sbGrad" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stop-color="#E2845E" />
-              <stop offset="100%" stop-color="#C96442" />
-            </linearGradient>
-          </defs>
-          <circle cx="22" cy="22" r="20" fill="none" stroke="rgba(226,132,94,0.28)" stroke-width="1.2" stroke-dasharray="4 4" class="emblem-orbit" />
-          <path d="M22 4.5 L36.5 10.5 V21.2 C36.5 30.1 30.3 36.7 22 39.8 C13.7 36.7 7.5 30.1 7.5 21.2 V10.5 Z" fill="url(#sbGrad)" opacity="0.96" />
-          <g stroke="#FFFDF9" stroke-width="2" stroke-linecap="round" class="emblem-star">
-            <line x1="22" y1="12.5" x2="22" y2="29.5" />
-            <line x1="13.5" y1="21" x2="30.5" y2="21" />
-            <line x1="16" y1="15" x2="28" y2="27" />
-            <line x1="28" y1="15" x2="16" y2="27" />
-          </g>
-          <circle cx="22" cy="21" r="2.2" fill="#FFFDF9" />
-        </svg>
-      </div>
-      <div class="brand-text">
-        <div class="brand-name">SBClaude</div>
-        <div class="brand-sub">LOCAL SHIELD · v2.0</div>
-      </div>
-    </div>
-
-    <nav class="rail-nav" aria-label="主导航">
-      <button class="nav-item active" data-view="overview" onclick="switchView('overview')">
-        <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
-        <span>概览台</span>
-        <span class="nav-badge" id="nbOverview"></span>
-      </button>
-      <button class="nav-item" data-view="accounts" onclick="switchView('accounts')">
-        <svg class="ic" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 19.5c0-3.2 3-5.2 6.5-5.2s6.5 2 6.5 5.2"/><circle cx="17.5" cy="9.5" r="2.5"/><path d="M16 14.5c2.5.3 5 1.8 5 4.5"/></svg>
-        <span>账号中心</span>
-        <span class="nav-badge" id="nbAccounts">0</span>
-      </button>
-      <button class="nav-item" data-view="routes" onclick="switchView('routes')">
-        <svg class="ic" viewBox="0 0 24 24"><circle cx="5" cy="6" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M7.3 7.2 10.6 15.8M16.7 7.2 13.4 15.8M7.5 6h9"/></svg>
-        <span>线路池</span>
-        <span class="nav-badge" id="nbRoutes">0</span>
-      </button>
-      <button class="nav-item" data-view="network" onclick="switchView('network')">
-        <svg class="ic" viewBox="0 0 24 24"><path d="M12 3 4.5 6.2v5.4c0 4.8 3.2 8.7 7.5 10 4.3-1.3 7.5-5.2 7.5-10V6.2Z"/><path d="m9 12.2 2 2.1 4.2-4.4"/></svg>
-        <span>网络防御</span>
-        <span class="nav-badge" id="nbNetwork"></span>
-      </button>
-      <button class="nav-item" data-view="cleanup" onclick="switchView('cleanup')">
-        <svg class="ic" viewBox="0 0 24 24"><path d="M4 18h16"/><path d="M6 18 8.2 9h7.6L18 18"/><path d="M12 3v6"/><path d="M9.5 9h5"/></svg>
-        <span>环境清理</span>
-        <span class="nav-badge" id="nbCleanup"></span>
-      </button>
-      <button class="nav-item" data-view="guide" onclick="switchView('guide')">
-        <svg class="ic" viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16.5H6.5A2.5 2.5 0 0 0 4 22Z"/><path d="M4 5.5V22"/><path d="M9 8h7M9 12h7"/></svg>
-        <span>使用必读</span>
-        <span class="nav-badge new-pill">新手</span>
-      </button>
-    </nav>
-
-    <div class="rail-footer">
-      <div class="rail-status-card" id="railStatusCard">
-        <div class="rail-status-row">
-          <span class="pulse-dot" id="railPulse"></span>
-          <span id="railStatusTitle">正在连接保护内核...</span>
+<div class="app-shell">
+  <!-- Floating Frosted Glass Top Navigation -->
+  <header class="top-nav">
+    <div class="top-nav-inner">
+      <div class="nav-brand" onclick="switchView('overview')" role="button" tabindex="0">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" width="34" height="34">
+            <defs>
+              <linearGradient id="navShieldGrad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#14B8A6"/>
+                <stop offset="100%" stop-color="#0F766E"/>
+              </linearGradient>
+            </defs>
+            <path d="M20 3.5 L33.5 9 V19.5 C33.5 27.8 27.6 33.9 20 36.8 C12.4 33.9 6.5 27.8 6.5 19.5 V9 Z" fill="url(#navShieldGrad)"/>
+            <g stroke="#FFFFFF" stroke-width="2" stroke-linecap="round">
+              <line x1="20" y1="11.5" x2="20" y2="27.5"/>
+              <line x1="12" y1="19.5" x2="28" y2="19.5"/>
+              <line x1="14.3" y1="13.8" x2="25.7" y2="25.2"/>
+              <line x1="25.7" y1="13.8" x2="14.3" y2="25.2"/>
+            </g>
+            <circle cx="20" cy="19.5" r="2.2" fill="#FFFFFF"/>
+          </svg>
         </div>
-        <div class="rail-status-meta" id="railStatusMeta">127.0.0.1:18865 · 离线本地</div>
+        <div class="brand-meta">
+          <span class="brand-word">SBClaude</span>
+          <span class="brand-ver">v2.1</span>
+        </div>
       </div>
-      <div class="rail-quick-toggles">
-        <button class="rail-mini-btn" id="btnAutostartRail" onclick="toggleAutostart()" title="切换开机静默自启">开机自启</button>
-        <button class="rail-mini-btn" id="btnStrictRail" onclick="toggleStrictMode()" title="开启后时区或旧残留异常也将硬拦截">严格模式</button>
-      </div>
-      <button class="rail-emergency-btn" onclick="emergencyKillAll()">
-        <svg class="ic" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
-        <span>紧急拉闸全锁</span>
-      </button>
-    </div>
-  </aside>
 
-  <!-- Warm Alabaster Main Canvas -->
-  <div class="workspace">
-    <header class="topbar">
-      <div class="topbar-left">
-        <button class="mobile-menu-btn" onclick="toggleMobileRail()" aria-label="切换侧边栏">
-          <svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      <nav class="pill-nav" aria-label="主导航">
+        <button class="pnav-item active" data-view="overview" onclick="switchView('overview')">
+          <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
+          <span>概览台</span>
         </button>
-        <div>
-          <h1 class="page-title" id="pageTitle">概览台</h1>
-          <div class="page-sub" id="pageSub">跨平台本地网络隔离 · 数学补集端口死锁 · 零外部追踪</div>
-        </div>
-      </div>
-      <div class="topbar-right">
-        <span class="meta-chip" id="osChip">OS</span>
-        <span class="meta-chip clickable" id="envChip" onclick="switchView('cleanup')">环境检测中</span>
-        <button class="btn ghost" id="btnSafeUpgTop" onclick="runSafeUpgrade()">
-          <svg class="ic" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+        <button class="pnav-item" data-view="accounts" onclick="switchView('accounts')">
+          <svg class="ic" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 19.5c0-3.2 3-5.2 6.5-5.2s6.5 2 6.5 5.2"/><circle cx="17.5" cy="9.5" r="2.5"/><path d="M16 14.5c2.5.3 5 1.8 5 4.5"/></svg>
+          <span>账号中心</span>
+          <span class="pnav-count" id="nbAccounts">0</span>
+        </button>
+        <button class="pnav-item" data-view="routes" onclick="switchView('routes')">
+          <svg class="ic" viewBox="0 0 24 24"><circle cx="5" cy="6" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M7.3 7.2 10.6 15.8M16.7 7.2 13.4 15.8M7.5 6h9"/></svg>
+          <span>线路池</span>
+          <span class="pnav-count" id="nbRoutes">0</span>
+        </button>
+        <button class="pnav-item" data-view="network" onclick="switchView('network')">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M12 3 4.5 6.2v5.4c0 4.8 3.2 8.7 7.5 10 4.3-1.3 7.5-5.2 7.5-10V6.2Z"/><path d="m9 12.2 2 2.1 4.2-4.4"/></svg>
+          <span>网络防御</span>
+          <span class="pnav-count warn" id="nbNetwork"></span>
+        </button>
+        <button class="pnav-item" data-view="cleanup" onclick="switchView('cleanup')">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M4 18h16"/><path d="M6 18 8.2 9h7.6L18 18"/><path d="M12 3v6"/><path d="M9.5 9h5"/></svg>
+          <span>环境清理</span>
+          <span class="pnav-count warn" id="nbCleanup"></span>
+        </button>
+        <button class="pnav-item" data-view="guide" onclick="switchView('guide')">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16.5H6.5A2.5 2.5 0 0 0 4 22Z"/><path d="M4 5.5V22"/><path d="M9 8h7M9 12h7"/></svg>
+          <span>使用必读</span>
+        </button>
+      </nav>
+
+      <div class="nav-actions">
+        <span class="status-pill" id="globalStatusPill" onclick="switchView('network')" title="点击进入网络防御">
+          <span class="s-dot" id="globalStatusDot"></span>
+          <span id="globalStatusText">连接中</span>
+        </span>
+        <button class="btn sm ghost" id="btnSafeUpgTop" onclick="runSafeUpgrade()" title="安全升级官方桌面端与 CLI">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
           <span>安全升级</span>
         </button>
-        <button class="btn primary" onclick="openSlotModal(null)">
-          <svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+        <button class="btn sm danger-soft" onclick="emergencyKillAll()" title="紧急强杀并锁定所有槽位">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+          <span>拉闸</span>
+        </button>
+        <button class="btn sm primary" onclick="openSlotModal(null)">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
           <span>新建账号</span>
         </button>
       </div>
-    </header>
+    </div>
+  </header>
 
-    <main class="canvas" id="mainCanvas">
-      <div id="globalUpgradeBanner"></div>
-      <div id="viewMount" class="view-enter"></div>
-    </main>
-  </div>
+  <!-- Spatial Airy Canvas -->
+  <main class="main-canvas">
+    <div id="globalUpgradeBanner"></div>
+    <div id="viewMount" class="view-enter"></div>
+  </main>
 </div>
 
 <!-- Slot Create / Edit Modal -->
@@ -128,7 +102,7 @@
     <div class="modal-head">
       <div>
         <h3 id="slotModalTitle">新建隔离账号槽位</h3>
-        <div class="modal-sub">支持「自建加密节点直连」或「静态住宅 IP + 订阅中转链」，凭据经本机 DPAPI / Keychain 加密</div>
+        <div class="modal-sub">支持「自建加密节点直连」或「静态住宅 IP + 订阅中转链」，凭据经本机 DPAPI / Keychain 加密存盘</div>
       </div>
       <button class="icon-close" onclick="closeModal('slotModal')" aria-label="关闭">&times;</button>
     </div>
@@ -137,7 +111,7 @@
 
     <div class="form-grid-2">
       <div class="field">
-        <label>槽位 ID（2-24位小写英文/数字）</label>
+        <label>槽位 ID（2-24 位小写英文/数字）</label>
         <input id="fSlotId" placeholder="slot-1" />
       </div>
       <div class="field">
@@ -176,15 +150,13 @@
         </div>
       </div>
 
-      <!-- Mode A: Self-hosted direct encrypted node -->
       <div id="panelSelfHosted" class="sub-form-box">
         <div class="field">
           <label>节点配置（支持 Clash YAML 节点，或单行 IP:端口:用户名:密码 / socks5://）</label>
-          <textarea id="fSelfUpstream" placeholder="示例 1（自建 VLESS-Reality / Hysteria2 / Trojan YAML 节点）：&#10;- {name: US-Home, type: hysteria2, server: 198.51.100.77, port: 443, password: your-password, sni: example.com}&#10;&#10;示例 2（海外直连四段式静态住宅 IP）：&#10;198.51.100.77:12345:username:password"></textarea>
+          <textarea id="fSelfUpstream" rows="4" placeholder="示例 1（自建 VLESS-Reality / Hysteria2 / Trojan YAML 节点）：&#10;- {name: US-Home, type: hysteria2, server: 1.2.3.4, port: 443, password: your-password, sni: example.com}&#10;&#10;示例 2（海外直连四段式静态住宅 IP）：&#10;1.2.3.4:12345:username:password"></textarea>
         </div>
       </div>
 
-      <!-- Mode B: Subscription relay + residential landing -->
       <div id="panelChainRelay" class="sub-form-box" style="display:none">
         <div class="form-grid-2">
           <div class="field">
@@ -198,11 +170,10 @@
         </div>
         <div class="field">
           <label>3. 填入静态住宅落地 IP（四段式 IP:端口:用户名:密码 或 socks5:// / 单节点 YAML）</label>
-          <textarea id="fChainRes" rows="3" placeholder="示例：198.51.100.77:10800:user:pass&#10;或：socks5://user:pass@198.51.100.77:10800"></textarea>
+          <textarea id="fChainRes" rows="3" placeholder="示例：1.2.3.5:10800:user:pass&#10;或：socks5://user:pass@1.2.3.5:10800"></textarea>
         </div>
       </div>
 
-      <!-- Mode C: Bridge or External -->
       <div id="panelOtherMode" class="sub-form-box" style="display:none">
         <div class="field">
           <label>接入子类型</label>
@@ -213,7 +184,7 @@
         </div>
         <div class="field" id="otherBridgeField">
           <label>HTTP / SOCKS5 代理地址</label>
-          <input id="fOtherBridgeRaw" placeholder="198.51.100.77:10800:user:pass 或 socks5://user:pass@198.51.100.77:10800" />
+          <input id="fOtherBridgeRaw" placeholder="1.2.3.4:10800:user:pass 或 socks5://user:pass@1.2.3.4:10800" />
         </div>
       </div>
     </div>
@@ -234,7 +205,7 @@
 
     <div class="form-grid-2">
       <div class="field">
-        <label>目标时区（IANA，可由实测出口自动填入）</label>
+        <label>目标时区（IANA，实测出口可自动识别）</label>
         <input id="fSlotTz" value="America/Los_Angeles" />
       </div>
       <div class="field">
@@ -256,7 +227,7 @@
     <div class="modal-head">
       <div>
         <h3>添加备用静态住宅 IP</h3>
-        <div class="modal-sub">预先存入加密备用池，需要开新号时一键绑定，无需重复粘贴密码</div>
+        <div class="modal-sub">预先存入加密备用池，开新号时一键绑定，无需重复粘贴密码</div>
       </div>
       <button class="icon-close" onclick="closeModal('poolModal')" aria-label="关闭">&times;</button>
     </div>
@@ -279,7 +250,7 @@
     </div>
     <div class="field">
       <label>代理配置（节点 YAML 或 IP:端口:用户名:密码）</label>
-      <textarea id="pUpstream" rows="4" placeholder="198.51.100.77:10800:user:pass 或 Clash 节点 YAML"></textarea>
+      <textarea id="pUpstream" rows="4" placeholder="1.2.3.4:10800:user:pass 或 Clash 节点 YAML"></textarea>
     </div>
     <div class="form-grid-2">
       <div class="field">
@@ -307,7 +278,7 @@
     <div class="modal-head">
       <div>
         <h3>导入中转订阅（可选）</h3>
-        <div class="modal-sub">仅用于给静态住宅 IP 提供前置加密中转；如果你使用自建加密节点，可完全跳过此步</div>
+        <div class="modal-sub">仅用于给静态住宅 IP 提供前置加密中转；使用自建直连加密节点可完全跳过此步</div>
       </div>
       <button class="icon-close" onclick="closeModal('subModal')" aria-label="关闭">&times;</button>
     </div>
@@ -334,17 +305,17 @@
   </div>
 </div>
 
-<!-- Clash Rule Template Preview Modal -->
+<!-- Clash Rule Template Viewer Modal -->
 <div class="modal-backdrop" id="clashTplModal" onclick="if(event.target===this)closeModal('clashTplModal')">
   <div class="modal-card modal-lg">
     <div class="modal-head">
       <div>
         <h3 id="clashTplTitle">Clash Verge 参考规则模板</h3>
-        <div class="modal-sub">仅供参考，需根据自身实际节点名称与需求完善（无任何个人隐私信息）</div>
+        <div class="modal-sub">仅供参考，需根据自身实际节点名称与需求完善（不含任何个人隐私信息）</div>
       </div>
       <button class="icon-close" onclick="closeModal('clashTplModal')" aria-label="关闭">&times;</button>
     </div>
-    <pre class="code-viewer" id="clashTplCode"></pre>
+    <pre class="code-viewer-light" id="clashTplCode"></pre>
     <div class="modal-foot">
       <button type="button" class="btn ghost" onclick="closeModal('clashTplModal')">关闭</button>
       <button type="button" class="btn primary" onclick="copyClashTpl()">一键复制全部内容</button>

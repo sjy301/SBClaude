@@ -227,7 +227,7 @@ def build_overview(state: PanelState) -> dict:
 
     return {
         "ok": True,
-        "version": "2.0.0",
+        "version": "2.1.0",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
         "repo_root": config.REPO_ROOT,
         "panel_url": f"http://{config.PANEL_HOST}:{state.port}/",
@@ -294,6 +294,186 @@ def build_routes_overview(state: PanelState) -> dict:
         "mihomo_ready": os.path.isfile(slot_mihomo.CG_MIHOMO_EXE) or bool(slot_mihomo.find_source_mihomo()),
         "next_free_port": state.store.next_free_port(),
     }
+
+
+def diagnose_slot_issues(state: PanelState, slot: dict) -> dict:
+    """Inspect a slot for actionable security/configuration issues and report what can be 1-click auto-fixed."""
+    sid = slot["id"]
+    port = int(slot["local_port"])
+    paths = config.slot_paths(sid, state.slots_dir)
+    tpl = template_downloader.get_template_info()
+    fw = state.get_fw_cached(sid, port)
+    lk = slot_guard.get_lock_state(sid, state.slots_dir)
+    env_quick = state.get_env_quick_cached()
+    os_tz = env_quick["os_tz"]
+    geo = slot_guard.get_cached_geo(slot["expected_exit_ip"])
+    tz_cmp = platform_util.compare_os_tz_with_exit_geo(os_tz, geo)
+    res_items = (env_quick.get("residue") or {}).get("items") or []
+
+    exe_ok = os.path.exists(paths["exe_path"])
+    blocker_ok = os.path.isfile(os.path.join(paths["user_data_dir"], "claude-code"))
+    settings_ok = False
+    if os.path.isfile(paths["settings_path"]):
+        try:
+            with open(paths["settings_path"], "r", encoding="utf-8") as f:
+                st_j = json.load(f)
+            req_env = slot_guard.required_slot_env(slot, slots_dir=state.slots_dir)
+            st_env = st_j.get("env") if isinstance(st_j.get("env"), dict) else {}
+            settings_ok = all(st_env.get(k) == v for k, v in req_env.items())
+        except Exception:
+            settings_ok = False
+
+    checks = [
+        {
+            "key": "desktop_exe",
+            "title": "隔离桌面客户端副本",
+            "ok": exe_ok,
+            "auto_fixable": (not exe_ok) and bool(tpl.get("ready")),
+            "severity": "error" if not exe_ok else "ok",
+            "detail": f"{paths['exe_name']} 已就绪" if exe_ok else ("官方绿色母版已就绪，一键修复将自动同步" if tpl.get("ready") else "尚未下载官方桌面母版，请先在下方下载"),
+        },
+        {
+            "key": "settings_blocker",
+            "title": "防封环境变量与自动解压阻断",
+            "ok": settings_ok and blocker_ok,
+            "auto_fixable": not (settings_ok and blocker_ok),
+            "severity": "warn" if not (settings_ok and blocker_ok) else "ok",
+            "detail": "20 项防封变量、红线权限与 claude-code 占位文件完整" if (settings_ok and blocker_ok) else "检测到防封配置缺失或漂移，可一键自愈写回",
+        },
+        {
+            "key": "lock_state",
+            "title": "Fail-Closed 拉闸锁定状态",
+            "ok": not lk["locked"],
+            "auto_fixable": bool(lk["locked"]),
+            "severity": "error" if lk["locked"] else "ok",
+            "detail": "未锁定，可正常受保护启动" if not lk["locked"] else f"已锁定：{lk['reason']}",
+        },
+        {
+            "key": "firewall",
+            "title": "内核数学补集防火墙死锁",
+            "ok": bool(fw["ok"]),
+            "auto_fixable": (not fw["ok"]) and exe_ok,
+            "severity": "error" if not fw["ok"] else "ok",
+            "detail": fw["summary"],
+        },
+        {
+            "key": "timezone",
+            "title": "本机系统时区与出口一致",
+            "ok": bool(tz_cmp.get("ok")),
+            "auto_fixable": not bool(tz_cmp.get("ok")),
+            "target_tz": (geo or {}).get("timezone") or slot.get("tz") or "America/Los_Angeles",
+            "severity": "warn" if not tz_cmp.get("ok") else "ok",
+            "detail": tz_cmp.get("summary") or "系统时区正常",
+        },
+        {
+            "key": "legacy_residue",
+            "title": "本机旧 Claude 裸连残留",
+            "ok": len(res_items) == 0,
+            "auto_fixable": False,
+            "severity": "warn" if res_items else "ok",
+            "detail": "系统环境纯净无残留" if not res_items else f"发现 {len(res_items)} 处旧残留（请到「环境清理」勾选白盒归档）",
+        },
+    ]
+    issue_count = sum(1 for c in checks if not c["ok"])
+    fixable_count = sum(1 for c in checks if (not c["ok"]) and c["auto_fixable"])
+    return {
+        "ok": True,
+        "slot_id": sid,
+        "healthy": issue_count == 0,
+        "issue_count": issue_count,
+        "fixable_count": fixable_count,
+        "checked_at": time.strftime("%H:%M:%S"),
+        "checks": checks,
+    }
+
+
+def auto_fix_slot_issues(
+    state: PanelState,
+    slot: dict,
+    *,
+    fix_firewall: bool = False,
+    fix_tz: bool = False,
+    flush_dns: bool = True,
+) -> dict:
+    """Safely auto-heal detected slot issues without deleting any user files."""
+    sid = slot["id"]
+    paths = config.slot_paths(sid, state.slots_dir)
+    fixed: list[str] = []
+    errors: list[str] = []
+
+    # 1. Sync desktop binary from template if template is ready and slot exe is missing
+    if not os.path.exists(paths["exe_path"]) and template_downloader.get_template_info().get("ready"):
+        try:
+            slot_guard.provision_slot_files(slot, slots_dir=state.slots_dir)
+            fixed.append("已从官方绿色母版同步本槽位独立桌面程序")
+        except Exception as exc:
+            errors.append(f"同步桌面程序失败：{exc}")
+
+    # 2. Always heal settings.json anti-leak env vars + claude-code read-only blocker
+    try:
+        slot_guard.heal_slot_settings_env(slot, slots_dir=state.slots_dir)
+        slot_guard.ensure_claude_code_blocker_file(paths["user_data_dir"])
+        fixed.append("已自愈 20 项防封环境变量、红线权限与自动解压阻断")
+    except Exception as exc:
+        errors.append(f"防封配置自愈失败：{exc}")
+
+    # 3. Clear lock state if locked
+    lk = slot_guard.get_lock_state(sid, state.slots_dir)
+    if lk["locked"]:
+        try:
+            slot_guard.set_lock_state(sid, False, "用户一键检测修复解锁", slots_dir=state.slots_dir)
+            fixed.append("已解除拉闸锁定状态")
+        except Exception as exc:
+            errors.append(f"解锁失败：{exc}")
+
+    # 4. Flush local DNS cache (safe, fast, zero data risk)
+    if flush_dns:
+        try:
+            dns_r = platform_util.flush_dns_cache()
+            if dns_r.get("ok"):
+                fixed.append("已刷新本机 DNS 解析缓存")
+        except Exception as exc:
+            errors.append(f"刷新 DNS 缓存失败：{exc}")
+
+    # 5. Optional firewall re-lock (triggers UAC on Windows)
+    if fix_firewall:
+        fw = slot_guard.check_slot_firewall(sid, int(slot["local_port"]), state.slots_dir)
+        if not fw["ok"] and os.path.exists(paths["exe_path"]):
+            try:
+                _apply_slot_firewall(slot, state.slots_dir, remove_only=False)
+                state.invalidate_fw_cache(sid)
+                fixed.append("已重新施加内核级数学补集防火墙死锁")
+            except Exception as exc:
+                errors.append(f"防火墙死锁修复失败：{exc}")
+
+    # 6. Optional OS timezone sync (auto-backs up original timezone)
+    if fix_tz:
+        env_q = state.get_env_quick_cached()
+        geo = slot_guard.get_cached_geo(slot["expected_exit_ip"])
+        tz_cmp = platform_util.compare_os_tz_with_exit_geo(env_q["os_tz"], geo)
+        if not tz_cmp.get("ok"):
+            target_tz = (geo or {}).get("timezone") or slot.get("tz") or "America/Los_Angeles"
+            try:
+                cur_prefs = config.load_prefs(state.prefs_json)
+                cur_os = env_q["os_tz"]
+                platform_util.apply_os_timezone(target_tz)
+                if not cur_prefs.get("original_os_tz") and cur_os.get("tz"):
+                    config.save_prefs({"original_os_tz": cur_os["tz"]}, path=state.prefs_json)
+                with state.lock:
+                    state.env_cache = (0.0, {})
+                fixed.append(f"已同步系统时区至 {target_tz}（原时区已自动备份）")
+            except Exception as exc:
+                errors.append(f"同步系统时区失败：{exc}")
+
+    state.invalidate_fw_cache(sid)
+    slot_guard.append_slot_log(
+        sid,
+        f"[AutoFix] 一键修复完成：已修复 {len(fixed)} 项" + (f"，{len(errors)} 项需手动处理" if errors else ""),
+        "OK" if not errors else "WARN",
+        state.slots_dir,
+    )
+    diag = diagnose_slot_issues(state, slot)
+    return {"ok": len(errors) == 0, "fixed": fixed, "errors": errors, "diagnosis": diag}
 
 
 def _apply_slot_firewall(slot: dict, slots_dir: str, *, remove_only: bool = False) -> dict:
@@ -561,7 +741,7 @@ def make_handler(state: PanelState):
                     self.send_error(404)
                     return
                 if path == "/api/health":
-                    self._send_json(200, {"ok": True, "app": "SBClaude", "version": "2.0.0", "pid": os.getpid(), "port": state.port})
+                    self._send_json(200, {"ok": True, "app": "SBClaude", "version": "2.1.0", "pid": os.getpid(), "port": state.port})
                     return
                 if path == "/api/diagnostic/export":
                     sid = (qs.get("slot_id") or [""])[0]
@@ -596,6 +776,14 @@ def make_handler(state: PanelState):
                         self._send_json(200, {"ok": True, "slot_id": "", "all_hits": [], "claude_hits": [], "blocked_hits": [], "counts": {"total": 0, "claude": 0, "blocked": 0, "active_conns": 0}})
                         return
                     self._send_json(200, slot_account.get_slot_route_hits(slot, state.slots_dir))
+                    return
+                if path == "/api/slot/diagnose":
+                    sid = (qs.get("slot_id") or [""])[0]
+                    slot = state.store.get(sid) if sid else state.store.get_default_slot(prefs_path=state.prefs_json)
+                    if not slot:
+                        self._send_json(404, {"ok": False, "error": "未找到槽位"})
+                        return
+                    self._send_json(200, diagnose_slot_issues(state, slot))
                     return
                 if path == "/api/disk/overview":
                     self._send_json(200, slot_account.scan_disk_and_archives(state.store.list_slots(), state.slots_dir, config.REPO_ROOT))
@@ -785,6 +973,20 @@ def make_handler(state: PanelState):
                     if not slot:
                         raise ValueError("未找到槽位")
                     self._send_json(200, slot_account.refresh_slot_quota_live(slot, state.slots_dir))
+                    return
+
+                if path == "/api/slot/auto_fix":
+                    slot = state.store.get(str(body.get("slot_id") or ""))
+                    if not slot:
+                        raise ValueError("未找到槽位")
+                    res = auto_fix_slot_issues(
+                        state,
+                        slot,
+                        fix_firewall=bool(body.get("fix_firewall", False)),
+                        fix_tz=bool(body.get("fix_tz", False)),
+                        flush_dns=bool(body.get("flush_dns", True)),
+                    )
+                    self._send_json(200, res)
                     return
 
                 if path == "/api/slot/open_folder":

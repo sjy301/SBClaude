@@ -1,4 +1,4 @@
-/* SBClaude v2.0 — Offline Local Workbench Controller (Zero External Dependencies) */
+/* SBClaude v2.1 — Swiss Precision Light Studio Controller (100% Offline, Zero External Deps) */
 "use strict";
 
 const STATE = {
@@ -7,12 +7,14 @@ const STATE = {
   selectedDimKey: null,
   view: "overview",
   routeSubTab: "ips",        // ips | subs | rules
-  netSubTab: "monitor",      // monitor | traffic | firewall | host
+  netSubTab: "monitor",      // monitor | takeover | defense | host
   cleanSubTab: "residue",    // residue | disk
   hitFilter: "all",          // all | claude | blocked
   logFilter: "ALL",          // ALL | OK | WARN | ERROR
   nodeRegion: "ALL",
   nodeQuery: "",
+  diagnosis: null,
+  fixingNow: false,
   routeHits: null,
   liveConns: null,
   routesData: null,
@@ -24,21 +26,8 @@ const STATE = {
   routeStyle: "self_hosted",
   subInputMode: "url",
   clashTplContent: "",
-  inputs: {
-    cliCwd: "",
-    uriVal: "",
-    browserUrl: "https://claude.ai",
-  },
+  inputs: { cliCwd: "", uriVal: "" },
   busyQuotaSlots: new Set(),
-};
-
-const VIEW_META = {
-  overview: { title: "概览台", sub: "核心状态、6 维安全矩阵、Claude 专线命中流与实时日志" },
-  accounts: { title: "账号中心", sub: "独立邮箱识别、5 小时/每周额度监控、沙箱目录与一键启动" },
-  routes:   { title: "线路池", sub: "静态住宅 IP 池、可选中转订阅测速、自建节点与内置防护规则" },
-  network:  { title: "网络防御", sub: "11 项深度防泄漏体检、实时抓流、数学补集防火墙死锁与 DNS/时区" },
-  cleanup:  { title: "环境清理", sub: "100% 白盒安全归档（绝不永久删除），磁盘空间与历史归档一目了然" },
-  guide:    { title: "使用必读", sub: "新手 5 分钟上手清单、防封红线声明、自建 vs 链式与常见问题" },
 };
 
 const ROUTE_STYLE_LABELS = {
@@ -53,20 +42,74 @@ const BUILTIN_RULES_PREVIEW = [
   { group: "REJECT", kind: "防 QUIC 绕过", rule: "UDP / 443 -> REJECT", desc: "禁用 HTTP/3 UDP 直连，强制走 TCP 代理隧道" },
   { group: "REJECT", kind: "防 WebRTC 泄露", rule: "UDP / 3478, 3479, 5349, 19302, 19305 -> REJECT", desc: "封死 STUN/TURN 探针泄露真实宽带 IP" },
   { group: "REJECT", kind: "防 IPv6 / 私网穿透", rule: "IP-CIDR6 ::/0, 2607:6bc0::/48, RFC1918 -> REJECT", desc: "阻断 IPv6 与私网侧信道回环探测" },
-  { group: "CLAUDE", kind: "Claude 专线域名", rule: "24 个 Anthropic/Claude 核心与遥测域名 -> CLAUDE-DEDICATED", desc: "claude.ai, anthropic.com, claudeusercontent.com 等全量走专属落地" },
+  { group: "CLAUDE", kind: "Claude 专线域名", rule: "24 个 Anthropic/Claude 核心与遥测域名 -> CLAUDE-DEDICATED", desc: "claude.ai, anthropic.com, claudeusercontent.com 全量走专属落地" },
   { group: "CLAUDE", kind: "Anthropic IP 段", rule: "160.79.104.0/21, 153.61.224.0/22 -> CLAUDE-DEDICATED", desc: "按目标 IPv4 CIDR 兜底，防止直连 IP 逃逸" },
   { group: "PROXY",  kind: "默认全量出口", rule: "MATCH -> SLOT-PROXY", desc: "其余所有常规域名同样锁定在当前槽位出口，杜绝分流不一致" },
 ];
 
-/* ---------- Helpers ---------- */
+/* ---------- Helpers & Crisp Custom Inline SVG Country Flags ---------- */
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
 }
 
-function countryFlag(cc) {
+function flagSvg(cc, lg = false) {
   const code = String(cc || "").trim().toUpperCase();
-  if (!/^[A-Z]{2}$/.test(code)) return "🌐";
-  return String.fromCodePoint(0x1F1E6 + code.charCodeAt(0) - 65, 0x1F1E6 + code.charCodeAt(1) - 65);
+  const cls = lg ? "flag-svg lg" : "flag-svg";
+  const wrap = (inner) => `<svg class="${cls}" viewBox="0 0 24 16" aria-label="${esc(code || "GLOBE")}">${inner}</svg>`;
+  switch (code) {
+    case "US":
+      return wrap(
+        `<rect width="24" height="16" fill="#FFFFFF"/>` +
+        `<rect y="0" width="24" height="2" fill="#DC2626"/><rect y="4" width="24" height="2" fill="#DC2626"/>` +
+        `<rect y="8" width="24" height="2" fill="#DC2626"/><rect y="12" width="24" height="2" fill="#DC2626"/>` +
+        `<rect width="11" height="9" fill="#1E3A8A"/>` +
+        `<g fill="#FFFFFF"><circle cx="2.5" cy="2.5" r="0.8"/><circle cx="5.5" cy="2.5" r="0.8"/><circle cx="8.5" cy="2.5" r="0.8"/>` +
+        `<circle cx="4" cy="4.8" r="0.8"/><circle cx="7" cy="4.8" r="0.8"/><circle cx="2.5" cy="7" r="0.8"/><circle cx="5.5" cy="7" r="0.8"/><circle cx="8.5" cy="7" r="0.8"/></g>`
+      );
+    case "SG":
+      return wrap(
+        `<rect width="24" height="8" fill="#EF4444"/><rect y="8" width="24" height="8" fill="#FFFFFF"/>` +
+        `<circle cx="6.2" cy="4.1" r="2.6" fill="#FFFFFF"/><circle cx="7.2" cy="4.1" r="2.2" fill="#EF4444"/>` +
+        `<g fill="#FFFFFF"><circle cx="8.5" cy="3" r="0.55"/><circle cx="9.7" cy="3.9" r="0.55"/><circle cx="9.3" cy="5.2" r="0.55"/><circle cx="7.8" cy="5.2" r="0.55"/><circle cx="7.5" cy="3.9" r="0.55"/></g>`
+      );
+    case "JP":
+      return wrap(`<rect width="24" height="16" fill="#FFFFFF"/><circle cx="12" cy="8" r="4.3" fill="#DC2626"/>`);
+    case "HK":
+      return wrap(
+        `<rect width="24" height="16" fill="#DC2626"/>` +
+        `<g fill="#FFFFFF" transform="translate(12,8)"><circle cy="-3.1" r="1.4"/><circle cx="2.9" cy="-1" r="1.4"/><circle cx="1.8" cy="2.5" r="1.4"/><circle cx="-1.8" cy="2.5" r="1.4"/><circle cx="-2.9" cy="-1" r="1.4"/><circle r="1" fill="#DC2626"/></g>`
+      );
+    case "TW":
+      return wrap(
+        `<rect width="24" height="16" fill="#DC2626"/><rect width="12" height="8.5" fill="#1D4ED8"/>` +
+        `<circle cx="6" cy="4.25" r="2.2" fill="#FFFFFF"/>`
+      );
+    case "GB":
+    case "UK":
+      return wrap(
+        `<rect width="24" height="16" fill="#1E3A8A"/>` +
+        `<path d="M0 0 L24 16 M24 0 L0 16" stroke="#FFFFFF" stroke-width="3"/><path d="M0 0 L24 16 M24 0 L0 16" stroke="#DC2626" stroke-width="1.3"/>` +
+        `<path d="M12 0 V16 M0 8 H24" stroke="#FFFFFF" stroke-width="4.4"/><path d="M12 0 V16 M0 8 H24" stroke="#DC2626" stroke-width="2.4"/>`
+      );
+    case "KR":
+      return wrap(
+        `<rect width="24" height="16" fill="#FFFFFF"/>` +
+        `<path d="M8.5 8 A3.5 3.5 0 0 1 15.5 8 Z" fill="#DC2626"/><path d="M8.5 8 A3.5 3.5 0 0 0 15.5 8 Z" fill="#2563EB"/>` +
+        `<g stroke="#0F172A" stroke-width="1.1"><line x1="3" y1="3.5" x2="6" y2="2"/><line x1="18" y1="2" x2="21" y2="3.5"/><line x1="3" y1="12.5" x2="6" y2="14"/><line x1="18" y1="14" x2="21" y2="12.5"/></g>`
+      );
+    case "DE":
+      return wrap(`<rect width="24" height="5.4" fill="#111827"/><rect y="5.3" width="24" height="5.4" fill="#DC2626"/><rect y="10.6" width="24" height="5.4" fill="#FACC15"/>`);
+    case "CA":
+      return wrap(`<rect width="6" height="16" fill="#DC2626"/><rect x="6" width="12" height="16" fill="#FFFFFF"/><rect x="18" width="6" height="16" fill="#DC2626"/><path d="M12 4 L13.4 7.5 L15.5 7 L13.8 9.8 L14.5 11.8 L12 10.6 L9.5 11.8 L10.2 9.8 L8.5 7 L10.6 7.5 Z" fill="#DC2626"/>`);
+    case "AU":
+      return wrap(`<rect width="24" height="16" fill="#1E3A8A"/><rect width="11" height="7" fill="#1E3A8A"/><path d="M5.5 0 V7 M0 3.5 H11" stroke="#FFFFFF" stroke-width="2"/><path d="M5.5 0 V7 M0 3.5 H11" stroke="#DC2626" stroke-width="1"/><g fill="#FFFFFF"><circle cx="17.5" cy="4.5" r="1"/><circle cx="20" cy="8" r="0.9"/><circle cx="17" cy="12" r="1.1"/><circle cx="14.5" cy="8.2" r="0.8"/><circle cx="6" cy="11.5" r="1.3"/></g>`);
+    case "NL":
+      return wrap(`<rect width="24" height="5.4" fill="#DC2626"/><rect y="5.3" width="24" height="5.4" fill="#FFFFFF"/><rect y="10.6" width="24" height="5.4" fill="#1D4ED8"/>`);
+    case "FR":
+      return wrap(`<rect width="8" height="16" fill="#1D4ED8"/><rect x="8" width="8" height="16" fill="#FFFFFF"/><rect x="16" width="8" height="16" fill="#DC2626"/>`);
+    default:
+      return wrap(`<rect width="24" height="16" fill="#EFF6FF"/><circle cx="12" cy="8" r="5.5" fill="none" stroke="#2563EB" stroke-width="1.3"/><ellipse cx="12" cy="8" rx="2.5" ry="5.5" fill="none" stroke="#2563EB" stroke-width="1.1"/><line x1="6.6" y1="8" x2="17.4" y2="8" stroke="#2563EB" stroke-width="1.1"/>`);
+  }
 }
 
 function daysUntil(dateStr) {
@@ -111,9 +154,7 @@ function activeSlot() {
 function isTypingInView() {
   const el = document.activeElement;
   if (!el) return false;
-  const tag = el.tagName;
-  if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") return false;
-  return Boolean(el.closest("#viewMount"));
+  return ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) && Boolean(el.closest("#viewMount"));
 }
 
 function copyText(text, okMsg = "已复制到剪贴板 ✅") {
@@ -122,30 +163,15 @@ function copyText(text, okMsg = "已复制到剪贴板 ✅") {
     .catch(() => toast("剪贴板复制失败，请手动复制", true));
 }
 
-function toggleMobileRail() {
-  document.getElementById("sidebarRail").classList.toggle("open");
-}
-
-function openModal(id) {
-  const el = document.getElementById(id);
-  if (el) el.classList.add("open");
-}
-
-function closeModal(id) {
-  const el = document.getElementById(id);
-  if (el) el.classList.remove("open");
-}
+function openModal(id) { const el = document.getElementById(id); if (el) el.classList.add("open"); }
+function closeModal(id) { const el = document.getElementById(id); if (el) el.classList.remove("open"); }
 
 /* ---------- Navigation & Data Sync ---------- */
 function switchView(viewName) {
-  if (!VIEW_META[viewName]) return;
   STATE.view = viewName;
-  document.getElementById("sidebarRail").classList.remove("open");
-  document.querySelectorAll(".nav-item").forEach(btn => {
+  document.querySelectorAll(".pnav-item").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.view === viewName);
   });
-  document.getElementById("pageTitle").textContent = VIEW_META[viewName].title;
-  document.getElementById("pageSub").textContent = VIEW_META[viewName].sub;
   const mount = document.getElementById("viewMount");
   mount.classList.remove("view-enter");
   void mount.offsetWidth;
@@ -158,6 +184,7 @@ function selectSlot(sid) {
   STATE.selectedSlotId = sid;
   STATE.selectedDimKey = null;
   STATE.routeHits = null;
+  STATE.diagnosis = null;
   STATE.liveConns = null;
   renderCurrentView();
   fetchViewSupplements();
@@ -169,7 +196,7 @@ async function refreshAll(silent = false) {
     if (!STATE.selectedSlotId && STATE.data.slots && STATE.data.slots.length) {
       STATE.selectedSlotId = STATE.data.default_slot_id || STATE.data.slots[0].id;
     }
-    updateChrome();
+    updateTopChrome();
     if (!silent || !isTypingInView()) {
       renderCurrentView();
     }
@@ -183,15 +210,20 @@ async function fetchViewSupplements(silent = false) {
   const s = activeSlot();
   try {
     if (STATE.view === "overview" && s) {
-      STATE.routeHits = await api("/api/slot/route_hits?slot_id=" + encodeURIComponent(s.id));
-      if (!silent || !isTypingInView()) renderRouteHitsSection();
+      const [rh, dg] = await Promise.all([
+        api("/api/slot/route_hits?slot_id=" + encodeURIComponent(s.id)),
+        api("/api/slot/diagnose?slot_id=" + encodeURIComponent(s.id)),
+      ]);
+      STATE.routeHits = rh;
+      STATE.diagnosis = dg;
+      if (!silent || !isTypingInView()) renderCurrentView();
     } else if (STATE.view === "routes") {
       const [rt, sb] = await Promise.all([api("/api/routes/overview"), api("/api/subs/list")]);
       STATE.routesData = rt;
       STATE.subsData = sb.subscriptions || [];
       if (!silent || !isTypingInView()) renderCurrentView();
     } else if (STATE.view === "network" && s) {
-      if (STATE.netSubTab === "traffic") {
+      if (STATE.netSubTab === "takeover") {
         const [cn, rh] = await Promise.all([
           api("/api/slot/connections?slot_id=" + encodeURIComponent(s.id)),
           api("/api/slot/route_hits?slot_id=" + encodeURIComponent(s.id)),
@@ -210,13 +242,10 @@ async function fetchViewSupplements(silent = false) {
       STATE.diskData = dk;
       if (!silent || !isTypingInView()) renderCurrentView();
     }
-  } catch (_e) {
-    // non-fatal background poll error
-  }
+  } catch (_e) {}
 }
 
-/* ---------- Topbar & Sidebar Chrome ---------- */
-function updateChrome() {
+function updateTopChrome() {
   const d = STATE.data;
   if (!d) return;
   const slots = d.slots || [];
@@ -226,47 +255,24 @@ function updateChrome() {
 
   document.getElementById("nbAccounts").textContent = String(slots.length);
   document.getElementById("nbRoutes").textContent = String(slots.length + (d.ip_pool_count || 0));
+  document.getElementById("nbNetwork").textContent = lockedCnt > 0 ? "锁" : "";
+  document.getElementById("nbCleanup").textContent = resItems.length ? String(resItems.length) : "";
 
-  const nbClean = document.getElementById("nbCleanup");
-  nbClean.textContent = resItems.length ? String(resItems.length) : "";
-  nbClean.classList.toggle("warn", resItems.length > 0);
-
-  const nbNet = document.getElementById("nbNetwork");
-  nbNet.textContent = lockedCnt > 0 ? "锁" : "";
-  nbNet.classList.toggle("warn", lockedCnt > 0);
-
-  document.getElementById("osChip").textContent = d.platform === "windows" ? "Windows" : (d.platform === "macos" ? "macOS" : d.platform);
-
-  const envChip = document.getElementById("envChip");
-  envChip.className = "meta-chip clickable " + (resItems.length === 0 ? "ok" : "warn");
-  envChip.textContent = resItems.length === 0 ? "本机环境纯净" : `发现 ${resItems.length} 处旧残留`;
-
-  const pulse = document.getElementById("railPulse");
-  const title = document.getElementById("railStatusTitle");
-  const meta = document.getElementById("railStatusMeta");
+  const dot = document.getElementById("globalStatusDot");
+  const txt = document.getElementById("globalStatusText");
   if (lockedCnt > 0) {
-    pulse.className = "pulse-dot err";
-    title.textContent = `${lockedCnt} 个槽位已拉闸`;
+    dot.className = "s-dot err";
+    txt.textContent = `${lockedCnt} 个拉闸`;
   } else if (runningCnt > 0) {
-    pulse.className = "pulse-dot safe";
-    title.textContent = `${runningCnt} 个槽位守护运行中`;
+    dot.className = "s-dot safe";
+    txt.textContent = `${runningCnt} 个守护中`;
   } else {
-    pulse.className = "pulse-dot warn";
-    title.textContent = slots.length ? `${slots.length} 个槽位待命就绪` : "等待配置首个槽位";
+    dot.className = "s-dot warn";
+    txt.textContent = slots.length ? `${slots.length} 个待命` : "未建账号";
   }
-  meta.textContent = `${d.mihomo_ready ? "Mihomo 就绪" : "内置转发模式"} · ${d.host_route_ip || "127.0.0.1"}`;
-
-  const autoBtn = document.getElementById("btnAutostartRail");
-  autoBtn.classList.toggle("on", Boolean(d.autostart_enabled));
-  autoBtn.textContent = d.autostart_enabled ? "自启: 开" : "自启: 关";
-
-  const strictBtn = document.getElementById("btnStrictRail");
-  strictBtn.classList.toggle("strict-on", Boolean(d.strict_mode));
-  strictBtn.textContent = d.strict_mode ? "严格: 开" : "严格: 关";
 
   const upg = d.upgrade_state || {};
-  const upgBtn = document.getElementById("btnSafeUpgTop");
-  upgBtn.disabled = Boolean(upg.running);
+  document.getElementById("btnSafeUpgTop").disabled = Boolean(upg.running);
   const upgBanner = document.getElementById("globalUpgradeBanner");
   if (upg.running || (upg.stage && upg.stage !== "idle" && upg.message)) {
     const cls = upg.ok === false ? "err" : (upg.ok === true ? "ok" : "info");
@@ -281,11 +287,10 @@ function updateChrome() {
   }
 }
 
-/* ---------- Master View Router ---------- */
 function renderCurrentView() {
   const mount = document.getElementById("viewMount");
   if (!STATE.data) {
-    mount.innerHTML = `<div class="empty-state"><p>正在加载 SBClaude 本地保护内核...</p></div>`;
+    mount.innerHTML = `<div class="empty-state"><p>正在连接 SBClaude 本地保护内核...</p></div>`;
     return;
   }
   switch (STATE.view) {
@@ -299,7 +304,7 @@ function renderCurrentView() {
   }
 }
 
-/* ---------- VIEW 1: OVERVIEW ---------- */
+/* ---------- VIEW 1: OVERVIEW (Asymmetric 12-Col Light Bento) ---------- */
 function renderSlotSelectorBar() {
   const slots = (STATE.data && STATE.data.slots) || [];
   if (!slots.length) return "";
@@ -307,45 +312,41 @@ function renderSlotSelectorBar() {
     ${slots.map(s => {
       const dotCls = s.lock_state.locked ? "err" : (s.runtime.any_running ? "safe" : "warn");
       return `<button class="slot-pill ${s.id === STATE.selectedSlotId ? "active" : ""}" onclick="selectSlot('${esc(s.id)}')">
-        <span class="pulse-dot ${dotCls}"></span>
+        <span class="s-dot ${dotCls}"></span>
         <span>${esc(s.name)}</span>
-        <span class="mono" style="opacity:.7;font-size:11px">:${s.local_port}</span>
-        ${s.is_default ? `<span class="badge brand" style="padding:1px 6px;font-size:10px">默认</span>` : ""}
+        <span class="mono" style="opacity:.65;font-size:11px">:${s.local_port}</span>
+        ${s.is_default ? `<span class="badge teal" style="padding:1px 6px;font-size:10px">默认</span>` : ""}
       </button>`;
     }).join("")}
-    <button class="btn sm soft" onclick="openSlotModal(null)">+ 新增账号</button>
+    <button class="btn sm soft" onclick="openSlotModal(null)">+ 新增槽位</button>
   </div>`;
 }
 
 function renderShieldRadarSVG(stateKind) {
-  const strokeMain = stateKind === "safe" ? "#15845E" : (stateKind === "locked" ? "#C8352B" : "#C96442");
-  const gradA = stateKind === "safe" ? "#26AE7D" : (stateKind === "locked" ? "#E24E43" : "#E3845E");
-  const gradB = stateKind === "safe" ? "#116E4E" : (stateKind === "locked" ? "#A8241B" : "#B14E2E");
-  const caption = stateKind === "safe" ? "守护运行中" : (stateKind === "locked" ? "已拉闸锁定" : "待命就绪");
-  return `<div class="shield-stage">
-    <div class="shield-radar ${stateKind}">
-      <div class="radar-ring"></div>
-      <div class="radar-ring r2"></div>
-      <svg class="shield-core-svg" viewBox="0 0 120 120" aria-hidden="true">
-        <defs>
-          <linearGradient id="heroGrad_${stateKind}" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stop-color="${gradA}"/>
-            <stop offset="100%" stop-color="${gradB}"/>
-          </linearGradient>
-        </defs>
-        <circle cx="60" cy="60" r="54" fill="none" stroke="${strokeMain}" stroke-opacity="0.24" stroke-width="1.5" stroke-dasharray="6 6" class="shield-orbit-ring"/>
-        <circle cx="60" cy="60" r="45" fill="none" stroke="${strokeMain}" stroke-opacity="0.14" stroke-width="1"/>
-        <path d="M60 18 L92 31 V59 C92 79 78.5 93.8 60 101 C41.5 93.8 28 79 28 59 V31 Z" fill="url(#heroGrad_${stateKind})"/>
-        <g stroke="#FFFDF9" stroke-width="3.6" stroke-linecap="round" class="shield-star-burst">
-          <line x1="60" y1="38" x2="60" y2="78"/>
-          <line x1="40" y1="58" x2="80" y2="58"/>
-          <line x1="46" y1="44" x2="74" y2="72"/>
-          <line x1="74" y1="44" x2="46" y2="72"/>
-        </g>
-        <circle cx="60" cy="58" r="4.5" fill="#FFFDF9"/>
-      </svg>
-    </div>
-    <div class="shield-caption ${stateKind}">${caption}</div>
+  const strokeMain = stateKind === "safe" ? "#0D9488" : (stateKind === "locked" ? "#DC2626" : "#2563EB");
+  const gradA = stateKind === "safe" ? "#14B8A6" : (stateKind === "locked" ? "#EF4444" : "#3B82F6");
+  const gradB = stateKind === "safe" ? "#0F766E" : (stateKind === "locked" ? "#B91C1C" : "#1D4ED8");
+  return `<div class="shield-radar ${stateKind}">
+    <div class="radar-ring"></div>
+    <div class="radar-ring r2"></div>
+    <svg class="shield-core-svg" viewBox="0 0 120 120" aria-hidden="true">
+      <defs>
+        <linearGradient id="hGrad_${stateKind}" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="${gradA}"/>
+          <stop offset="100%" stop-color="${gradB}"/>
+        </linearGradient>
+      </defs>
+      <circle cx="60" cy="60" r="54" fill="none" stroke="${strokeMain}" stroke-opacity="0.24" stroke-width="1.5" stroke-dasharray="6 6" class="shield-orbit-ring"/>
+      <circle cx="60" cy="60" r="45" fill="none" stroke="${strokeMain}" stroke-opacity="0.14" stroke-width="1"/>
+      <path d="M60 18 L92 31 V59 C92 79 78.5 93.8 60 101 C41.5 93.8 28 79 28 59 V31 Z" fill="url(#hGrad_${stateKind})"/>
+      <g stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round" class="shield-star-burst">
+        <line x1="60" y1="38" x2="60" y2="78"/>
+        <line x1="40" y1="58" x2="80" y2="58"/>
+        <line x1="46" y1="44" x2="74" y2="72"/>
+        <line x1="74" y1="44" x2="46" y2="72"/>
+      </g>
+      <circle cx="60" cy="58" r="4.5" fill="#FFFFFF"/>
+    </svg>
   </div>`;
 }
 
@@ -354,13 +355,34 @@ function buildSixDims(s) {
   if (gateDims.length) return gateDims;
   const tzOk = s.tz_check && s.tz_check.ok;
   return [
-    { key: "tz", title: "时区与地区", ok: tzOk, status: tzOk ? "ok" : "warn", summary: tzOk ? "与出口一致" : "待对齐", detail: (s.tz_check && s.tz_check.summary) || "点击 6 维体检确认" },
+    { key: "tz", title: "时区与地区", ok: tzOk, status: tzOk ? "ok" : "warn", summary: tzOk ? "与出口一致" : "待对齐", detail: (s.tz_check && s.tz_check.summary) || "点击 6 维复检确认" },
     { key: "traffic", title: "专属端口", ok: s.port_alive, status: s.port_alive ? "ok" : "warn", summary: s.port_alive ? "端口在线" : "未启动", detail: `127.0.0.1:${s.local_port} (${ROUTE_STYLE_LABELS[s.route_style] || s.mode})` },
-    { key: "dns", title: "DNS·IPv6·WebRTC", ok: s.firewall.ok, status: s.firewall.ok ? "ok" : "err", summary: s.firewall.ok ? "已阻断" : "未上锁", detail: "禁用非代理 UDP、WebRTC STUN、QUIC/443 与全部 IPv6 流量" },
+    { key: "dns", title: "DNS·IPv6·WebRTC", ok: s.firewall.ok, status: s.firewall.ok ? "ok" : "err", summary: s.firewall.ok ? "已全面阻断" : "未上锁", detail: "禁用非代理 UDP、WebRTC STUN、QUIC/443 与全部 IPv6 流量" },
     { key: "fw", title: "防火墙死锁", ok: s.firewall.ok, status: s.firewall.ok ? "ok" : "err", summary: s.firewall.summary, detail: `数学补集封禁除 127.0.0.1:${s.local_port} 外全部 TCP/UDP/IPv6 出站` },
-    { key: "ip", title: "绑定出口 IP", ok: !s.lock_state.locked, status: s.lock_state.locked ? "err" : "ok", summary: s.expected_exit_ip, detail: `48h 切换次数=${s.cnt_48h}；运行中漂移立即强杀拉闸` },
-    { key: "cli", title: "Claude Code CLI", ok: s.cli_ready, status: s.cli_ready ? "ok" : "warn", summary: s.cli_ready ? "隔离已就绪" : "可选未同步", detail: `独立锁墙副本 ${s.cli_exe_name} 与受控环境变量` },
+    { key: "ip", title: "绑定出口 IP", ok: !s.lock_state.locked, status: s.lock_state.locked ? "err" : "ok", summary: s.expected_exit_ip, detail: `48h 切换 ${s.cnt_48h} 次；运行中漂移立即强杀拉闸` },
+    { key: "cli", title: "Claude Code CLI", ok: s.cli_ready, status: s.cli_ready ? "ok" : "warn", summary: s.cli_ready ? "隔离已就绪" : "按需下载", detail: `独立锁墙副本 ${s.cli_exe_name} 与受控防封环境变量` },
   ];
+}
+
+function parseLogEntry(line) {
+  const m = String(line || "").match(/^\[(\d{4}-\d{2}-\d{2}\s+(\d{2}:\d{2}:\d{2}))\]\s+\[(OK|WARN|ERROR|INFO)\]\s*(.*)$/);
+  if (m) return { ts: m[2], level: m[3], msg: m[4] };
+  const lvl = line.includes("[ERROR]") ? "ERROR" : (line.includes("[WARN]") ? "WARN" : (line.includes("[OK]") ? "OK" : "INFO"));
+  return { ts: "--:--:--", level: lvl, msg: line };
+}
+
+function renderLightLogsHTML(s) {
+  const logs = (s && s.logs) || [];
+  const parsed = logs.map(parseLogEntry).reverse();
+  const filtered = STATE.logFilter === "ALL" ? parsed : parsed.filter(x => x.level === STATE.logFilter);
+  if (!filtered.length) return `<div class="card-sub" style="padding:18px 6px">暂无匹配日志记录。</div>`;
+  const tagTxt = { OK: "通过", WARN: "提醒", ERROR: "拦截", INFO: "记录" };
+  return filtered.slice(0, 60).map(item => `<div class="log-entry ${item.level}">
+    <span class="log-bullet"></span>
+    <span class="log-ts">${esc(item.ts)}</span>
+    <span class="log-tag">${tagTxt[item.level] || "记录"}</span>
+    <span class="log-msg">${esc(item.msg)}</span>
+  </div>`).join("");
 }
 
 function renderOverviewHTML() {
@@ -368,79 +390,119 @@ function renderOverviewHTML() {
   const s = activeSlot();
   if (!s) {
     return `<div class="empty-state">
-      ${renderShieldRadarSVG("standby")}
-      <h2>欢迎使用 SBClaude v2.0 本地网络工作台</h2>
-      <p>为每个 Claude 桌面端与付费 CLI 提供独立沙箱目录、独立本地代理端口与内核级数学补集防火墙死锁。支持「自建加密节点直连」与「静态住宅 IP + 订阅中转链」，100% 本机离线运行。</p>
+      <div style="display:flex;justify-content:center">${renderShieldRadarSVG("standby")}</div>
+      <h2>欢迎使用 SBClaude v2.1 本地安全网络工作台</h2>
+      <p>为每个 Claude 桌面版与付费 CLI 提供独立沙箱、独立本地代理与内核级数学补集防火墙死锁。支持「自建直连节点」与「住宅 IP + 订阅中转链」，100% 离线安全运行。</p>
       <div class="action-bar" style="justify-content:center">
-        <button class="btn primary" onclick="openSlotModal(null)">+ 新建首个隔离账号槽位</button>
-        <button class="btn soft" onclick="switchView('guide')">📖 先看新手使用必读</button>
+        <button class="btn primary" onclick="openSlotModal(null)">+ 新建首个隔离账号</button>
+        <button class="btn soft" onclick="switchView('guide')">📖 新手使用必读</button>
       </div>
     </div>`;
   }
 
   const stateKind = s.lock_state.locked ? "locked" : (s.runtime.any_running ? "safe" : "standby");
+  const stateLabel = stateKind === "safe" ? "守护运行中" : (stateKind === "locked" ? "已拉闸锁定" : "待命就绪");
   const acct = s.account || {};
   const geo = s.geo || {};
-  const flag = countryFlag(geo.countryCode);
-  const geoTxt = geo.countryCode ? `${flag} ${geo.countryCode}${geo.city ? " · " + geo.city : ""}` : "🌐 待探测地区";
+  const countryCode = geo.countryCode || "";
+  const cityLabel = countryCode ? `${countryCode}${geo.city ? " · " + geo.city : ""}` : "待探测归属地";
   const dims = buildSixDims(s);
   const activeDim = dims.find(x => x.key === STATE.selectedDimKey) || dims[0];
+  const diag = STATE.diagnosis;
   const tpl = d.template || {};
   const cliTpl = d.cli_template || {};
   const dl = d.download_state || {};
   const cdl = d.cli_download_state || {};
 
+  const diagHealthy = diag ? diag.healthy : (s.firewall.ok && !s.lock_state.locked && s.exe_ready);
+  const diagIssues = diag ? diag.issue_count : 0;
+
   return `
     ${renderSlotSelectorBar()}
-    <div class="card">
-      <div class="hero-grid">
+
+    <!-- Top Asymmetric 12-Col Hero Bento -->
+    <div class="bento-12">
+      <!-- Left 4 cols: Shield + Exit Country SVG Flag & IP DIRECTLY below the shield -->
+      <div class="span-4 shield-pillar ${stateKind}">
         ${renderShieldRadarSVG(stateKind)}
-        <div>
-          <div class="hero-top-row">
-            <h2 class="hero-name">${esc(s.name)}</h2>
-            ${s.is_default ? `<span class="badge brand">默认主槽</span>` : ""}
-            ${acct.plan_label ? `<span class="badge dark">${esc(acct.plan_label)}</span>` : ""}
-            <span class="badge">${esc(ROUTE_STYLE_LABELS[s.route_style] || s.mode)}</span>
-            <span class="badge ${s.logged_in.logged_in ? "jade" : "amber"}">${s.logged_in.logged_in ? "已登录" : "待登录"}</span>
-            <span class="ip-capsule" style="margin-left:auto" onclick="copyText('${esc(s.expected_exit_ip)}','已复制绑定出口 IP')" title="点击复制出口 IP">
-              <span>${geoTxt}</span>
-              <span>${esc(s.expected_exit_ip)}</span>
-            </span>
-          </div>
-          ${acct.email ? `<div class="acct-email" style="margin-bottom:4px">登录账号：${esc(acct.email)}</div>` : ""}
-          <div class="route-line">
-            <span>本地专属通道</span>
-            <strong>127.0.0.1:${s.local_port}</strong>
-            <span>──►</span>
-            <strong>${esc(s.expected_exit_ip)}</strong>
-            <span style="opacity:.6">|</span>
-            <span>48h 变更 ${s.cnt_48h} 次</span>
-            <span style="opacity:.6">|</span>
-            <span>${esc(s.tz)}</span>
-          </div>
+        <div class="shield-state-badge ${stateKind}">
+          <span class="s-dot ${stateKind === "safe" ? "safe" : (stateKind === "locked" ? "err" : "warn")}"></span>
+          <span>${stateLabel}</span>
+        </div>
 
-          ${s.lock_state.locked ? `<div class="callout err"><div><strong>已触发 Fail-Closed 拉闸锁定：</strong>${esc(s.lock_state.reason || "")}</div><button class="btn sm primary" onclick="checkSlot('${esc(s.id)}', true)">复检并解锁</button></div>` : ""}
-          ${!s.firewall.ok ? `<div class="callout warn"><div><strong>尚未施加内核防火墙死锁（${esc(s.firewall.summary)}）：</strong>为防裸连，启动将被硬拦截。</div><button class="btn sm primary" onclick="applyFirewall('${esc(s.id)}')">立即施加死锁</button></div>` : ""}
-          ${s.tz_check && !s.tz_check.ok ? `<div class="callout warn"><div><strong>系统时区提醒：</strong>${esc(s.tz_check.summary)}</div><button class="btn sm soft" onclick="syncOsTimezone('${esc((geo.timezone || s.tz))}')">一键同步时区</button></div>` : ""}
+        <div class="shield-exit-card" onclick="copyText('${esc(s.expected_exit_ip)}','已复制绑定出口 IP')" title="点击复制出口公网 IP">
+          <div class="shield-exit-top">
+            ${flagSvg(countryCode, true)}
+            <span>${esc(cityLabel)}</span>
+          </div>
+          <div class="shield-exit-ip">${esc(s.expected_exit_ip)}</div>
+          <div class="shield-exit-meta">127.0.0.1:${s.local_port} · 48h 变更 ${s.cnt_48h} 次</div>
+          <div class="shield-exit-meta">${esc(s.tz)}</div>
+        </div>
+      </div>
 
+      <!-- Right 8 cols: Command & One-Click Diagnose/Auto-Fix Hub -->
+      <div class="span-8 command-hub">
+        <div class="hub-header">
+          <div>
+            <div class="hub-title-row">
+              <h2 class="hub-title">${esc(s.name)}</h2>
+              ${s.is_default ? `<span class="badge teal">默认主槽</span>` : ""}
+              ${acct.plan_label ? `<span class="badge dark">${esc(acct.plan_label)}</span>` : ""}
+              <span class="badge">${esc(ROUTE_STYLE_LABELS[s.route_style] || s.mode)}</span>
+              <span class="badge ${s.logged_in.logged_in ? "teal" : "claude"}">${s.logged_in.logged_in ? "已登录" : "待登录"}</span>
+            </div>
+            <div class="hub-email">
+              ${acct.email ? `登录邮箱：${esc(acct.email)}` : "未检测到登录邮箱（登录后自动识别，或点击编辑手动备注）"}
+              ${s.expire_at ? ` · 静态 IP 到期 ${esc(s.expire_at)}` : ""}
+            </div>
+          </div>
           <div class="action-bar">
-            ${s.runtime.running
-              ? `<button class="btn jade" onclick="startDesktop('${esc(s.id)}')">切回桌面窗口</button>
-                 <button class="btn danger" onclick="stopSlot('${esc(s.id)}')">停止本槽位</button>`
-              : `<button class="btn primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || !s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>🚀 安全启动桌面端</button>`}
-            <button class="btn soft" onclick="launchCliPrompt('${esc(s.id)}')" ${(!s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>&gt;_ 启动 CLI</button>
-            <span class="split-group">
-              <button class="btn soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')">🌐 隔离浏览器</button>
-              <button class="btn soft split-right" onclick="openAdsPower('${esc(s.id)}')" title="打开专业指纹浏览器 AdsPower 并复制本地端口">AdsPower</button>
-            </span>
-            <button class="btn soft" onclick="checkSlot('${esc(s.id)}', false)">6 维门禁复检</button>
-            <button class="btn ghost" onclick="openSlotFolder('${esc(s.id)}', '')">📁 打开沙箱</button>
+            <button class="btn sm soft" onclick="openSlotFolder('${esc(s.id)}', '')">📁 打开沙箱</button>
+            <button class="btn sm ghost" onclick="openSlotModal('${esc(s.id)}')">编辑</button>
           </div>
         </div>
+
+        <!-- Primary Action Row -->
+        <div class="action-bar">
+          ${s.runtime.running
+            ? `<button class="btn teal" onclick="startDesktop('${esc(s.id)}')">切回桌面窗口</button>
+               <button class="btn danger-soft" onclick="stopSlot('${esc(s.id)}')">⏹ 停止本槽位</button>`
+            : `<button class="btn primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || !s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>🚀 安全启动桌面端</button>`}
+          <button class="btn soft" onclick="launchCliPrompt('${esc(s.id)}')" ${(!s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>&gt;_ 启动 CLI</button>
+          <span class="split-group">
+            <button class="btn soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')">🌐 隔离浏览器</button>
+            <button class="btn soft split-right" onclick="openAdsPower('${esc(s.id)}')">AdsPower</button>
+          </span>
+          <button class="btn soft" onclick="checkSlot('${esc(s.id)}', false)">6 维门禁复检</button>
+        </div>
+
+        <!-- NEW: Detect & One-Click Auto-Fix Card -->
+        <div class="autofix-box ${diagHealthy ? "healthy" : "issues"}">
+          <div class="autofix-head">
+            <div>
+              <strong style="font-size:13.5px">${diagHealthy ? "✅ 槽位健康自检全绿通过" : `⚡ 检测到 ${diagIssues} 项异常 / 待处理项`}</strong>
+              <div class="card-sub">${diag ? `上次检测 ${esc(diag.checked_at)} · 自动覆盖防封变量、DNS 缓存、防火墙死锁、解锁与时区对齐` : "点击右侧立即检测当前槽位防护状态并一键修复"}</div>
+            </div>
+            <div class="action-bar">
+              <button class="btn sm soft" onclick="runDiagnoseNow('${esc(s.id)}')">🔍 立即检测</button>
+              <button class="btn sm ${diagHealthy ? "teal" : "blue"}" id="btnAutoFixNow" onclick="runSlotAutoFix('${esc(s.id)}')" ${STATE.fixingNow ? "disabled" : ""}>
+                ${STATE.fixingNow ? "修复中..." : "⚡ 一键检测并修复"}
+              </button>
+            </div>
+          </div>
+          ${diag && diag.checks ? `<div class="autofix-chips">
+            ${diag.checks.map(c => `<span class="af-chip ${c.ok ? "ok" : c.severity}" title="${esc(c.detail)}">
+              <span>${c.ok ? "✓" : "!"}</span><span>${esc(c.title)}</span>
+            </span>`).join("")}
+          </div>` : ""}
+        </div>
+
+        ${s.lock_state.locked ? `<div class="callout err" style="margin-bottom:0"><div><strong>Fail-Closed 拉闸锁定：</strong>${esc(s.lock_state.reason || "")}</div><button class="btn xs primary" onclick="checkSlot('${esc(s.id)}', true)">复检解锁</button></div>` : ""}
       </div>
     </div>
 
-    <!-- 6-Dim Security Matrix -->
+    <!-- 6-Dim Security Strip -->
     <div class="card">
       <div class="card-head">
         <h3 class="card-title">6 维 Fail-Closed 安全矩阵</h3>
@@ -454,7 +516,7 @@ function renderOverviewHTML() {
           const st = dm.status || (dm.ok ? "ok" : "err");
           const sel = activeDim && activeDim.key === dm.key ? "selected" : "";
           return `<div class="dim-tile ${st} ${sel}" onclick="selectDim('${esc(dm.key)}')">
-            <div class="dim-k">${esc(dm.title)}</div>
+            <div class="dim-k"><span class="dim-dot"></span><span>${esc(dm.title)}</span></div>
             <div class="dim-v">${esc(dm.summary)}</div>
           </div>`;
         }).join("")}
@@ -462,52 +524,63 @@ function renderOverviewHTML() {
       ${activeDim ? `<div class="dim-drawer"><strong>${esc(activeDim.title)}：</strong>${esc(activeDim.detail || activeDim.summary)}</div>` : ""}
     </div>
 
-    <!-- Live Claude Route-Hit Telemetry + Logs -->
-    <div class="telemetry-split">
-      <div class="card" id="routeHitsCard">${buildRouteHitsInnerHTML()}</div>
-      <div class="card">
+    <!-- Lower Asymmetric 12-Col Split: Route Hits (7) + Light Editorial Log Timeline (5) -->
+    <div class="bento-12">
+      <div class="span-7 card" style="margin-bottom:0" id="routeHitsCard">${buildRouteHitsInnerHTML()}</div>
+      <div class="span-5 card" style="margin-bottom:0">
         <div class="card-head">
-          <h3 class="card-title">护盾实时审计日志</h3>
+          <h3 class="card-title">护盾事件日志</h3>
           <div class="action-bar">
-            ${["ALL", "OK", "WARN", "ERROR"].map(lv => `<button class="btn xs ${STATE.logFilter === lv ? "primary" : "ghost"}" onclick="setLogFilter('${lv}')">${lv === "ALL" ? "全部" : lv}</button>`).join("")}
+            ${[["ALL","全部"],["OK","通过"],["WARN","提醒"],["ERROR","拦截"]].map(([lv, lb]) =>
+              `<button class="btn xs ${STATE.logFilter === lv ? "primary" : "soft"}" onclick="setLogFilter('${lv}')">${lb}</button>`
+            ).join("")}
           </div>
         </div>
-        <div class="console-box" id="shieldLogBox">${renderLogsInnerHTML(s)}</div>
+        <div class="light-log-feed" id="shieldLogBox">${renderLightLogsHTML(s)}</div>
       </div>
     </div>
 
-    <!-- Official Dual Templates -->
+    <!-- Official Client Download Center with Mandatory Protection Notice -->
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">官方双模板中心（严格经专属代理安全拉取）</h3>
-          <div class="card-sub">彻底阻断官方自动更新防穿墙；需要升级时点击顶部「安全升级」自动停机验签并重锁防火墙</div>
+          <h3 class="card-title">官方 Claude 客户端安全下载与更新中心</h3>
+          <div class="card-sub">全程经当前槽位独立住宅代理拉取官方包并校验数字签名，绿色解压不污染系统盘</div>
         </div>
-        <button class="btn sm primary" onclick="runSafeUpgrade()">⬆️ 一键安全升级</button>
+        <button class="btn sm primary" onclick="runSafeUpgrade()">⬆️ 一键安全升级全部</button>
       </div>
+
+      <div class="callout warn">
+        <div>
+          <strong>⚠️ 重要保护说明（必读）：必须通过此处下载和更新官方 Claude 客户端，才能受到 SBClaude 防火墙死锁与防泄露保护！</strong><br/>
+          请勿使用官网默认安装包安装或点击客户端内自带更新（自动更新会更换程序路径并绕过防火墙，导致真实 IP 裸连泄露）。每次新版发布时，点击右上角「一键安全升级全部」即可安全停机更新并自动重锁防火墙。
+        </div>
+      </div>
+
       <div class="grid-2">
-        <div class="route-card">
-          <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong>官方桌面端模板</strong>
-            <span class="badge ${tpl.ready ? "jade" : "amber"}">${tpl.ready ? ("已就绪 v" + esc(tpl.version || "?")) : "尚未下载"}</span>
+        <div class="client-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <strong>Claude 桌面版程序（绿色母版 · 下载一次多号复用）</strong>
+            <span class="badge ${tpl.ready ? "teal" : "claude"}">${tpl.ready ? ("母版就绪 v" + esc(tpl.version || "?")) : "尚未下载母版"}</span>
           </div>
-          <div class="card-sub">${dl.running ? esc(dl.message) : (s.exe_ready ? `当前槽位副本 ${esc(s.exe_name)} 已同步` : "下载后自动同步到每个隔离账号槽位")}</div>
+          <div class="card-sub">${dl.running ? esc(dl.message) : (tpl.ready ? (s.exe_ready ? `当前账号已同步专属锁墙副本 ${esc(s.exe_name)}` : "母版已就绪，点右侧同步到当前账号") : "首次使用请先点此下载官方桌面版母版；下载完成后会自动为每个账号复制独立锁墙副本")}</div>
           ${dl.running ? `<div class="prog-bar"><div style="width:${Number(dl.percent || 5)}%"></div></div>` : ""}
           <div class="action-bar">
-            <button class="btn sm primary" onclick="downloadDesktopTemplate()" ${dl.running ? "disabled" : ""}>⬇️ 下载/更新桌面模板</button>
-            <button class="btn sm soft" onclick="rebuildSlotDesktop('${esc(s.id)}')" ${!tpl.ready ? "disabled" : ""}>同步到当前槽位</button>
+            <button class="btn sm primary" onclick="downloadDesktopTemplate()" ${dl.running ? "disabled" : ""}>⬇️ 下载 / 更新桌面版</button>
+            <button class="btn sm soft" onclick="rebuildSlotDesktop('${esc(s.id)}')" ${!tpl.ready ? "disabled" : ""}>同步到当前账号</button>
           </div>
         </div>
-        <div class="route-card">
-          <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong>付费 Claude Code CLI 模板（可选）</strong>
-            <span class="badge ${cliTpl.ready ? "jade" : ""}">${cliTpl.ready ? ("已就绪 v" + esc(cliTpl.version || "?")) : "按需下载"}</span>
+
+        <div class="client-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+            <strong>Claude Code 命令行工具（仅 Pro / Max / API 付费账号按需下载）</strong>
+            <span class="badge ${cliTpl.ready ? "teal" : ""}">${cliTpl.ready ? ("母版就绪 v" + esc(cliTpl.version || "?")) : "按需下载"}</span>
           </div>
-          <div class="card-sub">${cdl.running ? esc(cdl.message) : (s.cli_ready ? `当前槽位已锁墙 ${esc(s.cli_exe_name)}` : "仅 Pro/Max/API 付费用户需要，免费版无需下载")}</div>
+          <div class="card-sub">${cdl.running ? esc(cdl.message) : (cliTpl.ready ? (s.cli_ready ? `当前账号已锁墙 ${esc(s.cli_exe_name)}` : "母版已就绪，点右侧同步到当前账号") : "免费版用户无需下载；付费用户在终端写代码时必须从此下载，防止普通命令行裸连封号")}</div>
           ${cdl.running ? `<div class="prog-bar"><div style="width:${Number(cdl.percent || 5)}%"></div></div>` : ""}
           <div class="action-bar">
-            <button class="btn sm soft" onclick="downloadCliTemplate()" ${cdl.running ? "disabled" : ""}>⬇️ 下载/更新官方 CLI</button>
-            <button class="btn sm ghost" onclick="syncSlotCli('${esc(s.id)}')" ${!cliTpl.ready ? "disabled" : ""}>同步到当前槽位</button>
+            <button class="btn sm soft" onclick="downloadCliTemplate()" ${cdl.running ? "disabled" : ""}>⬇️ 下载 / 更新命令行</button>
+            <button class="btn sm ghost" onclick="syncSlotCli('${esc(s.id)}')" ${!cliTpl.ready ? "disabled" : ""}>同步到当前账号</button>
           </div>
         </div>
       </div>
@@ -539,17 +612,16 @@ function buildRouteHitsInnerHTML() {
     <div class="card-head">
       <h3 class="card-title">实时分流与出口命中流</h3>
       <div class="action-bar">
-        <span class="badge brand">Claude ${rh.counts.claude || 0}</span>
-        <span class="badge ruby">拦截 ${rh.counts.blocked || 0}</span>
+        <span class="badge claude">Claude ${rh.counts.claude || 0}</span>
+        <span class="badge rose">已拦截 ${rh.counts.blocked || 0}</span>
         <button class="btn xs soft" onclick="fetchViewSupplements(false)">刷新</button>
       </div>
     </div>
 
-    <!-- Dedicated Claude Channel Monitor -->
     <div class="claude-hit-box">
-      <div class="claude-hit-head">
-        <strong style="color:var(--brand-hover)">✦ Claude 专线独立监控（内置 24 域 + Anthropic IPv4 兜底）</strong>
-        <span class="badge ${s && s.port_alive ? "jade" : ""}">${s && s.port_alive ? ("活跃连接 " + (rh.counts.active_conns || 0)) : "待启动监听"}</span>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <strong style="color:var(--claude-deep)">✦ Claude 专线独立监控（内置 24 域 + Anthropic IPv4 兜底）</strong>
+        <span class="badge ${s && s.port_alive ? "teal" : ""}">${s && s.port_alive ? ("活跃连接 " + (rh.counts.active_conns || 0)) : "待启动监听"}</span>
       </div>
       <div class="rule-tags">
         <span class="rule-tag">claude.ai / anthropic.com → CLAUDE-DEDICATED</span>
@@ -559,44 +631,28 @@ function buildRouteHitsInnerHTML() {
       <div class="hit-list compact">
         ${claudeHits.length
           ? claudeHits.slice(0, 12).map(renderRow).join("")
-          : `<div class="card-sub" style="padding:8px 4px">启动当前槽位桌面端、CLI 或隔离浏览器访问 claude.ai 后，此处将实时显示每条 Claude 请求命中的出口节点与拦截记录。</div>`}
+          : `<div class="card-sub" style="padding:8px 4px">启动本槽位桌面端、CLI 或隔离浏览器访问 claude.ai 后，此处实时呈现每条 Claude 流量命中的节点与拦截记录。</div>`}
       </div>
     </div>
 
-    <!-- General Domain Route-Hit Stream -->
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;gap:8px;flex-wrap:wrap">
-      <strong style="font-size:12.5px">全域名出口命中记录（如 google.com ──► 代理节点）</strong>
+      <strong style="font-size:12.5px">全域名路由命中记录（如 google.com ──► 代理节点）</strong>
       <div class="action-bar">
-        <button class="btn xs ${STATE.hitFilter === "all" ? "primary" : "ghost"}" onclick="setHitFilter('all')">全部 (${rh.counts.total || 0})</button>
-        <button class="btn xs ${STATE.hitFilter === "claude" ? "primary" : "ghost"}" onclick="setHitFilter('claude')">仅 Claude</button>
-        <button class="btn xs ${STATE.hitFilter === "blocked" ? "primary" : "ghost"}" onclick="setHitFilter('blocked')">已拦截</button>
+        <button class="btn xs ${STATE.hitFilter === "all" ? "primary" : "soft"}" onclick="setHitFilter('all')">全部 (${rh.counts.total || 0})</button>
+        <button class="btn xs ${STATE.hitFilter === "claude" ? "primary" : "soft"}" onclick="setHitFilter('claude')">仅 Claude</button>
+        <button class="btn xs ${STATE.hitFilter === "blocked" ? "primary" : "soft"}" onclick="setHitFilter('blocked')">已拦截</button>
       </div>
     </div>
     <div class="hit-list">
       ${list.length
         ? list.slice(0, 35).map(renderRow).join("")
-        : `<div class="card-sub" style="padding:12px 4px">暂无命中记录。内置独立 Mihomo 与转发器会自动记录每个域名的路由去向（无需修改宿主机 Clash）。</div>`}
+        : `<div class="card-sub" style="padding:12px 4px">暂无命中记录。内置独立 Mihomo 与转发器会自动记录每个域名的路由去向。</div>`}
     </div>
   `;
 }
 
-function renderRouteHitsSection() {
-  const el = document.getElementById("routeHitsCard");
-  if (el) el.innerHTML = buildRouteHitsInnerHTML();
-}
-
-function renderLogsInnerHTML(s) {
-  const logs = (s && s.logs) || [];
-  const filtered = STATE.logFilter === "ALL" ? logs : logs.filter(ln => ln.includes("[" + STATE.logFilter + "]"));
-  if (!filtered.length) return `<div style="opacity:.6">暂无匹配日志记录。</div>`;
-  return filtered.slice(-80).map(ln => {
-    const cls = ln.includes("[ERROR]") ? "log-ERROR" : (ln.includes("[WARN]") ? "log-WARN" : (ln.includes("[OK]") ? "log-OK" : "log-INFO"));
-    return `<div class="${cls}">${esc(ln)}</div>`;
-  }).join("");
-}
-
-function setHitFilter(f) { STATE.hitFilter = f; renderRouteHitsSection(); }
-function setLogFilter(lv) { STATE.logFilter = lv; const box = document.getElementById("shieldLogBox"); if (box) box.innerHTML = renderLogsInnerHTML(activeSlot()); renderCurrentView(); }
+function setHitFilter(f) { STATE.hitFilter = f; const el = document.getElementById("routeHitsCard"); if (el) el.innerHTML = buildRouteHitsInnerHTML(); }
+function setLogFilter(lv) { STATE.logFilter = lv; const box = document.getElementById("shieldLogBox"); if (box) box.innerHTML = renderLightLogsHTML(activeSlot()); renderCurrentView(); }
 function selectDim(key) { STATE.selectedDimKey = key; renderCurrentView(); }
 
 /* ---------- VIEW 2: ACCOUNTS CENTER ---------- */
@@ -614,24 +670,23 @@ function renderAccountsHTML() {
   const loggedCnt = slots.filter(s => s.logged_in.logged_in).length;
 
   return `
-    <div class="card" style="padding:14px 18px">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-        <div class="action-bar">
-          <span class="badge dark">共 ${slots.length} 个隔离账号</span>
-          <span class="badge jade">运行中 ${runningCnt}</span>
-          <span class="badge brand">已登录 ${loggedCnt}</span>
-          <span class="badge">沙箱占用 ${totalMb} MB</span>
-        </div>
-        <div class="action-bar">
-          <button class="btn sm soft" onclick="switchView('routes')">管理静态 IP 池</button>
-          <button class="btn sm primary" onclick="openSlotModal(null)">+ 新建隔离账号</button>
-        </div>
+    <div class="section-head">
+      <div>
+        <h1 class="section-title">账号中心</h1>
+        <div class="section-sub">集中管理多账号隔离沙箱、自动识别邮箱、5 小时与每周额度进度及独立目录</div>
+      </div>
+      <div class="action-bar">
+        <span class="badge dark">共 ${slots.length} 个账号</span>
+        <span class="badge teal">运行中 ${runningCnt}</span>
+        <span class="badge blue">已登录 ${loggedCnt}</span>
+        <span class="badge">占用 ${totalMb} MB</span>
+        <button class="btn sm primary" onclick="openSlotModal(null)">+ 新建隔离账号</button>
       </div>
     </div>
 
     ${!slots.length ? `<div class="empty-state">
       <h2>还没有配置隔离账号</h2>
-      <p>点击右上角「新建隔离账号」，为每个 Claude 账号绑定独立静态住宅 IP、独立本地端口和独立磁盘沙箱目录。</p>
+      <p>点击右上角「新建隔离账号」，为每个 Claude 账号绑定独立静态住宅 IP、独立本地端口和独立沙箱目录。</p>
       <button class="btn primary" onclick="openSlotModal(null)">+ 新建首个账号</button>
     </div>` : slots.map(s => renderSingleAccountCard(s)).join("")}
   `;
@@ -642,7 +697,7 @@ function renderSingleAccountCard(s) {
   const q = acct.quota || {};
   const folder = acct.folder || {};
   const geo = s.geo || {};
-  const flag = countryFlag(geo.countryCode);
+  const cc = geo.countryCode || "";
   const expDays = daysUntil(s.expire_at);
   const initial = (s.name || s.id || "C").trim().slice(0, 1).toUpperCase();
   const cardCls = s.lock_state.locked ? "locked" : (s.runtime.any_running ? "running" : "");
@@ -657,32 +712,29 @@ function renderSingleAccountCard(s) {
         <div>
           <div class="acct-name-row">
             <span class="acct-name">${esc(s.name)}</span>
-            ${s.is_default ? `<span class="badge brand">默认主槽</span>` : ""}
-            <span class="badge ${s.runtime.any_running ? "jade" : (s.lock_state.locked ? "ruby" : "")}">
+            ${s.is_default ? `<span class="badge teal">默认主槽</span>` : ""}
+            <span class="badge ${s.runtime.any_running ? "teal" : (s.lock_state.locked ? "rose" : "")}">
               ${s.lock_state.locked ? "已拉闸" : (s.runtime.any_running ? "运行中" : "已隔离待命")}
             </span>
-            <span class="badge ${s.logged_in.logged_in ? "jade" : "amber"}">${s.logged_in.logged_in ? "身份已登录" : "未登录"}</span>
+            <span class="badge ${s.logged_in.logged_in ? "teal" : "claude"}">${s.logged_in.logged_in ? "身份已登录" : "待登录"}</span>
             ${acct.plan_label ? `<span class="badge dark">${esc(acct.plan_label)}</span>` : ""}
-            <span class="badge">${flag} ${esc(geo.countryCode || "IP")}${geo.city ? " · " + esc(geo.city) : ""}</span>
-            ${s.expire_at ? `<span class="badge ${expDays !== null && expDays <= 7 ? "ruby" : ""}">到期 ${esc(s.expire_at)}</span>` : ""}
+            <span class="badge">${flagSvg(cc)} ${esc(cc || "IP")}${geo.city ? " · " + esc(geo.city) : ""}</span>
+            ${s.expire_at ? `<span class="badge ${expDays !== null && expDays <= 7 ? "rose" : ""}">到期 ${esc(s.expire_at)}</span>` : ""}
           </div>
           <div class="acct-email">
-            ${acct.email ? esc(acct.email) : "未检测到邮箱（CLI 登录自动识别，或点编辑手动备注）"}
+            ${acct.email ? esc(acct.email) : "未检测到邮箱（CLI 登录自动识别，或点编辑备注）"}
             · 端口 <strong class="mono">127.0.0.1:${s.local_port}</strong>
             · ${esc(ROUTE_STYLE_LABELS[s.route_style] || s.mode)}
           </div>
         </div>
       </div>
 
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-        <span class="ip-capsule ${s.firewall.ok ? "" : "warn"}" onclick="copyText('${esc(s.expected_exit_ip)}','已复制出口 IP')" title="点击复制出口 IP">
-          <span>${flag}</span>
-          <span>${esc(s.expected_exit_ip)}</span>
-        </span>
-      </div>
+      <span class="ip-capsule ${s.firewall.ok ? "" : "warn"}" onclick="copyText('${esc(s.expected_exit_ip)}','已复制出口 IP')" title="点击复制出口 IP">
+        ${flagSvg(cc)}
+        <span>${esc(s.expected_exit_ip)}</span>
+      </span>
     </div>
 
-    <!-- 5h & Weekly Quota Bars -->
     <div class="quota-strip">
       <div class="quota-item">
         <div class="quota-label-row">
@@ -707,7 +759,6 @@ function renderSingleAccountCard(s) {
       </div>
     </div>
 
-    <!-- Independent Sandbox Directory Strip -->
     <div class="folder-strip">
       <div class="folder-path">
         <strong>📁 独立沙箱目录：</strong>
@@ -720,31 +771,27 @@ function renderSingleAccountCard(s) {
       </div>
     </div>
 
-    <!-- Pill Action Row -->
     <div class="action-bar">
       ${s.runtime.running
-        ? `<button class="btn sm jade" onclick="startDesktop('${esc(s.id)}')">桌面端 (运行中)</button>
-           <button class="btn sm danger" onclick="stopSlot('${esc(s.id)}')">停止</button>`
+        ? `<button class="btn sm teal" onclick="startDesktop('${esc(s.id)}')">桌面端 (运行中)</button>
+           <button class="btn sm danger-soft" onclick="stopSlot('${esc(s.id)}')">停止</button>`
         : `<button class="btn sm primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || !s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>桌面端</button>`}
       <button class="btn sm soft" onclick="launchCliPrompt('${esc(s.id)}')" ${(!s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>&lt;&gt; 命令行</button>
       <span class="split-group">
         <button class="btn sm soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')">🌐 隔离浏览器</button>
         <button class="btn sm soft split-right" onclick="openAdsPower('${esc(s.id)}')">AdsPower</button>
       </span>
-      ${!s.firewall.ok ? `<button class="btn sm primary" onclick="applyFirewall('${esc(s.id)}')">🧱 施加死锁</button>` : ""}
+      ${!s.firewall.ok ? `<button class="btn sm blue" onclick="applyFirewall('${esc(s.id)}')">🧱 施加死锁</button>` : ""}
       ${!s.is_default ? `<button class="btn sm ghost" onclick="setDefaultSlot('${esc(s.id)}')">设为默认</button>` : ""}
       <button class="btn sm ghost" onclick="resetSlotArchive('${esc(s.id)}')">归档重置</button>
       <button class="btn sm ghost" onclick="openSlotModal('${esc(s.id)}')">编辑</button>
-      <button class="btn sm danger" style="margin-left:auto" onclick="removeSlot('${esc(s.id)}')">移出</button>
+      <button class="btn sm danger-soft" style="margin-left:auto" onclick="removeSlot('${esc(s.id)}')">移出</button>
     </div>
   </div>`;
 }
 
 /* ---------- VIEW 3: ROUTES & SUBSCRIPTIONS ---------- */
-function setRouteSubTab(tab) {
-  STATE.routeSubTab = tab;
-  renderCurrentView();
-}
+function setRouteSubTab(tab) { STATE.routeSubTab = tab; renderCurrentView(); }
 
 function renderRoutesHTML() {
   const rt = STATE.routesData || { bound: [], standby: [] };
@@ -752,11 +799,10 @@ function renderRoutesHTML() {
   const totalIps = (rt.bound || []).length + (rt.standby || []).length;
 
   return `
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:4px">
-      <div class="subtabs">
-        <button class="subtab ${STATE.routeSubTab === "ips" ? "active" : ""}" onclick="setRouteSubTab('ips')">静态住宅 IP 池 <span class="badge">${totalIps}</span></button>
-        <button class="subtab ${STATE.routeSubTab === "subs" ? "active" : ""}" onclick="setRouteSubTab('subs')">中转订阅与节点 <span class="badge">${subs.length}</span></button>
-        <button class="subtab ${STATE.routeSubTab === "rules" ? "active" : ""}" onclick="setRouteSubTab('rules')">内置防护分流规则</button>
+    <div class="section-head">
+      <div>
+        <h1 class="section-title">线路池</h1>
+        <div class="section-sub">支持「自建加密节点直连」与「静态住宅 IP + 订阅中转链」，内置槽位级防泄露分流规则</div>
       </div>
       <div class="action-bar">
         ${STATE.routeSubTab === "ips"
@@ -766,6 +812,12 @@ function renderRoutesHTML() {
               : `<button class="btn sm soft" onclick="viewClashTemplate('Script.js')">查看 Script.js</button>
                  <button class="btn sm soft" onclick="viewClashTemplate('Merge.yaml')">查看 Merge.yaml</button>`)}
       </div>
+    </div>
+
+    <div class="subtabs">
+      <button class="subtab ${STATE.routeSubTab === "ips" ? "active" : ""}" onclick="setRouteSubTab('ips')">静态住宅 IP 池 (${totalIps})</button>
+      <button class="subtab ${STATE.routeSubTab === "subs" ? "active" : ""}" onclick="setRouteSubTab('subs')">中转订阅与节点 (${subs.length})</button>
+      <button class="subtab ${STATE.routeSubTab === "rules" ? "active" : ""}" onclick="setRouteSubTab('rules')">内置防护分流规则</button>
     </div>
 
     ${STATE.routeSubTab === "ips" ? renderRoutesIpsTab(rt)
@@ -778,32 +830,32 @@ function renderRoutesIpsTab(rt) {
   const standby = rt.standby || [];
   return `
     <div class="callout info">
-      <div><strong>双架构自由选择：</strong>如果你自己搭建了 VLESS-Reality / Hysteria2 / Trojan 住宅落地节点，<strong>无需导入任何机场订阅</strong>，直接添加 IP 或新建账号即可；如需「机场中转 + 住宅 IP 落地链式」，可先在「中转订阅与节点」中导入订阅。</div>
+      <div><strong>双架构自由选择：</strong>如果你自己搭建了 VLESS-Reality / Hysteria2 / Trojan 住宅落地节点，<strong>无需导入任何机场订阅</strong>，直接在此添加 IP 或新建账号即可；如需「机场中转 + 住宅 IP 落地链式」，请先切到「中转订阅与节点」导入订阅。</div>
     </div>
 
     <div class="card">
       <div class="card-head">
         <div>
           <h3 class="card-title">已绑定账号的静态住宅 IP（${bound.length}）</h3>
-          <div class="card-sub">严格一槽一 IP 强绑定，杜绝多号共用同一出口</div>
+          <div class="card-sub">严格一槽一 IP 强绑定，内核层杜绝多号共用同一出口</div>
         </div>
       </div>
       ${!bound.length ? `<div class="card-sub">暂无已绑定账号的线路，点击右上角「新建账号」开始配置。</div>` : `
         <div class="grid-2">
           ${bound.map(b => {
             const g = b.geo || {};
-            const flag = countryFlag(g.countryCode);
+            const cc = g.countryCode || "";
             const expD = daysUntil(b.expire_at);
             return `<div class="route-card">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-                <strong class="mono" style="font-size:15px">${flag} ${esc(b.expected_exit_ip)}</strong>
-                <span class="badge jade">已绑定 ${esc(b.slot_name)}</span>
+                <strong class="mono" style="font-size:15px;display:flex;align-items:center;gap:8px">${flagSvg(cc, true)} ${esc(b.expected_exit_ip)}</strong>
+                <span class="badge teal">已绑定 ${esc(b.slot_name)}</span>
               </div>
               <div class="action-bar">
-                <span class="badge">${esc(g.countryCode || "未知")}${g.city ? " · " + esc(g.city) : ""}</span>
+                <span class="badge">${esc(cc || "未知")}${g.city ? " · " + esc(g.city) : ""}</span>
                 <span class="badge">${esc(ROUTE_STYLE_LABELS[b.route_style] || b.mode)}</span>
                 <span class="badge mono">127.0.0.1:${b.local_port}</span>
-                ${b.expire_at ? `<span class="badge ${expD !== null && expD <= 7 ? "ruby" : ""}">到期 ${esc(b.expire_at)}</span>` : ""}
+                ${b.expire_at ? `<span class="badge ${expD !== null && expD <= 7 ? "rose" : ""}">到期 ${esc(b.expire_at)}</span>` : ""}
               </div>
               <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
                 <span class="card-sub mono" style="font-size:11.5px">${esc(b.upstream_display || "")}</span>
@@ -826,25 +878,25 @@ function renderRoutesIpsTab(rt) {
         <div class="grid-2">
           ${standby.map(it => {
             const g = it.geo || {};
-            const flag = countryFlag(g.countryCode);
+            const cc = g.countryCode || "";
             const expD = daysUntil(it.expire_at);
             return `<div class="route-card standby">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
                 <div>
-                  <strong class="mono" style="font-size:15px">${flag} ${esc(it.expected_exit_ip)}</strong>
-                  <div class="card-sub">${esc(it.label)}</div>
+                  <strong class="mono" style="font-size:15px;display:flex;align-items:center;gap:8px">${flagSvg(cc, true)} ${esc(it.expected_exit_ip)}</strong>
+                  <div class="card-sub" style="margin-top:2px">${esc(it.label)}</div>
                 </div>
-                <span class="badge amber">备用未使用</span>
+                <span class="badge claude">备用未使用</span>
               </div>
               <div class="action-bar">
-                <span class="badge">${esc(g.countryCode || "待测")}${g.city ? " · " + esc(g.city) : ""}</span>
+                <span class="badge">${esc(cc || "待测")}${g.city ? " · " + esc(g.city) : ""}</span>
                 <span class="badge">${esc(it.mode)}</span>
-                ${it.expire_at ? `<span class="badge ${expD !== null && expD <= 7 ? "ruby" : ""}">到期 ${esc(it.expire_at)}</span>` : ""}
+                ${it.expire_at ? `<span class="badge ${expD !== null && expD <= 7 ? "rose" : ""}">到期 ${esc(it.expire_at)}</span>` : ""}
               </div>
               <div class="action-bar" style="margin-top:4px">
                 <button class="btn xs primary" onclick="bindPoolToNewSlot('${esc(it.id)}')">⚡ 一键绑定到新账号</button>
                 <button class="btn xs soft" onclick="probeRoute('pool','${esc(it.id)}')">探针测试</button>
-                <button class="btn xs danger" style="margin-left:auto" onclick="removePoolItem('${esc(it.id)}')">移出</button>
+                <button class="btn xs danger-soft" style="margin-left:auto" onclick="removePoolItem('${esc(it.id)}')">移出</button>
               </div>
             </div>`;
           }).join("")}
@@ -857,10 +909,7 @@ function renderRoutesSubsTab(subs) {
   const activeSub = subs.find(x => x.active) || subs[0] || null;
   const allNodes = activeSub ? (activeSub.nodes_meta || []) : [];
   const regionCounts = {};
-  allNodes.forEach(n => {
-    const k = n.region_label || "其他";
-    regionCounts[k] = (regionCounts[k] || 0) + 1;
-  });
+  allNodes.forEach(n => { const k = n.region_label || "其他"; regionCounts[k] = (regionCounts[k] || 0) + 1; });
   const q = (STATE.nodeQuery || "").trim().toLowerCase();
   const visibleNodes = allNodes.filter(n => {
     if (STATE.nodeRegion !== "ALL" && (n.region_label || "其他") !== STATE.nodeRegion) return false;
@@ -870,17 +919,17 @@ function renderRoutesSubsTab(subs) {
 
   return `
     <div class="callout info">
-      <div><strong>关于中转订阅：</strong>此模块类似轻量内置 Clash 节点池，用于导入中转节点、TCP 测速并一键作为静态住宅 IP 的前置跳板（<code>dialer-proxy</code>）。<strong>如果你自建直连加密节点，完全不需要导入订阅。</strong></div>
+      <div><strong>关于中转订阅：</strong>用于导入前置加密中转节点、并发 TCP 测速并一键作为静态住宅 IP 的前置跳板（<code>dialer-proxy</code>）。<strong>如果你自建直连加密节点，完全不需要导入任何订阅。</strong></div>
     </div>
 
-    <div class="grid-3" style="margin-bottom:16px">
+    <div class="grid-3" style="margin-bottom:18px">
       ${subs.map(sb => {
         const ui = sb.userinfo || {};
         const hasTraffic = ui.total_gb > 0;
         return `<div class="sub-card ${sb.active ? "active" : ""}">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
             <strong>${esc(sb.name)}</strong>
-            ${sb.active ? `<span class="badge jade">当前选中</span>` : `<span class="badge">${sb.source_type === "url" ? "URL 订阅" : "YAML 节点"}</span>`}
+            ${sb.active ? `<span class="badge teal">当前选中</span>` : `<span class="badge">${sb.source_type === "url" ? "URL 订阅" : "YAML 节点"}</span>`}
           </div>
           <div class="card-sub">节点数 <strong>${sb.node_count}</strong> · 更新于 ${esc(sb.updated_at || "-")}${ui.expire_str ? " · 到期 " + esc(ui.expire_str) : ""}</div>
           ${hasTraffic ? `<div>
@@ -892,12 +941,12 @@ function renderRoutesSubsTab(subs) {
           <div class="action-bar" style="margin-top:auto">
             ${sb.source_type === "url" ? `<button class="btn xs soft" onclick="refreshSub('${esc(sb.id)}')">🔄 更新</button>` : ""}
             ${!sb.active ? `<button class="btn xs soft" onclick="setActiveSub('${esc(sb.id)}')">设为当前</button>` : ""}
-            <button class="btn xs danger" style="margin-left:auto" onclick="removeSub('${esc(sb.id)}')">移除</button>
+            <button class="btn xs danger-soft" style="margin-left:auto" onclick="removeSub('${esc(sb.id)}')">移除</button>
           </div>
         </div>`;
       }).join("")}
       <div class="sub-card" style="border-style:dashed;justify-content:center;align-items:center;cursor:pointer;min-height:142px" onclick="openSubModal()">
-        <strong style="color:var(--brand)">+ 导入新中转订阅</strong>
+        <strong style="color:var(--blue)">+ 导入新中转订阅</strong>
         <span class="card-sub">支持 Clash URL 或直接粘贴 YAML</span>
       </div>
     </div>
@@ -906,11 +955,11 @@ function renderRoutesSubsTab(subs) {
       <div class="card-head">
         <div>
           <h3 class="card-title">前置中转节点列表 · ${esc(activeSub.name)}（${visibleNodes.length}/${allNodes.length}）</h3>
-          <div class="card-sub">点击任意低延迟节点，直接用它作为前置跳板配对静态住宅 IP 新建账号</div>
+          <div class="card-sub">点击任意低延迟节点，直接设为前置跳板配对静态住宅 IP 新建账号</div>
         </div>
         <div class="action-bar">
-          <input id="subNodeSearchInput" style="padding:6px 10px;border:1px solid var(--border-strong);border-radius:8px;font-size:12px;width:165px" placeholder="搜索节点名/协议..." value="${esc(STATE.nodeQuery)}" oninput="onSubNodeQueryInput(this.value)" />
-          <button class="btn sm primary" id="btnTestSubLat" onclick="testSubLatency('${esc(activeSub.id)}')">⚡ 全节点测速</button>
+          <input id="subNodeSearchInput" style="padding:6px 10px;border:1px solid var(--border-strong);border-radius:9px;font-size:12px;width:168px" placeholder="搜索节点名/协议..." value="${esc(STATE.nodeQuery)}" oninput="onSubNodeQueryInput(this.value)" />
+          <button class="btn sm blue" id="btnTestSubLat" onclick="testSubLatency('${esc(activeSub.id)}')">⚡ 全节点测速</button>
         </div>
       </div>
 
@@ -919,29 +968,25 @@ function renderRoutesSubsTab(subs) {
         ${Object.keys(regionCounts).map(rk => `<button class="btn xs ${STATE.nodeRegion === rk ? "primary" : "soft"}" onclick="STATE.nodeRegion='${esc(rk)}';renderCurrentView()">${esc(rk)} (${regionCounts[rk]})</button>`).join("")}
       </div>
 
-      <div class="grid-3" id="subNodeGrid">
-        ${buildSubNodeTilesHTML(activeSub, visibleNodes)}
-      </div>
+      <div class="grid-3" id="subNodeGrid">${buildSubNodeTilesHTML(activeSub, visibleNodes)}</div>
     </div>` : ""}
   `;
 }
 
 function buildSubNodeTilesHTML(activeSub, visibleNodes) {
-  if (!visibleNodes.length) {
-    return `<div class="card-sub" style="grid-column:1/-1;padding:12px 4px">没有匹配当前筛选条件的节点。</div>`;
-  }
+  if (!visibleNodes.length) return `<div class="card-sub" style="grid-column:1/-1;padding:12px 4px">没有匹配当前筛选条件的节点。</div>`;
   return visibleNodes.map(n => {
     const ms = n.latency_ms;
     const latCls = ms == null ? "idle" : (ms < 0 ? "bad" : (ms <= 140 ? "fast" : "mid"));
     const latTxt = ms == null ? "未测" : (ms < 0 ? "超时" : `${ms}ms`);
     return `<div class="node-tile" onclick="useRelayForNewSlot('${esc(activeSub.id)}', '${esc(n.name)}')" title="点击设为链式前置中转节点">
       <div class="node-top">
-        <span class="node-name">${countryFlag(n.region_code)} ${esc(n.name)}</span>
+        <span class="node-name">${flagSvg(n.region_code)} <span>${esc(n.name)}</span></span>
         <span class="lat-pill ${latCls}">${latTxt}</span>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:center">
         <span class="badge" style="font-size:10px">${esc((n.type || "").toUpperCase())} :${n.port}</span>
-        <span style="font-size:11px;color:var(--brand);font-weight:700">选作前置 ➔</span>
+        <span style="font-size:11px;color:var(--blue);font-weight:700">选作前置 ➔</span>
       </div>
     </div>`;
   }).join("");
@@ -968,15 +1013,15 @@ function renderRoutesRulesTab() {
       <div class="card-head">
         <div>
           <h3 class="card-title">✦ SBClaude 内置槽位级防护分流规则（自动生效，零配置）</h3>
-          <div class="card-sub">每启动一个隔离槽位，内置轻量 Mihomo 均自动注入以下防护规则，不修改宿主机 Clash Verge 配置</div>
+          <div class="card-sub">每启动一个隔离槽位，内置轻量 Mihomo 均自动注入以下防护规则，不修改宿主机 Clash 配置</div>
         </div>
-        <span class="badge jade">已内置启用</span>
+        <span class="badge teal">已内置启用</span>
       </div>
       <table class="data-tbl">
         <thead><tr><th>策略组</th><th>防护类别</th><th>核心规则</th><th>作用说明</th></tr></thead>
         <tbody>
           ${BUILTIN_RULES_PREVIEW.map(r => `<tr>
-            <td><span class="badge ${r.group === "REJECT" ? "ruby" : (r.group === "CLAUDE" ? "brand" : "jade")}">${esc(r.group)}</span></td>
+            <td><span class="badge ${r.group === "REJECT" ? "rose" : (r.group === "CLAUDE" ? "claude" : "teal")}">${esc(r.group)}</span></td>
             <td><strong>${esc(r.kind)}</strong></td>
             <td class="mono" style="font-size:11.5px">${esc(r.rule)}</td>
             <td style="color:var(--muted)">${esc(r.desc)}</td>
@@ -989,7 +1034,7 @@ function renderRoutesRulesTab() {
       <div class="card-head">
         <div>
           <h3 class="card-title">宿主机 Clash Verge 分流参考模板（可选）</h3>
-          <div class="card-sub">如果你希望宿主机常规浏览器也共享同样的防泄露分流思路，可一键复制本仓库内置的脱敏模板（仅供参考，需按自身节点名调整）</div>
+          <div class="card-sub">如需宿主机常规浏览器共享同样的防泄露分流思路，可一键复制本仓库内置的脱敏模板（仅供参考，需按自身实际需求完善）</div>
         </div>
         <div class="action-bar">
           <button class="btn sm primary" onclick="viewClashTemplate('Script.js')">预览 / 复制 Script.js</button>
@@ -1000,7 +1045,7 @@ function renderRoutesRulesTab() {
   `;
 }
 
-/* ---------- VIEW 4: NETWORK DEFENSE ---------- */
+/* ---------- VIEW 4: NETWORK DEFENSE (4 Reference-Aligned Icon Tabs) ---------- */
 function setNetSubTab(tab) {
   STATE.netSubTab = tab;
   renderCurrentView();
@@ -1010,19 +1055,43 @@ function setNetSubTab(tab) {
 function renderNetworkHTML() {
   const s = activeSlot();
   return `
+    <div class="section-head">
+      <div>
+        <h1 class="section-title">网络防御</h1>
+        <div class="section-sub">防泄漏监控、流量接管审计、全域防御拦截死锁与本机网络/DNS 对齐</div>
+      </div>
+      <div class="action-bar">
+        <button class="btn sm danger-soft" onclick="emergencyKillAll()">🔒 全局紧急拉闸</button>
+      </div>
+    </div>
+
     ${renderSlotSelectorBar()}
+
+    <!-- 4 Crisp Icon-Labeled Segmented Tabs -->
     <div class="subtabs">
-      <button class="subtab ${STATE.netSubTab === "monitor" ? "active" : ""}" onclick="setNetSubTab('monitor')">防泄漏监控</button>
-      <button class="subtab ${STATE.netSubTab === "traffic" ? "active" : ""}" onclick="setNetSubTab('traffic')">实时流量抓流</button>
-      <button class="subtab ${STATE.netSubTab === "firewall" ? "active" : ""}" onclick="setNetSubTab('firewall')">防火墙死锁</button>
-      <button class="subtab ${STATE.netSubTab === "host" ? "active" : ""}" onclick="setNetSubTab('host')">本机网络与 DNS</button>
+      <button class="subtab ${STATE.netSubTab === "monitor" ? "active" : ""}" onclick="setNetSubTab('monitor')">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 3 5 6v5.5c0 4.6 3 8.4 7 9.5 4-1.1 7-4.9 7-9.5V6Z"/></svg>
+        <span>防泄漏监控</span>
+      </button>
+      <button class="subtab ${STATE.netSubTab === "takeover" ? "active" : ""}" onclick="setNetSubTab('takeover')">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="18" r="2.2"/><path d="M11 7 7 16M13 7l4 9"/></svg>
+        <span>流量接管</span>
+      </button>
+      <button class="subtab ${STATE.netSubTab === "defense" ? "active" : ""}" onclick="setNetSubTab('defense')">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 3 5 6v5.5c0 4.6 3 8.4 7 9.5 4-1.1 7-4.9 7-9.5V6Z"/><path d="M13 8.5 9.8 13h2.7l-.5 3.5 3.2-4.5h-2.7Z"/></svg>
+        <span>全域防御拦截</span>
+      </button>
+      <button class="subtab ${STATE.netSubTab === "host" ? "active" : ""}" onclick="setNetSubTab('host')">
+        <svg class="ic ic-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></svg>
+        <span>本机网络</span>
+      </button>
     </div>
 
     ${!s && STATE.netSubTab !== "host"
-      ? `<div class="empty-state"><p>请先创建一个账号槽位，再执行网络防御体检与抓流监控。</p><button class="btn primary" onclick="openSlotModal(null)">+ 新建账号槽位</button></div>`
+      ? `<div class="empty-state"><p>请先创建一个账号槽位，再执行网络防御监控与流量接管。</p><button class="btn primary" onclick="openSlotModal(null)">+ 新建账号槽位</button></div>`
       : (STATE.netSubTab === "monitor" ? renderNetMonitorTab(s)
-        : (STATE.netSubTab === "traffic" ? renderNetTrafficTab(s)
-          : (STATE.netSubTab === "firewall" ? renderNetFirewallTab(s) : renderNetHostTab(s))))}
+        : (STATE.netSubTab === "takeover" ? renderNetTakeoverTab(s)
+          : (STATE.netSubTab === "defense" ? renderNetDefenseTab(s) : renderNetHostTab(s))))}
   `;
 }
 
@@ -1033,29 +1102,29 @@ function renderNetMonitorTab(s) {
   const pct = total ? Math.round((passed / total) * 100) : 0;
   const circ = 2 * Math.PI * 38;
   const offset = circ * (1 - pct / 100);
-  const ringColor = !audit ? "#C8BEB0" : (audit.ok ? "#15845E" : "#C8352B");
+  const ringColor = !audit ? "#CBD5E1" : (audit.ok ? "#0D9488" : "#DC2626");
 
   return `<div class="card">
     <div class="audit-hero">
       <div class="ring-wrap">
-        <svg viewBox="0 0 92 92" width="92" height="92">
-          <circle cx="46" cy="46" r="38" fill="none" stroke="#EAE2D6" stroke-width="8"/>
+        <svg viewBox="0 0 92 92" width="94" height="94">
+          <circle cx="46" cy="46" r="38" fill="none" stroke="#E2E8F0" stroke-width="8"/>
           <circle cx="46" cy="46" r="38" fill="none" stroke="${ringColor}" stroke-width="8" stroke-linecap="round"
             stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" transform="rotate(-90 46 46)" style="transition:stroke-dashoffset .55s ease"/>
         </svg>
-        <div class="ring-label">${audit ? `${passed}/${total}` : "--"}<span>深度体检</span></div>
+        <div class="ring-label">${audit ? `${passed}/${total}` : "--"}<span>防漏评分</span></div>
       </div>
       <div style="flex:1">
-        <h3 style="margin:0 0 4px">11 项全链路防泄漏深度体检 · ${esc(s.name)}</h3>
-        <div class="card-sub">${audit ? `上次检查时间：${esc(audit.checked_at || "")} · 覆盖本地端口、实测出口、DNS/IPv6/WebRTC、防火墙补集、更新阻断与活跃外连审计` : "尚未运行深度体检。建议每次新增或换线后跑一次 11 项全检（运行中系统也会每 30 分钟自动巡检）。"}</div>
+        <h3 style="margin:0 0 4px">11 项全链路防泄漏监控 · ${esc(s.name)}</h3>
+        <div class="card-sub">${audit ? `上次巡检：${esc(audit.checked_at || "")} · 覆盖本地端口、实测出口、DNS/IPv6/WebRTC、防火墙补集、更新阻断与活跃外连` : "尚未运行深度体检。运行中系统每 30 分钟会自动后台巡检一次。"}</div>
         <div class="action-bar" style="margin-top:12px">
           <button class="btn primary" onclick="runDeepAudit('${esc(s.id)}')">🩺 立即执行 11 项体检</button>
-          <button class="btn soft" onclick="checkSlot('${esc(s.id)}', false)">6 维门禁复检</button>
-          <button class="btn ghost" onclick="copyDiagnosticReport()">📋 复制脱敏诊断报告</button>
+          <button class="btn blue" onclick="runSlotAutoFix('${esc(s.id)}')">⚡ 一键修复异常</button>
+          <button class="btn soft" onclick="copyDiagnosticReport()">📋 复制脱敏诊断报告</button>
         </div>
       </div>
     </div>
-    ${audit && audit.items ? `<div class="audit-grid" style="margin-top:16px">
+    ${audit && audit.items ? `<div class="audit-grid" style="margin-top:18px">
       ${audit.items.map(it => `<div class="audit-row ${it.ok ? "ok" : "err"}">
         <div style="font-weight:800;margin-bottom:3px">${it.ok ? "✓" : "✕"} ${esc(it.title)}</div>
         <div class="mono" style="font-size:11.5px;color:var(--ink-2)">${esc(it.detail)}</div>
@@ -1064,34 +1133,34 @@ function renderNetMonitorTab(s) {
   </div>`;
 }
 
-function renderNetTrafficTab(s) {
+function renderNetTakeoverTab(s) {
   const cn = STATE.liveConns || { connections: [], safe_count: 0, unsafe_count: 0, udp_count: 0, running: false };
   const conns = cn.connections || [];
   return `
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">实时 OS 套接字抓流审计 · ${esc(s.name)}</h3>
-          <div class="card-sub">验证该槽位所有进程仅连向 127.0.0.1:${s.local_port}，零非专属外连、零裸 UDP</div>
+          <h3 class="card-title">实时流量接管与 OS 套接字审计 · ${esc(s.name)}</h3>
+          <div class="card-sub">校验当前槽位全部进程流量严格经由 127.0.0.1:${s.local_port} 接管，零非专属外连、零裸 UDP</div>
         </div>
         <div class="action-bar">
-          <span class="badge jade">安全 TCP ${cn.safe_count || 0}</span>
-          <span class="badge ${(cn.unsafe_count || 0) > 0 ? "ruby" : ""}">异常外连 ${cn.unsafe_count || 0}</span>
-          <span class="badge ${(cn.udp_count || 0) > 0 ? "ruby" : ""}">裸 UDP ${cn.udp_count || 0}</span>
+          <span class="badge teal">安全接管 ${cn.safe_count || 0}</span>
+          <span class="badge ${(cn.unsafe_count || 0) > 0 ? "rose" : ""}">异常外连 ${cn.unsafe_count || 0}</span>
+          <span class="badge ${(cn.udp_count || 0) > 0 ? "rose" : ""}">裸 UDP ${cn.udp_count || 0}</span>
           <button class="btn sm soft" onclick="fetchViewSupplements(false)">刷新抓流</button>
-          ${s.runtime.any_running ? `<button class="btn sm danger" onclick="stopSlot('${esc(s.id)}')">⏹ 停止槽位</button>` : ""}
+          ${s.runtime.any_running ? `<button class="btn sm danger-soft" onclick="stopSlot('${esc(s.id)}')">⏹ 暂停/停止流量</button>` : ""}
         </div>
       </div>
-      ${!conns.length ? `<div class="card-sub">当前槽位暂无活跃网络连接（启动桌面端或 CLI 后将实时列出每条 OS 级连接）。</div>` : `
+      ${!conns.length ? `<div class="card-sub">当前槽位暂无活跃 OS 套接字连接（启动桌面端或 CLI 后将实时列出每条连接）。</div>` : `
         <table class="data-tbl">
-          <thead><tr><th>进程</th><th>PID</th><th>协议</th><th>远端目标</th><th>状态</th></tr></thead>
+          <thead><tr><th>进程</th><th>PID</th><th>协议</th><th>远端目标</th><th>接管判定</th></tr></thead>
           <tbody>
             ${conns.slice(0, 40).map(c => `<tr>
               <td class="mono">${esc(c.process || s.exe_name)}</td>
               <td class="mono">${esc(c.pid)}</td>
               <td class="mono">${esc(c.proto || "TCP")}</td>
               <td class="mono">${esc(c.remote)}</td>
-              <td><span class="badge ${c.safe ? "jade" : "ruby"}">${c.safe ? "安全专属通道" : "异常外连"}</span></td>
+              <td><span class="badge ${c.safe ? "teal" : "rose"}">${c.safe ? "安全接管通道" : "异常外连"}</span></td>
             </tr>`).join("")}
           </tbody>
         </table>`}
@@ -1114,7 +1183,7 @@ function renderNetTrafficTab(s) {
   `;
 }
 
-function renderNetFirewallTab(s) {
+function renderNetDefenseTab(s) {
   const d = STATE.data;
   const fw = s.firewall || {};
   const isWin = d.platform === "windows";
@@ -1122,42 +1191,57 @@ function renderNetFirewallTab(s) {
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">数学补集内核防火墙死锁 · ${esc(s.name)}</h3>
-          <div class="card-sub">${isWin ? "Windows Defender 出站死锁：封禁全部公网 IPv4、全部 IPv6、回环 UDP 及除专属端口外全部 1..65535 端口" : "macOS 进程强锁 + 系统级 PF 锚点 + 实时 lsof 防漏看门狗"}</div>
+          <h3 class="card-title">全域防御拦截 · ${esc(s.name)}</h3>
+          <div class="card-sub">${isWin ? "Windows Defender 数学补集出站死锁：仅放行当前槽位专属端口，阻断全部公网直连/IPv6/回环 UDP 与其他端口" : "macOS 进程强锁 + 系统级 PF 锚点 + 实时 lsof 防漏看门狗"}</div>
         </div>
-        <span class="badge ${fw.ok ? "jade" : "ruby"}">${fw.ok ? "死锁生效中" : "未完整上锁"} (${fw.covered || 0}/${fw.total || 0})</span>
+        <span class="badge ${fw.ok ? "teal" : "rose"}" style="font-size:12px;padding:4px 12px">${fw.ok ? "✓ 拦截保护生效中" : "✕ 尚未施加死锁"} (${fw.covered || 0}/${fw.total || 0})</span>
       </div>
-      <div class="action-bar" style="margin-bottom:14px">
-        <button class="btn primary" onclick="applyFirewall('${esc(s.id)}')">🧱 重新施加 / 修复死锁</button>
-        <button class="btn soft" onclick="removeFirewall('${esc(s.id)}')">🔓 移除当前槽位规则</button>
-        <button class="btn danger" style="margin-left:auto" onclick="emergencyKillAll()">🚨 紧急拉闸（强杀并锁定全部槽位）</button>
-      </div>
-      <div class="grid-4">
-        <div class="route-card"><span class="card-sub">公网 IPv4 阻断</span><strong>0.0.0.0-126.* / 128.*-255.*</strong></div>
-        <div class="route-card"><span class="card-sub">IPv6 阻断</span><strong>::2 - ffff::ffff 全封</strong></div>
-        <div class="route-card"><span class="card-sub">回环 UDP 阻断</span><strong>127.0.0.0/8 UDP 全封</strong></div>
-        <div class="route-card"><span class="card-sub">补集端口放行</span><strong class="mono">仅放行 127.0.0.1:${s.local_port}</strong></div>
-      </div>
-    </div>
 
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-head">
+      <div class="action-bar" style="margin-bottom:16px">
+        <button class="btn primary" onclick="applyFirewall('${esc(s.id)}')">🧱 重新加载 / 施加死锁</button>
+        <button class="btn soft" onclick="removeFirewall('${esc(s.id)}')">🔓 移除当前槽位规则</button>
+        ${s.runtime.any_running ? `<button class="btn soft" onclick="stopSlot('${esc(s.id)}')">⏹ 暂停槽位流量</button>` : ""}
+        <button class="btn danger-soft" style="margin-left:auto" onclick="emergencyKillAll()">🚨 关闭并拉闸锁定全部槽位</button>
+      </div>
+
+      <!-- Apple-Settings-style Protection Switches -->
+      <div class="setting-list" style="margin-bottom:16px">
+        <div class="setting-row">
           <div>
-            <h3 class="card-title">严格拦截模式</h3>
-            <div class="card-sub">开启后，系统时区不匹配或存在旧 Claude 残留也将直接硬拦截启动</div>
+            <div class="setting-label">严格拦截模式（Strict Fail-Closed）</div>
+            <div class="setting-desc">开启后，宿主机系统时区不匹配或存在旧 Claude 残留时，启动门禁将直接硬拦截</div>
           </div>
-          <button class="btn sm ${d.strict_mode ? "primary" : "soft"}" onclick="toggleStrictMode()">${d.strict_mode ? "已开启" : "已关闭"}</button>
+          <button class="switch-btn ${d.strict_mode ? "on" : ""}" onclick="toggleStrictMode()" aria-label="切换严格模式"></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">常驻后台防护（开机静默自启）</div>
+            <div class="setting-desc">登录系统后无黑框静默拉起保护台与游离进程猎手，持续守护所有槽位</div>
+          </div>
+          <button class="switch-btn ${d.autostart_enabled ? "on" : ""}" onclick="toggleAutostart()" aria-label="切换开机自启"></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">内置自动更新拦截（downloads.claude.ai → REJECT）</div>
+            <div class="setting-desc">代理内核默认硬拒官方更新域名并移除 Squirrel.exe，防止未加墙新版本绕过防火墙</div>
+          </div>
+          <span class="badge teal">✓ 强制开启</span>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">防 WebRTC / QUIC / IPv6 全域阻断</div>
+            <div class="setting-desc">内核级封禁 UDP/443 QUIC、STUN/TURN 端口及全部 IPv6 地址，杜绝真实宽带 IP 侧漏</div>
+          </div>
+          <span class="badge teal">✓ 强制开启</span>
         </div>
       </div>
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h3 class="card-title">开机静默自启</h3>
-            <div class="card-sub">登录系统后后台静默启动保护台与游离进程猎手，不弹黑框</div>
-          </div>
-          <button class="btn sm ${d.autostart_enabled ? "jade" : "soft"}" onclick="toggleAutostart()">${d.autostart_enabled ? "已开启" : "已关闭"}</button>
-        </div>
+
+      <!-- Structured Status Grid -->
+      <div class="grid-4">
+        <div class="route-card"><span class="card-sub">防火墙规则</span><strong>${fw.ok ? "✓ 规则已加载" : "✕ 未完整加载"}</strong></div>
+        <div class="route-card"><span class="card-sub">专属放行通道</span><strong class="mono">127.0.0.1:${s.local_port}</strong></div>
+        <div class="route-card"><span class="card-sub">补集封禁范围</span><strong class="mono">1..${s.local_port - 1}, ${s.local_port + 1}..65535</strong></div>
+        <div class="route-card"><span class="card-sub">绑定住宅出口</span><strong class="mono">${esc(s.expected_exit_ip)}</strong></div>
       </div>
     </div>
   `;
@@ -1168,28 +1252,31 @@ function renderNetHostTab(s) {
   const es = STATE.envScan || { os_tz: (d.env_quick || {}).os_tz || {}, tz_check: s ? s.tz_check : null, original_os_tz: d.original_os_tz };
   const osTz = es.os_tz || {};
   const tzCmp = es.tz_check || {};
-  const targetTz = (s && ((s.geo && s.geo.timezone) || s.tz)) || "America/Los_Angeles";
+  const geo = (s && s.geo) || {};
+  const targetTz = (geo.timezone || (s && s.tz)) || "America/Los_Angeles";
+
   return `
     <div class="grid-2">
       <div class="card">
         <div class="card-head">
-          <h3 class="card-title">本机网络出口与 DNS 缓存</h3>
-          <button class="btn sm primary" onclick="flushDnsCache()">🔄 刷新本机 DNS 缓存</button>
+          <h3 class="card-title">本机网卡与 DNS 解析缓存</h3>
+          <button class="btn sm primary" onclick="flushDnsCache()">🔄 一键刷新本机 DNS</button>
         </div>
-        <div class="route-line" style="width:100%">
-          <span>本机活跃网卡路由 IP：</span><strong>${esc(d.host_route_ip || "检测中")}</strong>
-          <span style="margin-left:auto">守护面板：127.0.0.1:18865</span>
+        <div class="setting-list">
+          <div class="setting-row"><span class="card-sub">本机活跃网卡路由 IP</span><strong class="mono">${esc(d.host_route_ip || "检测中")}</strong></div>
+          <div class="setting-row"><span class="card-sub">本地保护台监听地址</span><strong class="mono">127.0.0.1:18865</strong></div>
+          <div class="setting-row"><span class="card-sub">内置 Mihomo 引擎</span><span class="badge ${d.mihomo_ready ? "teal" : "claude"}">${d.mihomo_ready ? "✓ 已就绪" : "内置转发模式"}</span></div>
         </div>
-        <div class="card-sub">切换代理线路或清理旧残留后，建议点一次「刷新本机 DNS 缓存」清除陈旧解析记录。</div>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h3 class="card-title">系统时区对齐（支持一键还原）</h3>
-          <span class="badge ${tzCmp.ok ? "jade" : "amber"}">${tzCmp.ok ? "已对齐" : "建议对齐"}</span>
+          <h3 class="card-title">系统时区对齐（自动备份可还原）</h3>
+          <span class="badge ${tzCmp.ok ? "teal" : "claude"}">${tzCmp.ok ? "✓ 已对齐" : "建议对齐"}</span>
         </div>
-        <div class="card-sub" style="margin-bottom:10px">
-          当前 OS 时区：<strong class="mono">${esc(osTz.tz || "未知")}</strong> · 槽位目标时区：<strong class="mono">${esc(targetTz)}</strong>
+        <div class="card-sub" style="margin-bottom:12px">
+          当前系统时区：<strong class="mono">${esc(osTz.tz || "未知")}</strong><br/>
+          槽位出口目标：${flagSvg(geo.countryCode)} <strong class="mono">${esc(targetTz)}</strong>
           ${tzCmp.summary ? `<br/>${esc(tzCmp.summary)}` : ""}
         </div>
         <div class="action-bar">
@@ -1202,7 +1289,7 @@ function renderNetHostTab(s) {
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">安全快捷方式与 claude:// 协议接管</h3>
+          <h3 class="card-title">桌面安全快捷方式与 claude:// 协议接管</h3>
           <div class="card-sub">防止误点桌面上未受保护的官方裸连图标，所有入口强制路由回 SBClaude 保护台</div>
         </div>
       </div>
@@ -1216,26 +1303,30 @@ function renderNetHostTab(s) {
 }
 
 /* ---------- VIEW 5: CLEANUP & DISK ---------- */
-function setCleanSubTab(tab) {
-  STATE.cleanSubTab = tab;
-  renderCurrentView();
-}
+function setCleanSubTab(tab) { STATE.cleanSubTab = tab; renderCurrentView(); }
 
 function renderCleanupHTML() {
   const es = STATE.envScan;
   const dk = STATE.diskData;
   return `
-    <div class="callout ok">
-      <div><strong>100% 白盒安全归档原则（绝不黑盒、绝不永久删除）：</strong>所有清理操作仅将选中的旧残留移入 <code>cleanup-archive-*</code> 或 <code>reset-archive-*</code> 备份目录，随时可以点「打开目录」查看或恢复。</div>
-      <button class="btn sm soft" onclick="copyDiagnosticReport()">📋 复制脱敏诊断</button>
+    <div class="section-head">
+      <div>
+        <h1 class="section-title">环境清理</h1>
+        <div class="section-sub">100% 白盒透明安全归档，绝不静默永久删除任何用户数据</div>
+      </div>
+      <div class="action-bar">
+        <button class="btn sm soft" onclick="copyDiagnosticReport()">📋 复制脱敏诊断</button>
+        <button class="btn sm primary" onclick="fetchViewSupplements(false)">🔄 重新扫描</button>
+      </div>
     </div>
 
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:4px">
-      <div class="subtabs">
-        <button class="subtab ${STATE.cleanSubTab === "residue" ? "active" : ""}" onclick="setCleanSubTab('residue')">账号与残留安全归档</button>
-        <button class="subtab ${STATE.cleanSubTab === "disk" ? "active" : ""}" onclick="setCleanSubTab('disk')">磁盘空间与归档管理</button>
-      </div>
-      <button class="btn sm soft" onclick="fetchViewSupplements(false)">🔄 重新扫描</button>
+    <div class="callout ok">
+      <div><strong>100% 白盒安全归档承诺：</strong>所有旧 Claude 残留清理与换号重置操作，均仅移入可见的 <code>cleanup-archive-*</code> / <code>reset-archive-*</code> 备份目录，随时可点「打开目录」查看或手工恢复。</div>
+    </div>
+
+    <div class="subtabs">
+      <button class="subtab ${STATE.cleanSubTab === "residue" ? "active" : ""}" onclick="setCleanSubTab('residue')">账号与残留安全归档</button>
+      <button class="subtab ${STATE.cleanSubTab === "disk" ? "active" : ""}" onclick="setCleanSubTab('disk')">磁盘空间与归档管理</button>
     </div>
 
     ${STATE.cleanSubTab === "residue" ? renderCleanResidueTab(es) : renderCleanDiskTab(dk)}
@@ -1257,13 +1348,13 @@ function renderCleanResidueTab(es) {
           <h3 class="card-title">系统旧 Claude 残留检查（${items.length} 处）</h3>
           <div class="card-sub">${esc(res.summary || "")}</div>
         </div>
-        ${items.length ? `<button class="btn sm primary" onclick="archiveSelectedResidue()">📦 安全归档选中项</button>` : `<span class="badge jade">纯净无残留</span>`}
+        ${items.length ? `<button class="btn sm primary" onclick="archiveSelectedResidue()">📦 安全归档选中项</button>` : `<span class="badge teal">纯净无残留</span>`}
       </div>
 
       ${items.length ? `<details class="check-group" open>
-        <summary><span>检测到的旧桌面数据 / CLI 身份 / 全局命令</span><span class="badge amber">待归档 (${items.length})</span></summary>
+        <summary><span>检测到的旧桌面数据 / CLI 身份 / 全局命令</span><span class="badge claude">待归档 (${items.length})</span></summary>
         <div class="check-group-body">
-          ${items.map((it, idx) => `<label class="res-item">
+          ${items.map(it => `<label class="res-item">
             <input type="checkbox" class="res-chk" value="${esc(it.path)}" checked />
             <div>
               <div><strong>${esc(it.label)}</strong> <span class="badge">${esc(it.kind)}</span></div>
@@ -1274,17 +1365,17 @@ function renderCleanResidueTab(es) {
       </details>` : ""}
 
       <details class="check-group" ${shortcuts.length ? "open" : ""}>
-        <summary><span>桌面 / 开始菜单未受保护快捷方式</span><span class="badge ${shortcuts.length ? "amber" : "jade"}">${shortcuts.length ? `发现 ${shortcuts.length} 个` : "无裸连快捷方式"}</span></summary>
+        <summary><span>桌面 / 开始菜单未受保护快捷方式</span><span class="badge ${shortcuts.length ? "claude" : "teal"}">${shortcuts.length ? `发现 ${shortcuts.length} 个` : "无裸连快捷方式"}</span></summary>
         <div class="check-group-body">
-          ${shortcuts.length ? shortcuts.map(sc => `<div class="res-item"><div><strong>${esc(sc.name)}</strong><div class="mono" style="font-size:11px;color:var(--muted)">${esc(sc.path)}</div></div></div>`).join("") + `<div style="margin-top:8px"><button class="btn sm primary" onclick="createShortcuts(true)">📦 备份并接管为安全入口</button></div>` : `<div class="card-sub">未发现裸奔官方快捷方式。</div>`}
+          ${shortcuts.length ? shortcuts.map(sc => `<div class="res-item"><div><strong>${esc(sc.name)}</strong><div class="mono" style="font-size:11px;color:var(--muted)">${esc(sc.path)}</div></div></div>`).join("") + `<div style="margin-top:8px"><button class="btn sm primary" onclick="createShortcuts(true)">📦 备份并接管为安全入口</button></div>` : `<div class="card-sub">未发现未受保护的旧 Claude 快捷方式。</div>`}
         </div>
       </details>
 
       ${msix.length ? `<details class="check-group" open>
-        <summary><span>Windows Store MSIX 官方包（需手动卸载）</span><span class="badge ruby">${msix.length} 个</span></summary>
+        <summary><span>Windows Store MSIX 官方包（需手动卸载）</span><span class="badge rose">${msix.length} 个</span></summary>
         <div class="check-group-body">
           ${msix.map(p => `<div class="mono" style="font-size:11.5px;margin-bottom:4px">${esc(p)}</div>`).join("")}
-          <div class="card-sub">请在「Windows 设置 → 应用 → 已安装的应用」中卸载 Store 版 Claude，改用 SBClaude 隔离模板。</div>
+          <div class="card-sub">请在「Windows 设置 → 应用 → 已安装的应用」中卸载 Store 版 Claude，改用 SBClaude 隔离版本。</div>
         </div>
       </details>` : ""}
     </div>
@@ -1300,7 +1391,7 @@ function renderCleanResidueTab(es) {
         ${slots.map(sl => `<div class="route-card">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <strong>${esc(sl.name)}</strong>
-            <span class="badge ${sl.logged_in.logged_in ? "jade" : ""}">${sl.logged_in.logged_in ? "已登录" : "空会话"}</span>
+            <span class="badge ${sl.logged_in.logged_in ? "teal" : ""}">${sl.logged_in.logged_in ? "已登录" : "空会话"}</span>
           </div>
           <div class="card-sub mono">slots/${esc(sl.id)}/ · ${Number(((sl.account || {}).folder || {}).size_mb || 0).toFixed(1)} MB</div>
           <div class="action-bar">
@@ -1329,14 +1420,14 @@ function renderCleanDiskTab(dk) {
         </div>
       </div>
       <div class="storage-bar">
-        <div class="storage-seg-slots" style="width:${pSlots}%" title="各账号沙箱 ${dk.slots_mb} MB"></div>
-        <div class="storage-seg-tpl" style="width:${pTpl}%" title="共享模板 ${dk.templates_mb} MB"></div>
-        <div class="storage-seg-arch" style="width:${pArch}%" title="历史安全归档 ${dk.archives_mb} MB"></div>
+        <div class="storage-seg-slots" style="width:${pSlots}%"></div>
+        <div class="storage-seg-tpl" style="width:${pTpl}%"></div>
+        <div class="storage-seg-arch" style="width:${pArch}%"></div>
       </div>
       <div class="action-bar">
-        <span class="badge brand">账号沙箱 ${dk.slots_mb} MB</span>
-        <span class="badge jade">官方模板与内核 ${dk.templates_mb} MB</span>
-        <span class="badge amber">历史归档备份 ${dk.archives_mb} MB</span>
+        <span class="badge blue">账号沙箱 ${dk.slots_mb} MB</span>
+        <span class="badge teal">官方母版与内核 ${dk.templates_mb} MB</span>
+        <span class="badge claude">历史归档备份 ${dk.archives_mb} MB</span>
       </div>
     </div>
 
@@ -1359,7 +1450,7 @@ function renderCleanDiskTab(dk) {
         ${!(dk.archives || []).length ? `<div class="card-sub">当前没有任何历史归档备份目录。</div>` : (dk.archives || []).map(ar => `
           <div class="res-item" style="justify-content:space-between">
             <div>
-              <strong>${esc(ar.label)}</strong> <span class="badge amber">${ar.size_mb} MB</span>
+              <strong>${esc(ar.label)}</strong> <span class="badge claude">${ar.size_mb} MB</span>
               <div class="mono" style="font-size:11px;color:var(--muted)">${esc(ar.path)}</div>
             </div>
             <button class="btn xs soft" onclick="openArchiveFolder('${esc(ar.path)}')">打开</button>
@@ -1373,12 +1464,20 @@ function renderCleanDiskTab(dk) {
 /* ---------- VIEW 6: BEGINNER GUIDE ---------- */
 function renderGuideHTML() {
   return `
+    <div class="section-head">
+      <div>
+        <h1 class="section-title">使用必读</h1>
+        <div class="section-sub">新手 5 分钟上手清单、防封红线声明、自建直连 vs 链式中转与常见问题</div>
+      </div>
+    </div>
+
     <div class="callout warn">
       <div>
         <strong>重要免责与风险声明（使用前必读）：</strong><br/>
         1. 本项目仅提供一种开源本地网络隔离参考方案，<strong>不保证一定防封</strong>；合规住宅 IP 与加密节点需由你自行准备。<br/>
-        2. <strong>硬件指纹上限：</strong>同机多开可隔离 IP、端口、防火墙、目录、Cookie 与会话，但<strong>无法去除本机硬件指纹</strong>（显卡 WebGL / CPU / 系统内核相同），<strong>多开数量太多可能有连坐风险</strong>。<br/>
-        3. <strong>账号与支付提示：</strong>可使用 Proton 邮箱注册多个免费账号；<strong>无法保证支付不弹 KYC</strong>，目前网页直付除非使用实体卡否则大概率触发 KYC，请自行寻找合规方式。
+        2. <strong>必须通过 SBClaude 概览台下载和更新官方 Claude 客户端</strong>才能受到防火墙死锁保护，切勿用官网默认安装程序或客户端内自动更新。<br/>
+        3. <strong>硬件指纹上限：</strong>同机多开可隔离 IP、端口、防火墙、目录与会话，但<strong>无法去除本机硬件指纹</strong>（显卡 WebGL / CPU / 系统内核相同），<strong>多开数量太多可能有连坐风险</strong>。<br/>
+        4. <strong>账号与支付提示：</strong>可使用 Proton 邮箱注册多个免费账号；<strong>无法保证支付不弹 KYC</strong>，目前网页直付除非有实体卡否则大概率触发 KYC，请自行寻找合规方式。
       </div>
     </div>
 
@@ -1388,22 +1487,22 @@ function renderGuideHTML() {
         <div class="step-card">
           <div class="step-num">1</div>
           <strong>准备干净静态住宅 IP</strong>
-          <p class="card-sub">为每个 Claude 账号准备一条独立、固定、位于支持地区（如美国/新加坡/日本）的静态住宅 IP。切勿用公共万人机场节点直连。</p>
+          <p class="card-sub">为每个 Claude 账号准备一条独立、固定、位于支持地区（如美国/新加坡/日本）的静态住宅 IP。切勿用公共万人机场直连。</p>
         </div>
         <div class="step-card">
           <div class="step-num">2</div>
           <strong>新建账号并实测出口</strong>
-          <p class="card-sub">点右上角「新建账号」，按实际环境选「自建直连节点」或「住宅 IP + 订阅中转链」，点「实测出口」自动填入公网 IP 与时区。</p>
+          <p class="card-sub">点右上角「新建账号」，按实际环境选「自建直连节点」或「住宅 IP + 订阅中转链」，点「实测出口」自动识别公网 IP 与时区。</p>
         </div>
         <div class="step-card">
           <div class="step-num">3</div>
-          <strong>下模板 + 施加死锁</strong>
-          <p class="card-sub">在概览台经专属代理下载官方桌面模板，然后点「施加防火墙死锁」（Windows 点允许 UAC），从内核层堵死裸连。</p>
+          <strong>在概览台下客户端 + 修复死锁</strong>
+          <p class="card-sub">在概览台底部安全下载官方桌面版母版（必须从此下载才能保护），然后点「⚡ 一键检测并修复」自动同步副本并施加防火墙死锁。</p>
         </div>
         <div class="step-card">
           <div class="step-num">4</div>
           <strong>同出口登录并投递</strong>
-          <p class="card-sub">点「隔离浏览器」（或多号推荐 AdsPower 填 <code>127.0.0.1:端口</code>）登录邮箱与网页，复制 <code>claude://</code> 回调链接定向投递即可。</p>
+          <p class="card-sub">点「隔离浏览器」（多号推荐 AdsPower 填 <code>127.0.0.1:端口</code>）登录邮箱与网页，复制 <code>claude://</code> 回调链接定向投递即可。</p>
         </div>
       </div>
     </div>
@@ -1415,8 +1514,8 @@ function renderGuideHTML() {
           <thead><tr><th>方案</th><th>适用人群</th><th>特点</th></tr></thead>
           <tbody>
             <tr><td><strong>自建直连加密节点</strong></td><td>已有自建 VLESS-Reality / Hysteria2 / Trojan 住宅落地</td><td><strong>无需机场订阅</strong>，单跳低延迟，直接粘贴 YAML 即可</td></tr>
-            <tr><td><strong>住宅 IP + 订阅中转链</strong></td><td>手头有 Socks5/HTTP 住宅 IP，但国内直连丢包或被阻断</td><td>在线路池导入中转订阅测速，自动拼装 <code>dialer-proxy</code> 加密链</td></tr>
-            <tr><td><strong>内置零依赖桥接</strong></td><td>海外网络环境或未安装 Mihomo 内核</td><td>纯 Python 零依赖转发，同样自带 <code>downloads.claude.ai</code> 拦截</td></tr>
+            <tr><td><strong>住宅 IP + 订阅中转链</strong></td><td>手头有 Socks5/HTTP 住宅 IP，但国内直连丢包或受限</td><td>在线路池导入中转订阅测速，自动拼装 <code>dialer-proxy</code> 链</td></tr>
+            <tr><td><strong>内置零依赖桥接</strong></td><td>海外网络环境或未安装 Mihomo 内核</td><td>纯 Python 零依赖转发，自带 <code>downloads.claude.ai</code> 拦截</td></tr>
           </tbody>
         </table>
       </div>
@@ -1426,9 +1525,9 @@ function renderGuideHTML() {
         <table class="data-tbl">
           <thead><tr><th>防护项</th><th>SBClaude 隔离浏览器</th><th>AdsPower 等专业指纹浏览器</th></tr></thead>
           <tbody>
-            <tr><td>代理 / 远程 DNS / WebRTC / QUIC 隔离</td><td><span class="badge jade">完整支持</span></td><td><span class="badge jade">完整支持</span></td></tr>
-            <tr><td>独立 Cookie 与本地目录</td><td><span class="badge jade">每号独立 browser-data</span></td><td><span class="badge jade">每环境独立</span></td></tr>
-            <tr><td>Canvas / WebGL / 硬件指纹伪装</td><td><span class="badge amber">不做底层魔改</span></td><td><span class="badge jade">内核级硬件伪装</span></td></tr>
+            <tr><td>代理 / 远程 DNS / WebRTC / QUIC 隔离</td><td><span class="badge teal">完整支持</span></td><td><span class="badge teal">完整支持</span></td></tr>
+            <tr><td>独立 Cookie 与本地目录</td><td><span class="badge teal">每号独立 browser-data</span></td><td><span class="badge teal">每环境独立</span></td></tr>
+            <tr><td>Canvas / WebGL / 硬件指纹伪装</td><td><span class="badge claude">不做底层魔改</span></td><td><span class="badge teal">内核级硬件伪装</span></td></tr>
             <tr><td>推荐场景</td><td>单号或少量轻度多开</td><td><strong>高价值账号 / 严肃多开强烈推荐</strong></td></tr>
           </tbody>
         </table>
@@ -1438,26 +1537,61 @@ function renderGuideHTML() {
     <div class="card">
       <h3 class="card-title" style="margin-bottom:10px">❓ 高频问题（FAQ）</h3>
       <details class="faq-item" open>
+        <summary>为什么必须从 SBClaude 概览台下载和更新 Claude 客户端？</summary>
+        <p>官方默认安装程序装在系统盘并自带 Squirrel 自动更新器，每次更新后程序路径都会变，原防火墙规则会瞬间失效导致裸连。通过 SBClaude 概览台下载的绿色母版会校验官方数字签名、剥离自动更新器，并为每个账号生成独立固定路径的锁墙程序，升级时使用顶部「安全升级」即可自动停机同步并重锁防火墙。</p>
+      </details>
+      <details class="faq-item">
         <summary>为什么必须同时隔离桌面端、终端 CLI 和登录浏览器？</summary>
-        <p>非常常见的封号诱因是「浏览器走了美国住宅 IP，但桌面端或终端 Claude Code CLI 走了本地直连或另一条分流节点」，导致同一账号在毫秒级内出现跨区 IP 跳变。SBClaude 通过数学补集防火墙 + 槽位专属本地端口（如 18101/18102）+ 注入 CLI 环境变量，确保桌面端、CLI、登录浏览器和 DNS 解析全部走同一条出口。</p>
-      </details>
-      <details class="faq-item">
-        <summary>每个账号的沙箱文件夹存放在哪里？会污染我的系统盘吗？</summary>
-        <p>所有账号数据都收纳在 SBClaude 项目目录下的 <code>slots/&lt;槽位ID&gt;/</code> 中（包含 <code>desktop/</code>、<code>desktop-data/</code>、<code>browser-data/</code>、<code>profile/</code>、<code>bin/</code>），完全不写入系统默认 <code>%APPDATA%\Claude</code> 或 <code>~/.claude</code>，在「账号中心」可一键打开对应目录。</p>
-      </details>
-      <details class="faq-item">
-        <summary>如何安全升级 Claude 桌面端或付费 Claude Code CLI？</summary>
-        <p>SBClaude 默认封禁 <code>downloads.claude.ai</code> 防止自动静默更新导致新 exe 绕过防火墙。升级时只需点击顶部「⬆️ 安全升级」，系统会自动走代理拉取官方新版、停机同步副本并自动重新施加防火墙死锁。</p>
+        <p>常见封号诱因是「浏览器走了美国住宅 IP，但桌面端或终端 CLI 走了本地直连或另一条节点」，导致毫秒级跨区跳变。SBClaude 通过数学补集防火墙 + 槽位专属本地端口（18101/18102…）+ 注入 CLI 环境变量，确保桌面端、CLI、浏览器与 DNS 走同一条一致路线。</p>
       </details>
       <details class="faq-item">
         <summary>「环境清理」会直接删除我的旧文件吗？</summary>
-        <p>绝不会永久删除任何文件！SBClaude 坚持 100% 白盒安全归档原则，所有清理项都会先向你展示完整路径并由你勾选，确认后移动至 <code>cleanup-archive-*</code> 备份目录，在「环境清理 → 磁盘与归档」中随时可以打开查看。</p>
+        <p>绝不会永久删除任何文件！所有清理项都会先向你展示完整路径并由你勾选，确认后移动至 <code>cleanup-archive-*</code> 备份目录，随时可打开找回。</p>
       </details>
     </div>
   `;
 }
 
-/* ---------- Slot Modal Logic ---------- */
+/* ---------- Diagnose & One-Click Auto-Fix Actions ---------- */
+async function runDiagnoseNow(sid) {
+  try {
+    STATE.diagnosis = await api("/api/slot/diagnose?slot_id=" + encodeURIComponent(sid));
+    renderCurrentView();
+    toast(STATE.diagnosis.healthy ? "检测完成：全部 6 项健康绿灯 ✅" : `检测完成：发现 ${STATE.diagnosis.issue_count} 项可处理问题`);
+  } catch (e) { toast("检测失败：" + e.message, true); }
+}
+
+async function runSlotAutoFix(sid) {
+  if (STATE.fixingNow) return;
+  const s = activeSlot();
+  const diag = STATE.diagnosis || await api("/api/slot/diagnose?slot_id=" + encodeURIComponent(sid)).catch(() => null);
+  const needFw = Boolean(diag && (diag.checks || []).some(c => c.key === "firewall" && !c.ok && c.auto_fixable));
+  const needTz = Boolean(diag && (diag.checks || []).some(c => c.key === "timezone" && !c.ok));
+  let doFw = false;
+  let doTz = false;
+  if (needFw) doFw = confirm("检测到当前槽位尚未完整施加内核防火墙死锁，是否一并触发管理员授权自动施加？");
+  if (needTz) doTz = confirm("检测到本机系统时区与当前槽位出口地区不一致，是否一并同步系统时区？（原时区会自动备份，随时可一键还原）");
+
+  STATE.fixingNow = true;
+  renderCurrentView();
+  try {
+    const r = await api("/api/slot/auto_fix", {
+      method: "POST",
+      body: JSON.stringify({ slot_id: sid, fix_firewall: doFw, fix_tz: doTz, flush_dns: true }),
+    });
+    STATE.diagnosis = r.diagnosis;
+    const summary = (r.fixed || []).length ? `一键修复完成（已修复 ${r.fixed.length} 项）✅` : "所有可自动修复项均已处于健康状态 ✅";
+    toast(r.errors && r.errors.length ? `${summary}；注意：${r.errors[0]}` : summary, Boolean(r.errors && r.errors.length));
+    await refreshAll();
+  } catch (e) {
+    toast("一键修复失败：" + e.message, true);
+  } finally {
+    STATE.fixingNow = false;
+    renderCurrentView();
+  }
+}
+
+/* ---------- Modals & Actions (Preserved 100% Parity) ---------- */
 function selectRouteStyle(style) {
   STATE.routeStyle = style;
   document.querySelectorAll("#routeStyleSeg .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.style === style));
@@ -1473,10 +1607,7 @@ function toggleOtherSubMode() {
 }
 
 async function ensureSubsLoadedForModal(preSubId = "", preRelayName = "") {
-  try {
-    const r = await api("/api/subs/list");
-    STATE.subsData = r.subscriptions || [];
-  } catch (_e) {}
+  try { const r = await api("/api/subs/list"); STATE.subsData = r.subscriptions || []; } catch (_e) {}
   const selSub = document.getElementById("fChainSub");
   if (!STATE.subsData.length) {
     selSub.innerHTML = `<option value="">（尚未导入中转订阅，请先到「线路池 → 中转订阅」导入）</option>`;
@@ -1492,14 +1623,8 @@ function populateChainRelays(preRelayName = "") {
   const subId = document.getElementById("fChainSub").value;
   const sub = STATE.subsData.find(x => x.id === subId);
   const selR = document.getElementById("fChainRelay");
-  if (!sub || !(sub.nodes_meta || []).length) {
-    selR.innerHTML = `<option value="">-- 该订阅无节点 --</option>`;
-    return;
-  }
-  selR.innerHTML = sub.nodes_meta.map(n => {
-    const lat = n.latency_ms > 0 ? ` [${n.latency_ms}ms]` : "";
-    return `<option value="${esc(n.name)}">${esc(n.name)} (${esc(n.type.toUpperCase())}${lat})</option>`;
-  }).join("");
+  if (!sub || !(sub.nodes_meta || []).length) { selR.innerHTML = `<option value="">-- 该订阅无节点 --</option>`; return; }
+  selR.innerHTML = sub.nodes_meta.map(n => `<option value="${esc(n.name)}">${esc(n.name)} (${esc(n.type.toUpperCase())}${n.latency_ms > 0 ? ` [${n.latency_ms}ms]` : ""})</option>`).join("");
   if (preRelayName) selR.value = preRelayName;
 }
 
@@ -1529,7 +1654,7 @@ function openSlotModal(editSlotId = null, opts = {}) {
   const routeWrap = document.getElementById("routeStylePickerWrap");
   if (opts.poolItem) {
     poolNotice.style.display = "flex";
-    poolNotice.innerHTML = `<div><strong>已绑定备用住宅 IP：</strong><span class="mono">${esc(opts.poolItem.expected_exit_ip)}</span>（${esc(opts.poolItem.upstream_display || opts.poolItem.mode)}），将自动沿用其加密代理凭据，无需重新输入密码。</div>`;
+    poolNotice.innerHTML = `<div><strong>已绑定备用住宅 IP：</strong><span class="mono">${esc(opts.poolItem.expected_exit_ip)}</span>（${esc(opts.poolItem.upstream_display || opts.poolItem.mode)}），将自动沿用其加密代理凭据。</div>`;
     routeWrap.style.display = "none";
   } else {
     poolNotice.style.display = "none";
@@ -1537,10 +1662,7 @@ function openSlotModal(editSlotId = null, opts = {}) {
     const initStyle = opts.preSubId ? "chain_relay"
       : (ex ? (ex.mode === "bridge" || ex.mode === "external" ? "other" : (ex.route_style === "chain_relay" ? "chain_relay" : "self_hosted")) : "self_hosted");
     selectRouteStyle(initStyle);
-    if (initStyle === "other" && ex) {
-      document.getElementById("fOtherSubMode").value = ex.mode;
-      toggleOtherSubMode();
-    }
+    if (initStyle === "other" && ex) { document.getElementById("fOtherSubMode").value = ex.mode; toggleOtherSubMode(); }
     if (opts.preSubId) ensureSubsLoadedForModal(opts.preSubId, opts.preRelayName || "");
   }
   openModal("slotModal");
@@ -1558,31 +1680,20 @@ function buildSlotPayloadFromModal() {
     lang: document.getElementById("fSlotLang").value.trim() || "en-US",
     keep_existing_secret: Boolean(STATE.editingSlotId),
   };
-  if (STATE.bindingPoolId) {
-    payload.pool_id = STATE.bindingPoolId;
-    return payload;
-  }
+  if (STATE.bindingPoolId) { payload.pool_id = STATE.bindingPoolId; return payload; }
   if (STATE.routeStyle === "self_hosted") {
-    payload.mode = "mihomo";
-    payload.route_style = "self_hosted";
+    payload.mode = "mihomo"; payload.route_style = "self_hosted";
     payload.upstream_raw = document.getElementById("fSelfUpstream").value.trim();
   } else if (STATE.routeStyle === "chain_relay") {
-    payload.mode = "mihomo";
-    payload.route_style = "chain_relay";
+    payload.mode = "mihomo"; payload.route_style = "chain_relay";
     const subId = document.getElementById("fChainSub").value;
     const relayName = document.getElementById("fChainRelay").value;
     const resRaw = document.getElementById("fChainRes").value.trim();
-    if (subId && relayName && resRaw) {
-      payload.sub_id = subId;
-      payload.relay_name = relayName;
-      payload.residential_raw = resRaw;
-    } else if (!STATE.editingSlotId) {
-      throw new Error("链式模式请选好前置中转订阅节点，并填写静态住宅落地代理");
-    }
+    if (subId && relayName && resRaw) { payload.sub_id = subId; payload.relay_name = relayName; payload.residential_raw = resRaw; }
+    else if (!STATE.editingSlotId) throw new Error("链式模式请选好前置中转订阅节点，并填写静态住宅落地代理");
   } else {
     const subM = document.getElementById("fOtherSubMode").value;
-    payload.mode = subM;
-    payload.route_style = subM;
+    payload.mode = subM; payload.route_style = subM;
     if (subM === "bridge") payload.upstream_raw = document.getElementById("fOtherBridgeRaw").value.trim();
   }
   return payload;
@@ -1592,18 +1703,13 @@ async function detectSlotExitIp() {
   const btn = document.getElementById("btnDetectSlotIp");
   try {
     const payload = buildSlotPayloadFromModal();
-    btn.disabled = true;
-    btn.textContent = "探测中...";
+    btn.disabled = true; btn.textContent = "探测中...";
     const r = await api("/api/slot/detect_ip", { method: "POST", body: JSON.stringify(payload) });
     document.getElementById("fSlotExitIp").value = r.ip;
     if (r.geo && r.geo.timezone) document.getElementById("fSlotTz").value = r.geo.timezone;
     toast(`实测出口成功：${r.ip} (${(r.geo && r.geo.countryCode) || "OK"}) ✅`);
-  } catch (e) {
-    toast("出口探测失败：" + e.message, true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "实测出口";
-  }
+  } catch (e) { toast("出口探测失败：" + e.message, true); }
+  finally { btn.disabled = false; btn.textContent = "实测出口"; }
 }
 
 async function submitSlotModal() {
@@ -1616,19 +1722,12 @@ async function submitSlotModal() {
     STATE.selectedSlotId = r.slot.id;
     toast(`账号槽位「${r.slot.name}」已保存 ✅`);
     await refreshAll();
-  } catch (e) {
-    toast("保存失败：" + e.message, true);
-  } finally {
-    btn.disabled = false;
-  }
+  } catch (e) { toast("保存失败：" + e.message, true); }
+  finally { btn.disabled = false; }
 }
 
-/* ---------- Standby IP Pool & Subscription Modals ---------- */
 function openPoolModal() {
-  document.getElementById("pLabel").value = "";
-  document.getElementById("pExpire").value = "";
-  document.getElementById("pUpstream").value = "";
-  document.getElementById("pExitIp").value = "";
+  ["pLabel","pExpire","pUpstream","pExitIp"].forEach(id => { document.getElementById(id).value = ""; });
   document.getElementById("pTz").value = "America/Los_Angeles";
   openModal("poolModal");
 }
@@ -1641,9 +1740,7 @@ async function detectPoolExitIp() {
     document.getElementById("pExitIp").value = r.ip;
     if (r.geo && r.geo.timezone) document.getElementById("pTz").value = r.geo.timezone;
     toast(`备用 IP 实测成功：${r.ip} ✅`);
-  } catch (e) {
-    toast("实测失败：" + e.message, true);
-  }
+  } catch (e) { toast("实测失败：" + e.message, true); }
 }
 
 async function submitPoolModal() {
@@ -1660,44 +1757,33 @@ async function submitPoolModal() {
     closeModal("poolModal");
     toast("已加密存入备用静态住宅 IP 池 ✅");
     await refreshAll();
-  } catch (e) {
-    toast("保存失败：" + e.message, true);
-  }
+  } catch (e) { toast("保存失败：" + e.message, true); }
 }
 
 function bindPoolToNewSlot(poolId) {
   const item = ((STATE.routesData || {}).standby || []).find(x => x.id === poolId);
-  if (!item) return;
-  openSlotModal(null, { poolId, poolItem: item });
+  if (item) openSlotModal(null, { poolId, poolItem: item });
 }
 
 async function probeRoute(kind, id) {
   toast("正在通过独立代理实测出口 IP...");
   try {
-    const body = kind === "pool" ? { pool_id: id } : { slot_id: id };
-    const r = await api("/api/routes/probe", { method: "POST", body: JSON.stringify(body) });
+    const r = await api("/api/routes/probe", { method: "POST", body: JSON.stringify(kind === "pool" ? { pool_id: id } : { slot_id: id }) });
     if (r.ok && r.matched) toast(`出口正常：${r.ip}（与绑定完全一致）✅`);
     else if (r.ok) toast(`注意：实测出口 ${r.ip} 与预期不一致！`, true);
     else toast(`探测失败：${r.error || "连接超时"}`, true);
     fetchViewSupplements(false);
-  } catch (e) {
-    toast("探测失败：" + e.message, true);
-  }
+  } catch (e) { toast("探测失败：" + e.message, true); }
 }
 
 async function removePoolItem(id) {
   if (!confirm("确认从备用静态住宅 IP 池移出该条目？")) return;
-  try {
-    await api("/api/routes/remove", { method: "POST", body: JSON.stringify({ id }) });
-    toast("已移出备用池");
-    await refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/routes/remove", { method: "POST", body: JSON.stringify({ id }) }); toast("已移出备用池"); await refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
 
 function openSubModal() {
-  document.getElementById("sName").value = "";
-  document.getElementById("sUrl").value = "";
-  document.getElementById("sYaml").value = "";
+  ["sName","sUrl","sYaml"].forEach(id => { document.getElementById(id).value = ""; });
   switchSubInputMode("url");
   openModal("subModal");
 }
@@ -1713,8 +1799,7 @@ function switchSubInputMode(m) {
 async function submitSubModal() {
   const btn = document.getElementById("btnSaveSub");
   try {
-    btn.disabled = true;
-    btn.textContent = "解析导入中...";
+    btn.disabled = true; btn.textContent = "解析导入中...";
     const body = {
       name: document.getElementById("sName").value.trim(),
       url: STATE.subInputMode === "url" ? document.getElementById("sUrl").value.trim() : "",
@@ -1724,57 +1809,36 @@ async function submitSubModal() {
     closeModal("subModal");
     toast(`已加密导入订阅「${r.subscription.name}」（解析出 ${r.subscription.node_count} 个节点）✅`);
     await refreshAll();
-  } catch (e) {
-    toast("导入失败：" + e.message, true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "加密导入";
-  }
+  } catch (e) { toast("导入失败：" + e.message, true); }
+  finally { btn.disabled = false; btn.textContent = "加密导入"; }
 }
 
 async function refreshSub(subId) {
   toast("正在拉取最新订阅节点...");
-  try {
-    const r = await api("/api/subs/refresh", { method: "POST", body: JSON.stringify({ sub_id: subId }) });
-    toast(`已更新订阅（${r.subscription.node_count} 个节点）✅`);
-    fetchViewSupplements(false);
-  } catch (e) { toast("更新失败：" + e.message, true); }
+  try { const r = await api("/api/subs/refresh", { method: "POST", body: JSON.stringify({ sub_id: subId }) }); toast(`已更新订阅（${r.subscription.node_count} 个节点）✅`); fetchViewSupplements(false); }
+  catch (e) { toast("更新失败：" + e.message, true); }
 }
 
 async function testSubLatency(subId) {
   const btn = document.getElementById("btnTestSubLat");
   if (btn) { btn.disabled = true; btn.textContent = "并发测速中..."; }
-  try {
-    const r = await api("/api/subs/test_latency", { method: "POST", body: JSON.stringify({ sub_id: subId }) });
-    toast(`已完成 ${r.tested} 个节点 TCP 延迟测速 ✅`);
-    await fetchViewSupplements(false);
-  } catch (e) {
-    toast("测速失败：" + e.message, true);
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "⚡ 全节点测速"; }
-  }
+  try { const r = await api("/api/subs/test_latency", { method: "POST", body: JSON.stringify({ sub_id: subId }) }); toast(`已完成 ${r.tested} 个节点 TCP 延迟测速 ✅`); await fetchViewSupplements(false); }
+  catch (e) { toast("测速失败：" + e.message, true); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = "⚡ 全节点测速"; } }
 }
 
 async function setActiveSub(subId) {
-  try {
-    await api("/api/subs/set_active", { method: "POST", body: JSON.stringify({ sub_id: subId }) });
-    STATE.nodeRegion = "ALL";
-    await fetchViewSupplements(false);
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/subs/set_active", { method: "POST", body: JSON.stringify({ sub_id: subId }) }); STATE.nodeRegion = "ALL"; await fetchViewSupplements(false); }
+  catch (e) { toast(e.message, true); }
 }
 
 async function removeSub(subId) {
   if (!confirm("确认移除该订阅？（已创建账号的独立配置不受影响）")) return;
-  try {
-    await api("/api/subs/remove", { method: "POST", body: JSON.stringify({ sub_id: subId }) });
-    toast("已移除订阅");
-    await refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/subs/remove", { method: "POST", body: JSON.stringify({ sub_id: subId }) }); toast("已移除订阅"); await refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
 
-function useRelayForNewSlot(subId, relayName) {
-  openSlotModal(null, { preSubId: subId, preRelayName: relayName });
-}
+function useRelayForNewSlot(subId, relayName) { openSlotModal(null, { preSubId: subId, preRelayName: relayName }); }
 
 async function viewClashTemplate(fn) {
   try {
@@ -1785,304 +1849,159 @@ async function viewClashTemplate(fn) {
     openModal("clashTplModal");
   } catch (e) { toast(e.message, true); }
 }
+function copyClashTpl() { copyText(STATE.clashTplContent, "已复制 Clash 参考规则模板 ✅"); }
 
-function copyClashTpl() {
-  copyText(STATE.clashTplContent, "已复制 Clash 参考规则模板 ✅");
-}
-
-/* ---------- Core Actions ---------- */
 async function startDesktop(sid) {
-  try {
-    const r = await api("/api/slot/start", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
-    toast(r.message || "已安全启动 ✅");
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/slot/start", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast(r.message || "已安全启动 ✅"); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function stopSlot(sid) {
-  try {
-    await api("/api/slot/stop", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
-    toast("已安全停止该槽位进程");
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/slot/stop", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast("已安全停止该槽位进程"); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function launchCliPrompt(sid) {
   const cwd = prompt("请输入 Claude Code CLI 的项目工作目录（留空则使用用户主目录）：", STATE.inputs.cliCwd || "");
   if (cwd === null) return;
   STATE.inputs.cliCwd = cwd.trim();
-  try {
-    const r = await api("/api/slot/launch_cli", { method: "POST", body: JSON.stringify({ slot_id: sid, cwd: STATE.inputs.cliCwd }) });
-    toast(`已启动受保护 CLI 终端（${r.cli_exe}）✅`);
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/slot/launch_cli", { method: "POST", body: JSON.stringify({ slot_id: sid, cwd: STATE.inputs.cliCwd }) }); toast(`已启动受保护 CLI 终端（${r.cli_exe}）✅`); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function openIsolatedBrowser(sid) {
   toast("正在校验专属出口并启动轻量隔离浏览器...");
-  try {
-    const r = await api("/api/slot/open_browser", { method: "POST", body: JSON.stringify({ slot_id: sid, url: "https://claude.ai" }) });
-    toast(r.message || "已启动隔离浏览器 ✅");
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/slot/open_browser", { method: "POST", body: JSON.stringify({ slot_id: sid, url: "https://claude.ai" }) }); toast(r.message || "已启动隔离浏览器 ✅"); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function openAdsPower(sid) {
-  try {
-    const r = await api("/api/slot/open_adspower", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
-    if (r.proxy) navigator.clipboard.writeText(r.proxy).catch(() => {});
-    toast(r.message || "已触发 AdsPower");
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/slot/open_adspower", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); if (r.proxy) navigator.clipboard.writeText(r.proxy).catch(() => {}); toast(r.message || "已触发 AdsPower"); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function checkSlot(sid, unlock = false) {
   toast(unlock ? "正在执行 6 维复检并尝试解锁..." : "正在执行 6 维门禁实测...");
-  try {
-    const r = await api("/api/slot/check", { method: "POST", body: JSON.stringify({ slot_id: sid, unlock }) });
-    const g = r.gate;
-    toast(g.ok ? `6 维门禁全绿通过 (${g.passed}/${g.total}) ✅` : `门禁未通过 (${g.passed}/${g.total})，请点击红色卡片查看详情`, !g.ok);
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/slot/check", { method: "POST", body: JSON.stringify({ slot_id: sid, unlock }) }); const g = r.gate; toast(g.ok ? `6 维门禁全绿通过 (${g.passed}/${g.total}) ✅` : `门禁未通过 (${g.passed}/${g.total})`, !g.ok); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function runDeepAudit(sid) {
   const target = sid || (activeSlot() && activeSlot().id);
   if (!target) return toast("请先创建账号槽位", true);
   toast("正在运行 11 项深度防泄漏体检...");
-  try {
-    const r = await api("/api/slot/audit", { method: "POST", body: JSON.stringify({ slot_id: target }) });
-    const a = r.audit;
-    toast(`11 项深度体检完成：${a.passed}/${a.total}`, !a.ok);
-    STATE.netSubTab = "monitor";
-    switchView("network");
-    await refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/slot/audit", { method: "POST", body: JSON.stringify({ slot_id: target }) }); const a = r.audit; toast(`11 项深度体检完成：${a.passed}/${a.total}`, !a.ok); STATE.netSubTab = "monitor"; switchView("network"); await refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function applyFirewall(sid) {
   toast("正在施加内核级数学补集防火墙死锁（Windows 请允许 UAC 弹窗）...");
-  try {
-    const r = await api("/api/slot/firewall", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
-    if (r.manual_cmd) {
-      copyText(r.manual_cmd, "已复制 macOS PF 启用命令到剪贴板 ✅");
-      alert(r.message);
-    } else {
-      toast("内核级防火墙死锁施加完成 ✅");
-    }
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/slot/firewall", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); if (r.manual_cmd) { copyText(r.manual_cmd, "已复制 macOS PF 启用命令 ✅"); alert(r.message); } else { toast("内核级防火墙死锁施加完成 ✅"); } refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function removeFirewall(sid) {
-  if (!confirm("确认移除该槽位的防火墙死锁规则？（移除后启动保护将重新拦截，需再次施加死锁才可启动）")) return;
-  try {
-    const r = await api("/api/slot/firewall_remove", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
-    if (r.manual_cmd) {
-      copyText(r.manual_cmd, "已复制 macOS PF 移除命令到剪贴板 ✅");
-      alert(r.message);
-    } else {
-      toast("已移除当前槽位的防火墙规则");
-    }
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  if (!confirm("确认移除该槽位的防火墙死锁规则？（移除后启动将被拦截，需重新施加才可启动）")) return;
+  try { const r = await api("/api/slot/firewall_remove", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); if (r.manual_cmd) { copyText(r.manual_cmd, "已复制 macOS PF 移除命令 ✅"); alert(r.message); } else { toast("已移除当前槽位的防火墙规则"); } refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function refreshSlotQuota(sid) {
-  STATE.busyQuotaSlots.add(sid);
-  renderCurrentView();
-  try {
-    const r = await api("/api/slot/refresh_quota", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
-    toast(r.message || "已刷新额度");
-    await refreshAll();
-  } catch (e) {
-    toast("刷新额度失败：" + e.message, true);
-  } finally {
-    STATE.busyQuotaSlots.delete(sid);
-    renderCurrentView();
-  }
+  STATE.busyQuotaSlots.add(sid); renderCurrentView();
+  try { const r = await api("/api/slot/refresh_quota", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast(r.message || "已刷新额度"); await refreshAll(); }
+  catch (e) { toast("刷新额度失败：" + e.message, true); }
+  finally { STATE.busyQuotaSlots.delete(sid); renderCurrentView(); }
 }
-
 async function openSlotFolder(sid, subdir = "") {
-  try {
-    await api("/api/slot/open_folder", { method: "POST", body: JSON.stringify({ slot_id: sid, subdir }) });
-    toast("已在系统文件管理器中打开独立沙箱目录 📁");
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/slot/open_folder", { method: "POST", body: JSON.stringify({ slot_id: sid, subdir }) }); toast("已在系统文件管理器中打开独立沙箱目录 📁"); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function openArchiveFolder(archivePath) {
-  try {
-    await api("/api/slot/open_folder", { method: "POST", body: JSON.stringify({ archive_path: archivePath }) });
-    toast("已打开归档备份目录 📁");
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/slot/open_folder", { method: "POST", body: JSON.stringify({ archive_path: archivePath }) }); toast("已打开归档备份目录 📁"); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function setDefaultSlot(sid) {
-  try {
-    await api("/api/slot/set_default", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
-    toast("已设为默认保护槽位 ✅");
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/slot/set_default", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast("已设为默认保护槽位 ✅"); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function resetSlotArchive(sid) {
   if (!confirm(`确认安全归档重置槽位 ${sid}？\n登录态与会话将移入 reset-archive-* 备份目录（不会永久删除），代理与端口保持不变。`)) return;
-  try {
-    const r = await api("/api/slot/reset", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
-    toast(`已安全归档至 ${r.archived_to || r.archive_dir || "reset-archive"} ✅`);
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/slot/reset", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast(`已安全归档至 ${r.archived_to || r.archive_dir || "reset-archive"} ✅`); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function removeSlot(sid) {
   if (!confirm(`确认从列表移出槽位 ${sid}？\n磁盘上的独立文件夹 slots/${sid}/ 会完整保留不会被删除。`)) return;
-  try {
-    await api("/api/slot/remove", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
-    if (STATE.selectedSlotId === sid) STATE.selectedSlotId = null;
-    toast("已从列表移出（沙箱文件夹已安全保留）");
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/slot/remove", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); if (STATE.selectedSlotId === sid) STATE.selectedSlotId = null; toast("已从列表移出（沙箱目录已安全保留）"); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function deliverClaudeUri(sid) {
   const uri = (STATE.inputs.uriVal || "").trim();
   if (!uri) return toast("请先粘贴 claude:// 登录回调链接", true);
-  try {
-    await api("/api/slot/deliver_uri", { method: "POST", body: JSON.stringify({ slot_id: sid, uri }) });
-    STATE.inputs.uriVal = "";
-    toast("已定向投递登录回调至当前槽位 ✅");
-    renderCurrentView();
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/slot/deliver_uri", { method: "POST", body: JSON.stringify({ slot_id: sid, uri }) }); STATE.inputs.uriVal = ""; toast("已定向投递登录回调至当前槽位 ✅"); renderCurrentView(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function toggleAutostart() {
   const cur = Boolean(STATE.data && STATE.data.autostart_enabled);
-  try {
-    const r = await api("/api/autostart/toggle", { method: "POST", body: JSON.stringify({ enabled: !cur }) });
-    toast(r.autostart_enabled ? "已开启开机静默自启 ✅" : "已关闭开机自启");
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/autostart/toggle", { method: "POST", body: JSON.stringify({ enabled: !cur }) }); toast(r.autostart_enabled ? "已开启开机静默自启 ✅" : "已关闭开机自启"); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function toggleStrictMode() {
   const cur = Boolean(STATE.data && STATE.data.strict_mode);
-  try {
-    const r = await api("/api/strict_mode/toggle", { method: "POST", body: JSON.stringify({ enabled: !cur }) });
-    toast(r.strict_mode ? "已开启严格模式：时区或旧残留异常也将硬拦截" : "已关闭严格模式");
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/strict_mode/toggle", { method: "POST", body: JSON.stringify({ enabled: !cur }) }); toast(r.strict_mode ? "已开启严格拦截模式" : "已关闭严格拦截模式"); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function emergencyKillAll() {
   if (!confirm("确认立即触发紧急拉闸？将强杀所有运行中的受保护桌面端/CLI 并锁定全部槽位。")) return;
-  try {
-    const r = await api("/api/emergency/kill_all", { method: "POST", body: "{}" });
-    toast(`紧急拉闸完成，已锁定 ${(r.locked_slots || []).length} 个槽位 🔒`);
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/emergency/kill_all", { method: "POST", body: "{}" }); toast(`紧急拉闸完成，已锁定 ${(r.locked_slots || []).length} 个槽位 🔒`); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function runSafeUpgrade() {
   if (!confirm("确认执行一键安全升级？将经独立代理检查官方新版、验签下载、停机同步副本并自动重锁防火墙。")) return;
-  try {
-    await api("/api/upgrade/safe", { method: "POST", body: JSON.stringify({}) });
-    toast("安全升级任务已启动...");
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/upgrade/safe", { method: "POST", body: JSON.stringify({}) }); toast("安全升级任务已启动..."); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function downloadDesktopTemplate() {
-  try {
-    await api("/api/template/download", { method: "POST", body: JSON.stringify({}) });
-    toast("已开始经专属代理安全下载官方桌面模板...");
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/template/download", { method: "POST", body: JSON.stringify({}) }); toast("已开始经专属代理安全下载官方桌面版母版..."); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function downloadCliTemplate() {
-  try {
-    await api("/api/cli/download", { method: "POST", body: JSON.stringify({}) });
-    toast("已开始经专属代理安全下载官方 Claude Code CLI...");
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/cli/download", { method: "POST", body: JSON.stringify({}) }); toast("已开始经专属代理安全下载官方 Claude Code CLI..."); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function rebuildSlotDesktop(sid) {
-  try {
-    await api("/api/slot/rebuild", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
-    toast("已同步最新桌面端副本，请重新确认防火墙死锁状态 ✅");
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/slot/rebuild", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast("已同步最新桌面版副本 ✅"); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function syncSlotCli(sid) {
-  try {
-    await api("/api/slot/sync_cli", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
-    toast("已同步付费 Claude Code CLI 隔离副本 ✅");
-    refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/slot/sync_cli", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast("已同步付费 Claude Code CLI 隔离副本 ✅"); refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function archiveSelectedResidue() {
   const paths = Array.from(document.querySelectorAll(".res-chk:checked")).map(x => x.value);
   if (!paths.length) return toast("请先勾选要安全归档的残留项", true);
   if (!confirm(`将把选中的 ${paths.length} 处旧残留安全移入 cleanup-archive-* 备份目录（绝不永久删除），确认继续？`)) return;
-  try {
-    const r = await api("/api/env/archive_residue", { method: "POST", body: JSON.stringify({ paths }) });
-    toast(`已安全归档 ${(r.moved || []).length} 处残留 ✅`);
-    await refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/env/archive_residue", { method: "POST", body: JSON.stringify({ paths }) }); toast(`已安全归档 ${(r.moved || []).length} 处残留 ✅`); await refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function createShortcuts(takeover) {
-  try {
-    await api("/api/env/create_shortcuts", { method: "POST", body: JSON.stringify({ takeover_unprotected: Boolean(takeover) }) });
-    toast(takeover ? "已生成安全入口并备份接管旧快捷方式 ✅" : "安全桌面快捷方式已生成 ✅");
-    fetchViewSupplements(false);
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/env/create_shortcuts", { method: "POST", body: JSON.stringify({ takeover_unprotected: Boolean(takeover) }) }); toast(takeover ? "已生成安全入口并备份接管旧快捷方式 ✅" : "安全桌面快捷方式已生成 ✅"); fetchViewSupplements(false); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function bindClaudeUri() {
-  try {
-    await api("/api/env/bind_uri", { method: "POST", body: "{}" });
-    toast("已安全绑定 claude:// 回调协议 ✅");
-    fetchViewSupplements(false);
-  } catch (e) { toast(e.message, true); }
+  try { await api("/api/env/bind_uri", { method: "POST", body: "{}" }); toast("已安全绑定 claude:// 回调协议 ✅"); fetchViewSupplements(false); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function syncOsTimezone(targetTz) {
   if (!confirm(`将把本机系统时区同步为 ${targetTz}（原时区会自动备份，随时可一键恢复），确认继续？`)) return;
-  try {
-    const r = await api("/api/env/sync_tz", { method: "POST", body: JSON.stringify({ target_tz: targetTz }) });
-    toast(`系统时区已同步：${r.before} ➔ ${r.after} ✅`);
-    await refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/env/sync_tz", { method: "POST", body: JSON.stringify({ target_tz: targetTz }) }); toast(`系统时区已同步：${r.before} ➔ ${r.after} ✅`); await refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function restoreOsTimezone(origTz) {
   if (!confirm(`确认将系统时区恢复回原时区 ${origTz}？`)) return;
-  try {
-    const r = await api("/api/env/restore_tz", { method: "POST", body: "{}" });
-    toast(`已恢复原系统时区：${r.after} ✅`);
-    await refreshAll();
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/env/restore_tz", { method: "POST", body: "{}" }); toast(`已恢复原系统时区：${r.after} ✅`); await refreshAll(); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function flushDnsCache() {
-  try {
-    const r = await api("/api/env/flush_dns", { method: "POST", body: "{}" });
-    toast(r.detail || "已刷新本机 DNS 缓存 ✅");
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/env/flush_dns", { method: "POST", body: "{}" }); toast(r.detail || "已刷新本机 DNS 缓存 ✅"); }
+  catch (e) { toast(e.message, true); }
 }
-
 async function copyDiagnosticReport() {
   const s = activeSlot();
   const q = s ? ("?slot_id=" + encodeURIComponent(s.id)) : "";
-  try {
-    const r = await api("/api/diagnostic/export" + q);
-    copyText(r.markdown, "已复制脱敏诊断报告（已自动打码公网 IP 且不含密码）✅");
-  } catch (e) { toast(e.message, true); }
+  try { const r = await api("/api/diagnostic/export" + q); copyText(r.markdown, "已复制脱敏诊断报告（已自动打码公网 IP 且不含密码）✅"); }
+  catch (e) { toast(e.message, true); }
 }
 
-/* ---------- Boot ---------- */
 refreshAll(false);
 setInterval(() => refreshAll(true), 5500);
