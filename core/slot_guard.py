@@ -855,6 +855,9 @@ def archive_reset_slot(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
         os.makedirs(paths["user_data_dir"], exist_ok=True)
         ensure_claude_code_blocker_file(paths["user_data_dir"])
         moved.append("desktop-data")
+    if os.path.isdir(paths["browser_data_dir"]):
+        shutil.move(paths["browser_data_dir"], os.path.join(archive_dir, "browser-data"))
+        moved.append("browser-data")
     if os.path.isdir(paths["env_dir"]):
         shutil.move(paths["env_dir"], os.path.join(archive_dir, "env"))
         for d in (paths["appdata_dir"], paths["localappdata_dir"], paths["temp_dir"]):

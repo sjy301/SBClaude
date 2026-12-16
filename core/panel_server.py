@@ -224,6 +224,8 @@ def build_overview(state: PanelState) -> dict:
         "default_slot_id": default_id,
         "next_free_port": state.store.next_free_port(),
         "adspower_ready": bool(platform_util.find_adspower_exe()),
+        "chromium_ready": bool(platform_util.find_chromium_browser_exe()),
+        "original_os_tz": str(config.load_prefs(state.prefs_json).get("original_os_tz") or ""),
         "mihomo_ready": os.path.isfile(slot_mihomo.CG_MIHOMO_EXE) or bool(slot_mihomo.find_source_mihomo()),
         "template": template_downloader.get_template_info(),
         "cli_template": template_downloader.get_cli_template_info(),
@@ -473,6 +475,7 @@ def make_handler(state: PanelState):
                         "os_tz": os_tz,
                         "exit_geo": exit_geo,
                         "tz_check": tz_cmp,
+                        "original_os_tz": str(config.load_prefs(state.prefs_json).get("original_os_tz") or ""),
                         "claude_uri_binding": uri_reg or "",
                         "slot_id": slot["id"] if slot else "",
                     })
@@ -694,6 +697,38 @@ def make_handler(state: PanelState):
                     if not slot:
                         raise ValueError("未找到槽位")
                     self._send_json(200, slot_watchdog.deliver_claude_uri(slot, str(body.get("uri") or ""), state.slots_dir))
+                    return
+
+                if path == "/api/slot/open_browser":
+                    slot = state.store.get(str(body.get("slot_id") or ""))
+                    if not slot:
+                        raise ValueError("未找到槽位")
+                    url = str(body.get("url") or "https://claude.ai").strip() or "https://claude.ai"
+                    res = slot_watchdog.launch_slot_isolated_browser(slot, url=url, slots_json=state.slots_json, slots_dir=state.slots_dir)
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/env/sync_tz":
+                    target_tz = str(body.get("target_tz") or "").strip()
+                    platform_util.resolve_target_os_tz(target_tz)
+                    cur_prefs = config.load_prefs(state.prefs_json)
+                    cur_os = platform_util.get_os_timezone_and_region()
+                    res = platform_util.apply_os_timezone(target_tz)
+                    if not cur_prefs.get("original_os_tz") and cur_os.get("tz"):
+                        config.save_prefs({"original_os_tz": cur_os["tz"]}, path=state.prefs_json)
+                    with state.lock:
+                        state.env_cache = (0.0, {})
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/env/restore_tz":
+                    orig = str(config.load_prefs(state.prefs_json).get("original_os_tz") or "").strip()
+                    if not orig:
+                        raise ValueError("未找到已备份的原系统时区记录")
+                    res = platform_util.apply_os_timezone(orig)
+                    with state.lock:
+                        state.env_cache = (0.0, {})
+                    self._send_json(200, res)
                     return
 
                 if path == "/api/slot/open_adspower":
@@ -1211,7 +1246,8 @@ function render() {
           <button class="ok-btn" onclick="launchCli()">💻 启动付费 Claude Code</button>
           <button onclick="runCheck(false)">🔍 6 维门禁复检</button>
           <button onclick="applyFirewall()">🧱 施加防火墙死锁</button>
-          <button onclick="openAdsPower()">🌐 登录环境 / 复制代理</button>
+          <button onclick="openIsolatedBrowser()" title="复用本机 Chrome/Edge 启动独立数据目录+远程DNS+禁WebRTC/QUIC/扩展的轻量隔离登录窗（多号仍建议搭配 AdsPower）">🧭 隔离登录浏览器</button>
+          <button onclick="openAdsPower()" title="高价值多号推荐使用专业指纹浏览器 AdsPower，点击复制本槽位专属代理地址">🌐 AdsPower / 复制代理</button>
           <button onclick="deliverUriPrompt()">🔗 投递 claude:// 链接</button>
           <button onclick="openSlotModal(activeSlot())">⚙️ 编辑槽位</button>
           <button onclick="archiveReset()">♻️ 归档重置会话</button>
@@ -1433,6 +1469,16 @@ async function applyFirewall() {
     await refresh();
   } catch (e) { toast(e.message, true); }
 }
+async function openIsolatedBrowser() {
+  const url = prompt("将在本槽位轻量隔离浏览器中打开（独立Cookie/禁本地DNS/禁WebRTC/禁扩展；注意不改底层硬件指纹，高价值多号仍建议用 AdsPower）：", "https://claude.ai");
+  if (!url) return;
+  toast("正在校验槽位出口并启动轻量隔离登录浏览器...");
+  try {
+    const r = await api("/api/slot/open_browser", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID, url}) });
+    toast(r.message);
+    await refresh(true);
+  } catch (e) { toast(e.message, true); }
+}
 async function openAdsPower() {
   try {
     const r = await api("/api/slot/open_adspower", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) });
@@ -1509,9 +1555,18 @@ async function openEnvModal() {
     const scs = r.residue.unprotected_shortcuts || [];
     const msix = r.residue.msix_packages || [];
     const tz = r.tz_check || {};
+    const exitIana = r.exit_geo?.timezone || "";
+    const origTz = r.original_os_tz || "";
+    const curOsTz = r.os_tz?.tz || "";
+    const canSyncTz = (tz.matched === false) && !!exitIana && !(r.exit_geo?.blocked);
+    const canRestoreTz = !!origTz && origTz.toLowerCase() !== curOsTz.toLowerCase();
     body.innerHTML = `
-      <div class="banner ${tz.matched===false?'warn':'ok'}">
-        <div><strong>🕒 系统时区 / 区域 vs 出口地理：</strong>${esc(tz.summary)}<div style="font-size:12px;margin-top:3px">${esc(tz.detail)}${tz.fix_hint ? '<br>建议命令：<code>'+esc(tz.fix_hint)+'</code>' : ''}</div></div>
+      <div class="banner ${tz.matched===false?'warn':'ok'}" style="display:block">
+        <div><strong>🕒 系统时区 / 区域 vs 出口地理：</strong>${esc(tz.summary)}<div style="font-size:12px;margin-top:3px">${esc(tz.detail)}${tz.fix_hint ? '<br>参考命令：<code>'+esc(tz.fix_hint)+'</code>' : ''}</div></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+          ${canSyncTz ? `<button class="primary" onclick="syncOsTimezone('${esc(exitIana)}')">🕒 一键同步系统时区到 ${esc(exitIana)}</button>` : ''}
+          ${canRestoreTz ? `<button onclick="restoreOsTimezone('${esc(origTz)}')">↩️ 恢复原系统时区 (${esc(origTz)})</button>` : ''}
+        </div>
       </div>
       <div style="margin:12px 0">
         <strong>1. 旧 Claude 残留文件/目录（共 ${items.length} 项）</strong>
@@ -1548,6 +1603,22 @@ async function createShortcuts(takeover) {
 async function bindClaudeUri() {
   try { await api("/api/env/bind_uri", { method:"POST", body: "{}" }); toast("已将 claude:// 回调安全绑定到默认保护槽位 ✅"); openEnvModal(); }
   catch (e) { toast(e.message, true); }
+}
+async function syncOsTimezone(targetIana) {
+  if (!confirm(`将把本机系统时区同步为 ${targetIana}（原系统时区会自动备份，随时可一键恢复），确认继续？`)) return;
+  try {
+    const r = await api("/api/env/sync_tz", { method:"POST", body: JSON.stringify({target_tz: targetIana}) });
+    toast(`已同步系统时区：${r.before} ➔ ${r.after} ✅`);
+    openEnvModal(); refresh(true);
+  } catch (e) { toast(e.message, true); }
+}
+async function restoreOsTimezone(origTz) {
+  if (!confirm(`确认将系统时区恢复回原来的 ${origTz}？`)) return;
+  try {
+    const r = await api("/api/env/restore_tz", { method:"POST", body: "{}" });
+    toast(`已恢复原系统时区：${r.after} ✅`);
+    openEnvModal(); refresh(true);
+  } catch (e) { toast(e.message, true); }
 }
 
 refresh();

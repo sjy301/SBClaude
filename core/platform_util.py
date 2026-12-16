@@ -6,6 +6,7 @@ import ctypes
 import hashlib
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -256,6 +257,83 @@ def open_app_window(url: str) -> bool:
                     pass
     webbrowser.open(url)
     return True
+
+
+def find_chromium_browser_exe() -> str:
+    """Locate a Chromium-based browser (Chrome / Edge / Brave) for lightweight per-slot isolated login."""
+    if IS_WINDOWS:
+        candidates = [
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+        ]
+    elif IS_MACOS:
+        candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ]
+    else:
+        candidates = [shutil.which("google-chrome") or "", shutil.which("chromium") or "", shutil.which("microsoft-edge") or ""]
+    for exe in candidates:
+        if exe and os.path.isfile(exe):
+            return exe
+    return ""
+
+
+_SAFE_WIN_TZ_RE = re.compile(r"^[A-Za-z0-9 ._-]{3,64}$")
+_SAFE_IANA_TZ_RE = re.compile(r"^[A-Za-z_]+/[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)?$")
+
+
+def resolve_target_os_tz(target_tz: str) -> str:
+    """Validate and resolve an IANA or Windows timezone string into the exact host OS timezone ID."""
+    clean = str(target_tz or "").strip()
+    if not clean:
+        raise ValueError("目标时区不能为空")
+    if IS_WINDOWS:
+        mapped = IANA_TO_WIN_TZ.get(clean, clean)
+        if not _SAFE_WIN_TZ_RE.match(mapped):
+            raise ValueError(f"不支持或非法的 Windows 时区标识: {clean}")
+        return mapped
+    if not _SAFE_IANA_TZ_RE.match(clean):
+        raise ValueError(f"不支持或非法的 IANA 时区标识: {clean}")
+    return clean
+
+
+def apply_os_timezone(target_tz: str) -> dict:
+    """Explicit user-confirmed OS timezone synchronization (Windows tzutil / macOS systemsetup)."""
+    resolved = resolve_target_os_tz(target_tz)
+    before = get_os_timezone_and_region()
+
+    if IS_WINDOWS:
+        r = run_quiet(["tzutil", "/s", resolved], timeout=8)
+        if r.returncode != 0:
+            safe_tz = resolved.replace("'", "''")
+            ps = f"$p = Start-Process -FilePath 'tzutil.exe' -ArgumentList '/s','\"{safe_tz}\"' -Verb RunAs -Wait -WindowStyle Hidden -PassThru; exit $p.ExitCode"
+            r2 = run_quiet(["powershell.exe", "-NoProfile", "-Command", ps], timeout=30)
+            if r2.returncode != 0:
+                raise RuntimeError(f"Windows 时区同步失败（请确认允许管理员 UAC 弹窗）: {(r2.stderr or r.stderr).strip()}")
+        after = get_os_timezone_and_region()
+        if after.get("tz", "").lower() != resolved.lower():
+            raise RuntimeError(f"时区同步未生效（当前={after.get('tz')}，目标={resolved}）")
+        return {"ok": True, "before": before.get("tz", ""), "after": after.get("tz", ""), "resolved": resolved}
+
+    if IS_MACOS:
+        safe_cmd = f"systemsetup -settimezone {resolved}"
+        r = run_quiet(
+            ["osascript", "-e", f'do shell script "{safe_cmd}" with administrator privileges'],
+            timeout=30,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"macOS 时区同步失败（或已取消管理员授权）: {(r.stderr or r.stdout).strip()}")
+        after = get_os_timezone_and_region()
+        return {"ok": True, "before": before.get("tz", ""), "after": after.get("tz", ""), "resolved": resolved}
+
+    raise RuntimeError("当前操作系统暂不支持一键同步系统时区")
 
 
 def find_adspower_exe() -> str:

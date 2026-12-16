@@ -83,31 +83,37 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str
     if platform_util.IS_WINDOWS:
         exe_name = paths["exe_name"]
         cli_name = paths["cli_exe_name"]
+        bdir_pat = paths["browser_data_dir"].replace("'", "''")
         ps = (
             f"$app = @(Get-CimInstance Win32_Process -Filter \"Name='{exe_name}'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId); "
             f"$cli = @(Get-CimInstance Win32_Process -Filter \"Name='{cli_name}'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId); "
+            f"$br = @(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe' OR Name='brave.exe'\" -ErrorAction SilentlyContinue | "
+            f"Where-Object {{ $_.CommandLine -like '*{bdir_pat}*' }} | Select-Object -ExpandProperty ProcessId); "
             f"$wd = @(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" -ErrorAction SilentlyContinue | "
             f"Where-Object {{ $_.CommandLine -like '*slot_watchdog.py*' -and $_.CommandLine -like '*--slot {slot_id}*' -and $_.CommandLine -notlike '*--launch-cli*' }} | Select-Object -ExpandProperty ProcessId); "
             f"Write-Output ('APP|' + ($app -join ',')); "
             f"Write-Output ('CLI|' + ($cli -join ',')); "
+            f"Write-Output ('BR|' + ($br -join ',')); "
             f"Write-Output ('WD|' + ($wd -join ','))"
         )
         try:
             res = platform_util.run_quiet(["powershell.exe", "-NoProfile", "-Command", ps], timeout=6)
         except Exception:
-            return {"app": [], "cli": [], "watchdog": []}
-        out = {"app": [], "cli": [], "watchdog": []}
+            return {"app": [], "cli": [], "browser": [], "watchdog": []}
+        out = {"app": [], "cli": [], "browser": [], "watchdog": []}
         for ln in res.stdout.splitlines():
             if ln.startswith("APP|"):
                 out["app"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
             elif ln.startswith("CLI|"):
                 out["cli"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
+            elif ln.startswith("BR|"):
+                out["browser"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
             elif ln.startswith("WD|"):
                 out["watchdog"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
         return out
 
     # macOS / POSIX
-    out = {"app": [], "cli": [], "watchdog": []}
+    out = {"app": [], "cli": [], "browser": [], "watchdog": []}
     try:
         res = platform_util.run_quiet(["ps", "-axo", "pid=,command="], timeout=5)
         for ln in res.stdout.splitlines():
@@ -119,6 +125,8 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str
                 out["app"].append(pid)
             elif paths["cli_exe_path"] in cmd:
                 out["cli"].append(pid)
+            elif paths["browser_data_dir"] in cmd:
+                out["browser"].append(pid)
             elif "slot_watchdog.py" in cmd and f"--slot {slot_id}" in cmd and "--launch-cli" not in cmd:
                 out["watchdog"].append(pid)
     except Exception:
@@ -131,10 +139,12 @@ def is_slot_running(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
     return {
         "running": len(pids["app"]) > 0,
         "cli_running": len(pids["cli"]) > 0,
-        "any_running": bool(pids["app"] or pids["cli"] or pids["watchdog"]),
+        "browser_running": len(pids["browser"]) > 0,
+        "any_running": bool(pids["app"] or pids["cli"] or pids["browser"] or pids["watchdog"]),
         "watchdog_alive": len(pids["watchdog"]) > 0,
         "app_pids": pids["app"],
         "cli_pids": pids["cli"],
+        "browser_pids": pids["browser"],
         "watchdog_pids": pids["watchdog"],
     }
 
@@ -182,7 +192,7 @@ def focus_slot_window(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> bool:
 def stop_slot_processes(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
     pids = _list_slot_pids(slot_id, slots_dir)
     killed = 0
-    for pid in pids["app"] + pids["cli"]:
+    for pid in pids["app"] + pids["cli"] + pids["browser"]:
         if platform_util.kill_pid_tree(pid):
             killed += 1
     for pid in pids["watchdog"]:
@@ -338,6 +348,132 @@ def _notify_user_and_open_panel(title: str, message: str) -> None:
             platform_util.run_quiet(["osascript", "-e", f'display dialog "{safe_msg}" buttons {{"好"}} default button 1 with icon caution with title "{safe_title}"'], timeout=8)
     except Exception:
         pass
+
+
+def seed_isolated_browser_prefs(slot: dict, slots_dir: str = config.SLOTS_DIR) -> str:
+    """Pre-seed isolated Chromium/Edge Default/Preferences to disable WebRTC non-proxied UDP, DNS prefetch, and geolocation."""
+    paths = config.slot_paths(slot["id"], slots_dir)
+    default_dir = os.path.join(paths["browser_data_dir"], "Default")
+    os.makedirs(default_dir, exist_ok=True)
+    pref_path = os.path.join(default_dir, "Preferences")
+    prefs: dict = {}
+    if os.path.isfile(pref_path):
+        try:
+            with open(pref_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                prefs = loaded
+        except Exception:
+            prefs = {}
+    lang = str(slot.get("lang") or "en-US")
+    prefs.setdefault("intl", {})["accept_languages"] = f"{lang},en"
+    webrtc = prefs.setdefault("webrtc", {})
+    webrtc["ip_handling_policy"] = "disable_non_proxied_udp"
+    webrtc["multiple_routes_enabled"] = False
+    webrtc["nonproxied_udp_enabled"] = False
+    prefs.setdefault("dns_prefetching", {})["enabled"] = False
+    prefs.setdefault("translate", {})["enabled"] = False
+    cvals = prefs.setdefault("profile", {}).setdefault("default_content_setting_values", {})
+    cvals["geolocation"] = 2
+    cvals["notifications"] = 2
+    with open(pref_path, "w", encoding="utf-8") as f:
+        json.dump(prefs, f, ensure_ascii=False, indent=2)
+    return pref_path
+
+
+def build_isolated_browser_args(
+    slot: dict,
+    browser_exe: str,
+    url: str = "https://claude.ai",
+    *,
+    slots_dir: str = config.SLOTS_DIR,
+) -> list[str]:
+    """Build hardened Chromium/Edge CLI args for lightweight per-slot session/network/DNS/WebRTC isolation.
+
+    Note: Isolates cookies, storage, proxy route, remote DNS, WebRTC, QUIC, sync & extensions;
+    does NOT forge hardware Canvas/WebGL fingerprints (recommend AdsPower for high-value multi-account setups).
+    """
+    paths = config.slot_paths(slot["id"], slots_dir)
+    port = int(slot["local_port"])
+    lang = str(slot.get("lang") or "en-US")
+    clean_url = str(url or "https://claude.ai").strip() or "https://claude.ai"
+    if not clean_url.lower().startswith(("https://", "http://")):
+        raise ValueError("仅允许在隔离浏览器中打开 http:// 或 https:// 链接")
+    return [
+        browser_exe,
+        f"--user-data-dir={paths['browser_data_dir']}",
+        f"--proxy-server=http://127.0.0.1:{port}",
+        "--proxy-bypass-list=127.0.0.1;localhost",
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        "--enforce-webrtc-ip-permission-check",
+        "--disable-quic",
+        "--disable-features=AsyncDns,DnsOverHttps",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-extensions",
+        "--no-first-run",
+        "--no-default-browser-check",
+        f"--lang={lang}",
+        f"--accept-lang={lang},en",
+        clean_url,
+    ]
+
+
+def launch_slot_isolated_browser(
+    slot: dict,
+    url: str = "https://claude.ai",
+    *,
+    slots_json: str = config.SLOTS_JSON,
+    slots_dir: str = config.SLOTS_DIR,
+) -> dict:
+    """Fail-Closed launcher for a slot's lightweight isolated Chromium/Edge login browser."""
+    sid = slot["id"]
+    port = int(slot["local_port"])
+    browser_exe = platform_util.find_chromium_browser_exe()
+    if not browser_exe:
+        raise RuntimeError("未检测到本机 Chrome / Edge / Brave 浏览器，请先安装或使用 AdsPower")
+
+    lk = slot_guard.get_lock_state(sid, slots_dir)
+    if lk["locked"]:
+        raise RuntimeError(f"槽位已拉闸锁定：{lk['reason']}，请先复检解锁")
+
+    if not slot_guard.is_local_port_open(port, timeout=0.5):
+        if slot.get("mode") == "external":
+            raise RuntimeError(f"外部代理端口 127.0.0.1:{port} 未监听")
+        runner = platform_util.get_pythonw_exe()
+        wd_script = os.path.join(config.CORE_DIR, "slot_watchdog.py")
+        kwargs: dict = {"cwd": config.REPO_ROOT}
+        if platform_util.IS_WINDOWS:
+            kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen([runner, wd_script, "--slot", sid, "--guard-only", "--slots-json", slots_json, "--slots-dir", slots_dir], **kwargs)
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            if slot_guard.is_local_port_open(port, timeout=0.4):
+                break
+            time.sleep(0.25)
+        if not slot_guard.is_local_port_open(port, timeout=0.5):
+            raise RuntimeError(f"独立代理端口 127.0.0.1:{port} 启动超时")
+
+    probe = slot_guard.probe_exit_ip_via_local_port(port, timeout=10.0)
+    if not probe.get("ok") or probe.get("ip") != slot["expected_exit_ip"]:
+        raise RuntimeError(f"打开隔离浏览器前出口校验失败: {probe.get('error') or probe.get('ip')}")
+
+    seed_isolated_browser_prefs(slot, slots_dir=slots_dir)
+    args = build_isolated_browser_args(slot, browser_exe, url=url, slots_dir=slots_dir)
+    env = build_slot_process_env(slot, slots_dir=slots_dir)
+    kwargs = {"env": env}
+    if platform_util.IS_WINDOWS:
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0)
+    subprocess.Popen(args, **kwargs)
+    slot_guard.append_slot_log(sid, f"[Browser] 已启动本槽位轻量隔离登录浏览器 ({os.path.basename(browser_exe)}, exit={probe['ip']})", "OK", slots_dir)
+    return {
+        "ok": True,
+        "browser": os.path.basename(browser_exe),
+        "exit_ip": probe["ip"],
+        "proxy": f"http://127.0.0.1:{port}",
+        "message": f"已通过独立出口 {probe['ip']} 启动轻量隔离浏览器（仅会话/IP/DNS/WebRTC隔离，多号仍建议搭配 AdsPower）",
+    }
 
 
 def launch_slot_cli_terminal(slot: dict, cwd: str, *, slots_json: str = config.SLOTS_JSON, slots_dir: str = config.SLOTS_DIR) -> dict:
@@ -531,7 +667,7 @@ def run_slot_watchdog(
             shutdown_flag.set()
             if proc is not None:
                 platform_util.kill_pid_tree(proc.pid)
-            for cpid in _list_slot_pids(sid, slots_dir)["cli"]:
+            for cpid in _list_slot_pids(sid, slots_dir)["cli"] + _list_slot_pids(sid, slots_dir)["browser"]:
                 platform_util.kill_pid_tree(cpid)
             if proxy_srv is not None:
                 proxy_srv.shutdown_and_sever()
@@ -574,7 +710,7 @@ def run_slot_watchdog(
 
                 if guard_only and tick > 10:
                     st_chk = _list_slot_pids(sid, slots_dir)
-                    if not st_chk["app"] and not st_chk["cli"]:
+                    if not st_chk["app"] and not st_chk["cli"] and not st_chk["browser"]:
                         idle_ticks += 1
                         if idle_ticks >= 10:
                             break

@@ -195,6 +195,7 @@ def slot_paths(slot_id: str, slots_dir: str = SLOTS_DIR) -> dict[str, str]:
         "cli_exe_path": cli_exe_path,
         "launch_cli_script": launch_cli_script,
         "user_data_dir": os.path.join(root, "desktop-data"),
+        "browser_data_dir": os.path.join(root, "browser-data"),
         "profile_dir": profile_dir,
         "settings_path": os.path.join(profile_dir, "settings.json"),
         "env_dir": env_dir,

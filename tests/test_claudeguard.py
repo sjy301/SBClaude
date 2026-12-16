@@ -450,6 +450,16 @@ rules:
             self.assertIn("America/Los_Angeles", r_bad["fix_hint"])
             self.assertFalse(platform_util.compare_os_tz_with_exit_geo(os_match, cn_geo)["ok"])
 
+        # Verify strict timezone resolver blocks injection payloads
+        if platform_util.IS_WINDOWS:
+            self.assertEqual(platform_util.resolve_target_os_tz("America/Los_Angeles"), "Pacific Standard Time")
+            with self.assertRaises(ValueError):
+                platform_util.resolve_target_os_tz("Pacific & calc")
+        else:
+            self.assertEqual(platform_util.resolve_target_os_tz("America/Los_Angeles"), "America/Los_Angeles")
+            with self.assertRaises(ValueError):
+                platform_util.resolve_target_os_tz("America/New_York; id")
+
     def test_slot_guard_fw_validation_dual_probe_settings_cli_reset(self):
         # 1) Full-attribute firewall field validation (including Windows 127.0.0.0/255.0.0.0 normalization)
         self.assertTrue(slot_guard.validate_fw_rule_fields("PublicIPv4", "Any", "Any", "0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255", 18101))
@@ -525,7 +535,24 @@ rules:
             self.assertNotIn(">", win_cmd)
             self.assertNotIn("<", win_cmd)
 
-            # Simulate logged-in state & verify archive_reset_slot moves profile credentials while keeping settings.json
+            # Seed & verify lightweight isolated login browser prefs + hardened launch args + reset archival
+            pref_file = slot_watchdog.seed_isolated_browser_prefs(slot, slots_dir=slots_dir)
+            with open(pref_file, "r", encoding="utf-8") as f:
+                bprefs = json.load(f)
+            self.assertEqual(bprefs["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp")
+            self.assertFalse(bprefs["dns_prefetching"]["enabled"])
+            self.assertEqual(bprefs["profile"]["default_content_setting_values"]["geolocation"], 2)
+            bargs = slot_watchdog.build_isolated_browser_args(slot, "chrome", "https://claude.ai", slots_dir=slots_dir)
+            self.assertIn("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", bargs)
+            self.assertIn("--proxy-server=http://127.0.0.1:18105", bargs)
+            self.assertIn("--disable-quic", bargs)
+            self.assertIn("--disable-extensions", bargs)
+            self.assertIn("--disable-sync", bargs)
+            self.assertIn("--disable-features=AsyncDns,DnsOverHttps", bargs)
+            with self.assertRaises(ValueError):
+                slot_watchdog.build_isolated_browser_args(slot, "chrome", "file:///etc/passwd", slots_dir=slots_dir)
+
+            # Simulate logged-in state & verify archive_reset_slot moves profile credentials AND browser-data while keeping settings.json
             with open(os.path.join(paths["profile_dir"], ".claude.json"), "w", encoding="utf-8") as f:
                 f.write('{"logged":true}')
             with open(os.path.join(paths["profile_dir"], ".credentials.json"), "w", encoding="utf-8") as f:
@@ -534,6 +561,8 @@ rules:
             ar = slot_guard.archive_reset_slot("slot-1", slots_dir)
             self.assertFalse(os.path.exists(os.path.join(paths["profile_dir"], ".claude.json")))
             self.assertFalse(os.path.exists(os.path.join(paths["profile_dir"], ".credentials.json")))
+            self.assertFalse(os.path.exists(paths["browser_data_dir"]))
+            self.assertTrue(os.path.isdir(os.path.join(ar["archived_to"], "browser-data")))
             self.assertTrue(os.path.isfile(paths["settings_path"]))
             self.assertTrue(os.path.isfile(os.path.join(ar["archived_to"], "profile", ".claude.json")))
 
@@ -798,6 +827,16 @@ rules:
                 self.assertIn("[REDACTED_IP]", diag["markdown"])
                 self.assertNotIn("1.1.1.1", diag["markdown"])
                 self.assertIn("127.0.0.1:18199", diag["markdown"])
+
+                # TZ sync rejects empty/malicious payloads cleanly; restore fails cleanly when unbacked
+                c.request("POST", "/api/env/sync_tz", body=json.dumps({"target_tz": "bad;cmd"}), headers={"Content-Type": "application/json"})
+                r_tz = c.getresponse()
+                r_tz.read()
+                self.assertEqual(r_tz.status, 400)
+                c.request("POST", "/api/env/restore_tz", body="{}", headers={"Content-Type": "application/json"})
+                r_rtz = c.getresponse()
+                r_rtz.read()
+                self.assertEqual(r_rtz.status, 400)
                 c.close()
             finally:
                 srv.shutdown()
