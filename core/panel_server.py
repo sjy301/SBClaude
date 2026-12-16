@@ -233,7 +233,7 @@ def build_overview(state: PanelState) -> dict:
 
     return {
         "ok": True,
-        "version": "2.4.1",
+        "version": "2.4.2",
         "edition": "app" if config.IS_FROZEN else "lite",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
         "host_os_kind": slot_browser_fp.current_host_os_kind(),
@@ -752,7 +752,7 @@ def make_handler(state: PanelState):
                     self._send_json(200, {
                         "ok": True,
                         "app": "SBClaude",
-                        "version": "2.4.1",
+                        "version": "2.4.2",
                         "edition": "app" if config.IS_FROZEN else "lite",
                         "pid": os.getpid(),
                         "port": state.port,

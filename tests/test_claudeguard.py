@@ -1426,11 +1426,15 @@ proxy-groups:
             self.assertNotIn(b"\r", raw, f"{rel} must use pure LF")
             self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"{rel} must not have UTF-8 BOM")
 
-        # 4) UI deep-audit card renders it.name || it.title and escJs escapes Windows backslashes cleanly
+        # 4) UI deep-audit card renders it.name || it.title, escJs escapes Windows backslashes, and auto firewall prompt modal is wired
         app_js = _read_txt(os.path.join(REPO_ROOT, "ui", "app.js"))
+        idx_html = _read_txt(os.path.join(REPO_ROOT, "ui", "index.html"))
         self.assertIn("esc(it.name || it.title", app_js)
         self.assertIn("function escJs(", app_js)
         self.assertIn("openArchiveFolder('${escJs(ar.path)}')", app_js)
+        self.assertIn('id="fwPromptModal"', idx_html)
+        self.assertIn("function openFirewallPrompt(", app_js)
+        self.assertIn("async function confirmFirewallPrompt(", app_js)
 
         # 5) Exact token matching prevents `slot-1` from killing sibling `slot-10` watchdog/guardian
         self.assertTrue(slot_watchdog._cmd_matches_slot_flag("python slot_watchdog.py --slot slot-1 --guard-only", "slot-1"))

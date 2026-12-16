@@ -28,6 +28,9 @@ const STATE = {
   clashTplContent: "",
   inputs: { cliCwd: "", uriVal: "" },
   busyQuotaSlots: new Set(),
+  prevDlRunning: false,
+  prevCliDlRunning: false,
+  fwAutoPrompted: new Set(),
 };
 
 const ROUTE_STYLE_LABELS = {
@@ -196,15 +199,31 @@ function selectSlot(sid) {
 
 async function refreshAll(silent = false) {
   try {
+    const prevDl = STATE.prevDlRunning;
+    const prevCliDl = STATE.prevCliDlRunning;
     STATE.data = await api("/api/overview");
     if (!STATE.selectedSlotId && STATE.data.slots && STATE.data.slots.length) {
       STATE.selectedSlotId = STATE.data.default_slot_id || STATE.data.slots[0].id;
     }
+    const dlSt = (STATE.data && STATE.data.download_state) || {};
+    const cliDlSt = (STATE.data && STATE.data.cli_download_state) || {};
+    STATE.prevDlRunning = Boolean(dlSt.running);
+    STATE.prevCliDlRunning = Boolean(cliDlSt.running);
+
     updateTopChrome();
     if (!silent || !isTypingInView()) {
       renderCurrentView();
     }
     await fetchViewSupplements(silent);
+
+    // Auto-pop firewall confirmation right after desktop/CLI template finishes downloading on Windows
+    const dlJustDone = (prevDl && !dlSt.running && dlSt.ok === true) || (prevCliDl && !cliDlSt.running && cliDlSt.ok === true);
+    if (dlJustDone && STATE.data.platform === "windows") {
+      const s = activeSlot();
+      if (s && s.exe_ready && !s.firewall.ok) {
+        maybeAutoPromptFirewall(s.id, "官方受保护客户端已下载并同步完毕，请点击确认立即弹出 Windows 管理员授权施加防火墙死锁。", "dl_done");
+      }
+    }
   } catch (e) {
     if (!silent) toast("连接保护台失败：" + e.message, true);
   }
@@ -483,8 +502,8 @@ function renderOverviewHTML() {
           ${s.runtime.running
             ? `<button class="btn teal" onclick="startDesktop('${esc(s.id)}')">切回桌面窗口</button>
                <button class="btn danger-soft" onclick="stopSlot('${esc(s.id)}')">⏹ 停止本槽位</button>`
-            : `<button class="btn primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || !s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>🚀 安全启动桌面端</button>`}
-          <button class="btn soft" onclick="launchCliPrompt('${esc(s.id)}')" ${(!s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>&gt;_ 启动 CLI</button>
+            : `<button class="btn primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || s.lock_state.locked) ? "disabled" : ""}>${!s.firewall.ok && s.exe_ready ? "🧱 施加死锁并启动桌面端" : "🚀 安全启动桌面端"}</button>`}
+          <button class="btn soft" onclick="launchCliPrompt('${esc(s.id)}')" ${s.lock_state.locked ? "disabled" : ""}>&gt;_ 启动 CLI</button>
           <span class="split-group">
             <button class="btn soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')" title="打开本账号系统自适应指纹浏览器，并加载 ip.net.coffee 验收网络与指纹（不自动打开 claude.ai）">🛡️ 指纹浏览器</button>
             <button class="btn soft split-mid" onclick="openFingerprintModal('${esc(s.id)}')" title="查看/切换指纹档案与内核，或注册失败一键清空重来">⚙️</button>
@@ -792,8 +811,8 @@ function renderSingleAccountCard(s) {
       ${s.runtime.running
         ? `<button class="btn sm teal" onclick="startDesktop('${esc(s.id)}')">桌面端 (运行中)</button>
            <button class="btn sm danger-soft" onclick="stopSlot('${esc(s.id)}')">停止</button>`
-        : `<button class="btn sm primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || !s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>桌面端</button>`}
-      <button class="btn sm soft" onclick="launchCliPrompt('${esc(s.id)}')" ${(!s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>&lt;&gt; 命令行</button>
+        : `<button class="btn sm primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || s.lock_state.locked) ? "disabled" : ""}>${!s.firewall.ok && s.exe_ready ? "🧱 上锁并启动" : "桌面端"}</button>`}
+      <button class="btn sm soft" onclick="launchCliPrompt('${esc(s.id)}')" ${s.lock_state.locked ? "disabled" : ""}>&lt;&gt; 命令行</button>
       <span class="split-group">
         <button class="btn sm soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')" title="打开本账号系统自适应指纹浏览器，自动打开 ip.net.coffee 验收">🛡️ 指纹浏览器</button>
         <button class="btn sm soft split-mid" onclick="openFingerprintModal('${esc(s.id)}')" title="指纹档案配置与失败一键清空重来">⚙️</button>
@@ -1761,6 +1780,10 @@ async function submitSlotModal() {
     STATE.selectedSlotId = r.slot.id;
     toast(`账号槽位「${r.slot.name}」已保存 ✅`);
     await refreshAll();
+    const savedSlot = ((STATE.data && STATE.data.slots) || []).find(x => x.id === r.slot.id);
+    if (STATE.data && STATE.data.platform === "windows" && savedSlot && savedSlot.exe_ready && !savedSlot.firewall.ok) {
+      maybeAutoPromptFirewall(savedSlot.id, `账号「${savedSlot.name}」隔离副本已就绪，点击确认即可弹出 Windows 管理员授权施加防火墙死锁。`, "save_slot");
+    }
   } catch (e) { toast("保存失败：" + e.message, true); }
   finally { btn.disabled = false; }
 }
@@ -1890,7 +1913,79 @@ async function viewClashTemplate(fn) {
 }
 function copyClashTpl() { copyText(STATE.clashTplContent, "已复制 Clash 参考规则模板 ✅"); }
 
-async function startDesktop(sid) {
+let _fwPromptState = { slotId: "", nextAction: "" };
+
+function findSlotById(sid) {
+  return ((STATE.data && STATE.data.slots) || []).find(x => x.id === sid) || null;
+}
+
+function openFirewallPrompt(sid, opts = {}) {
+  const s = findSlotById(sid);
+  if (!s) return;
+  const nextAction = opts.nextAction || "";
+  _fwPromptState = { slotId: sid, nextAction };
+  const titleEl = document.getElementById("fwPromptTitle");
+  const subEl = document.getElementById("fwPromptSub");
+  const reasonEl = document.getElementById("fwPromptReason");
+  const portEl = document.getElementById("fwPromptPort");
+  const btnEl = document.getElementById("btnConfirmFwPrompt");
+  if (titleEl) titleEl.textContent = nextAction ? `🧱 施加防火墙死锁并继续启动 · ${s.name}` : `🧱 施加内核级防火墙死锁 · ${s.name}`;
+  if (subEl) subEl.textContent = `槽位 ${s.id} · 当前状态：${(s.firewall && s.firewall.summary) || "未上锁"}`;
+  if (reasonEl) reasonEl.innerHTML = `<div><strong>${esc(opts.reason || "当前槽位尚未完成防火墙死锁，确认后将立即触发 Windows 管理员授权（UAC）施加规则。")}</strong></div>`;
+  if (portEl) portEl.textContent = String(s.local_port);
+  if (btnEl) {
+    btnEl.disabled = false;
+    btnEl.textContent = nextAction === "start_desktop"
+      ? "🧱 确认施加死锁并启动桌面端"
+      : (nextAction === "launch_cli" ? "🧱 确认施加死锁并启动 CLI" : "🧱 确认并弹出管理员授权");
+  }
+  openModal("fwPromptModal");
+}
+
+function maybeAutoPromptFirewall(sid, reason, tag) {
+  const key = `${sid}:${tag}`;
+  if (STATE.fwAutoPrompted.has(key)) return;
+  if (document.querySelector(".modal-backdrop.open")) return;
+  STATE.fwAutoPrompted.add(key);
+  openFirewallPrompt(sid, { reason, nextAction: "" });
+}
+
+async function confirmFirewallPrompt() {
+  const { slotId, nextAction } = _fwPromptState;
+  if (!slotId) return;
+  const btn = document.getElementById("btnConfirmFwPrompt");
+  const prevTxt = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "等待 Windows 管理员授权..."; }
+  try {
+    const r = await api("/api/slot/firewall", { method: "POST", body: JSON.stringify({ slot_id: slotId }) });
+    closeModal("fwPromptModal");
+    if (r.manual_cmd) {
+      copyText(r.manual_cmd, "已复制 macOS PF 启用命令 ✅");
+      alert(r.message);
+    } else {
+      toast("内核级防火墙死锁施加完成 ✅");
+    }
+    await refreshAll();
+    if (nextAction === "start_desktop") {
+      await startDesktop(slotId, true);
+    } else if (nextAction === "launch_cli") {
+      launchCliPrompt(slotId, true);
+    }
+  } catch (e) {
+    toast(e.message, true);
+    if (btn) { btn.disabled = false; btn.textContent = prevTxt || "🧱 重试弹出管理员授权"; }
+  }
+}
+
+async function startDesktop(sid, skipFwPrompt = false) {
+  const s = findSlotById(sid);
+  if (!skipFwPrompt && s && !s.runtime.running && s.exe_ready && s.firewall && !s.firewall.ok) {
+    openFirewallPrompt(sid, {
+      reason: `启动「${s.name}」桌面端前需要先施加数学补集防火墙死锁。确认并允许 UAC 弹窗后，SBClaude 将自动为你启动桌面端。`,
+      nextAction: "start_desktop",
+    });
+    return;
+  }
   try { const r = await api("/api/slot/start", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast(r.message || "已安全启动 ✅"); refreshAll(); }
   catch (e) { toast(e.message, true); }
 }
@@ -1899,7 +1994,15 @@ async function stopSlot(sid) {
   catch (e) { toast(e.message, true); }
 }
 let _cliTargetSlotId = "";
-function launchCliPrompt(sid) {
+function launchCliPrompt(sid, skipFwPrompt = false) {
+  const s = findSlotById(sid);
+  if (!skipFwPrompt && s && s.firewall && !s.firewall.ok) {
+    openFirewallPrompt(sid, {
+      reason: `启动「${s.name}」付费 Claude Code CLI 前需要先施加防火墙死锁。确认并允许 UAC 弹窗后，将自动打开终端启动窗。`,
+      nextAction: "launch_cli",
+    });
+    return;
+  }
   _cliTargetSlotId = sid;
   const inp = document.getElementById("fCliCwd");
   if (inp) inp.value = STATE.inputs.cliCwd || "";
@@ -2349,12 +2452,26 @@ async function downloadCliTemplate() {
   catch (e) { toast(e.message, true); }
 }
 async function rebuildSlotDesktop(sid) {
-  try { await api("/api/slot/rebuild", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast("已同步最新桌面版副本 ✅"); refreshAll(); }
-  catch (e) { toast(e.message, true); }
+  try {
+    await api("/api/slot/rebuild", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
+    toast("已同步最新桌面版副本 ✅");
+    await refreshAll();
+    const s = findSlotById(sid);
+    if (STATE.data && STATE.data.platform === "windows" && s && !s.firewall.ok) {
+      openFirewallPrompt(sid, { reason: `桌面端副本已同步到「${s.name}」，请点击确认立即弹出 Windows 管理员授权施加防火墙死锁。` });
+    }
+  } catch (e) { toast(e.message, true); }
 }
 async function syncSlotCli(sid) {
-  try { await api("/api/slot/sync_cli", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast("已同步付费 Claude Code CLI 隔离副本 ✅"); refreshAll(); }
-  catch (e) { toast(e.message, true); }
+  try {
+    await api("/api/slot/sync_cli", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
+    toast("已同步付费 Claude Code CLI 隔离副本 ✅");
+    await refreshAll();
+    const s = findSlotById(sid);
+    if (STATE.data && STATE.data.platform === "windows" && s && !s.firewall.ok) {
+      openFirewallPrompt(sid, { reason: `付费 CLI 隔离副本已同步到「${s.name}」，请点击确认重新施加防火墙死锁以覆盖新的 CLI 程序。` });
+    }
+  } catch (e) { toast(e.message, true); }
 }
 async function archiveSelectedResidue() {
   const paths = Array.from(document.querySelectorAll(".res-chk:checked")).map(x => x.value);

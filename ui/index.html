@@ -348,6 +348,28 @@
   </div>
 </div>
 
+<!-- Auto Firewall Dead-Lock Confirmation Modal -->
+<div class="modal-backdrop" id="fwPromptModal" onclick="if(event.target===this)closeModal('fwPromptModal')">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div>
+        <h3 id="fwPromptTitle">🧱 施加内核级防火墙死锁</h3>
+        <div class="modal-sub" id="fwPromptSub">为防止真实宽带 IP 裸连泄露，本槽位程序需先施加数学补集防火墙死锁</div>
+      </div>
+      <button class="icon-close" onclick="closeModal('fwPromptModal')" aria-label="关闭">&times;</button>
+    </div>
+    <div class="callout info" id="fwPromptReason" style="margin-bottom:12px"></div>
+    <div class="card-sub" style="line-height:1.65;margin-bottom:6px">
+      点击下方确认按钮后，系统将弹出 <strong>Windows 管理员授权（UAC）弹窗</strong>，请点 <strong>「是」</strong>。<br/>
+      本规则仅锁定当前槽位专属程序（仅放行 <code>127.0.0.1:<span id="fwPromptPort">-</span></code>），绝不影响你的日常浏览器或其他软件。
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn ghost" onclick="closeModal('fwPromptModal')">暂不</button>
+      <button type="button" class="btn primary" id="btnConfirmFwPrompt" onclick="confirmFirewallPrompt()">🧱 确认并弹出管理员授权</button>
+    </div>
+  </div>
+</div>
+
 <!-- Clash Rule Template Viewer Modal -->
 <div class="modal-backdrop" id="clashTplModal" onclick="if(event.target===this)closeModal('clashTplModal')">
   <div class="modal-card modal-lg">
