@@ -1381,6 +1381,119 @@ proxy-groups:
             mh.shutdown(); mh.server_close()
             psrv.shutdown(); psrv.server_close()
 
+    def test_v241_encoding_firewall_prefix_and_mojibake_regression(self):
+        """Permanent regression guard for Windows firewall prefix parity, GBK/UTF-8 decoding, script line endings, and UI audit fields."""
+        def _read_txt(p: str, enc: str = "utf-8") -> str:
+            with open(p, "r", encoding=enc) as f:
+                return f.read()
+
+        def _read_bin(p: str) -> bytes:
+            with open(p, "rb") as f:
+                return f.read()
+
+        # 1) Windows firewall prefix MUST match across slot_guard.py, Apply-Firewall-Lock.ps1, and Revert-SystemChanges.ps1
+        sg_src = _read_txt(os.path.join(CORE_DIR, "slot_guard.py"))
+        fw_ps1 = _read_txt(os.path.join(REPO_ROOT, "scripts", "windows", "Apply-Firewall-Lock.ps1"), "utf-8-sig")
+        rv_ps1 = _read_txt(os.path.join(REPO_ROOT, "scripts", "windows", "Revert-SystemChanges.ps1"), "utf-8-sig")
+        self.assertIn('prefix = f"SBClaude_{sid}_"', sg_src)
+        self.assertNotIn("SBSBClaude_", sg_src)
+        self.assertIn('$prefix = "SBClaude_${SlotId}_"', fw_ps1)
+        self.assertIn("'SBClaude_*'", rv_ps1)
+
+        # 2) Smart console bytes decoder handles BOTH UTF-8 and Windows GBK/CP936 Chinese cleanly
+        utf8_cn = "Windows IP 配置：已成功刷新 DNS 解析缓存。".encode("utf-8")
+        self.assertEqual(platform_util._decode_console_bytes(utf8_cn), "Windows IP 配置：已成功刷新 DNS 解析缓存。")
+        if platform_util.IS_WINDOWS:
+            gbk_cn = "已成功刷新 DNS 解析缓存。".encode("gbk")
+            dec = platform_util._decode_console_bytes(gbk_cn)
+            self.assertNotIn("\ufffd", dec)
+
+        # 3) Script encodings: .ps1 single UTF-8 BOM + CRLF; .bat/.cmd no BOM + pure CRLF (+ chcp 65001 if non-ASCII); .sh/.command pure LF + no BOM
+        for rel in ("scripts/windows/Apply-Firewall-Lock.ps1", "scripts/windows/Create-Shortcuts.ps1", "scripts/windows/Revert-SystemChanges.ps1"):
+            raw = _read_bin(os.path.join(REPO_ROOT, rel))
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), f"{rel} missing UTF-8 BOM")
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf\xef\xbb\xbf"), f"{rel} has double BOM")
+            self.assertNotIn("\ufffd", raw.decode("utf-8-sig"))
+        for rel in ("启动-网页轻量版.bat", "一键创建桌面快捷方式.bat", "scripts/windows/block-dirty-browser.cmd"):
+            raw = _read_bin(os.path.join(REPO_ROOT, rel))
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"{rel} must not have UTF-8 BOM")
+            self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"), f"{rel} must use pure CRLF")
+            txt = raw.decode("utf-8")
+            if any(ord(c) > 127 for c in txt):
+                self.assertIn("chcp 65001", txt.lower(), f"{rel} with Chinese must set chcp 65001")
+        for rel in ("start-macos.command", "start-web-macos.command", "scripts/macos/create_app_launchers.sh", "scripts/macos/apply_pf_lock.sh", "scripts/macos/revert_system_changes.sh", "scripts/macos/block-dirty-browser.sh"):
+            raw = _read_bin(os.path.join(REPO_ROOT, rel))
+            self.assertNotIn(b"\r", raw, f"{rel} must use pure LF")
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"{rel} must not have UTF-8 BOM")
+
+        # 4) UI deep-audit card renders it.name || it.title and escJs escapes Windows backslashes cleanly
+        app_js = _read_txt(os.path.join(REPO_ROOT, "ui", "app.js"))
+        self.assertIn("esc(it.name || it.title", app_js)
+        self.assertIn("function escJs(", app_js)
+        self.assertIn("openArchiveFolder('${escJs(ar.path)}')", app_js)
+
+        # 5) Exact token matching prevents `slot-1` from killing sibling `slot-10` watchdog/guardian
+        self.assertTrue(slot_watchdog._cmd_matches_slot_flag("python slot_watchdog.py --slot slot-1 --guard-only", "slot-1"))
+        self.assertTrue(slot_watchdog._cmd_matches_slot_flag('SBClaude.exe --internal-slot_watchdog --slot "slot-1"', "slot-1"))
+        self.assertFalse(slot_watchdog._cmd_matches_slot_flag("python slot_watchdog.py --slot slot-10 --guard-only", "slot-1"))
+
+        # 6) Apply-Firewall-Lock.ps1 uses anchored regex (prevents `work` removing `work_2` rules)
+        self.assertIn("^SBClaude_", fw_ps1)
+        self.assertIn("[regex]::Escape($SlotId)", fw_ps1)
+
+        # 7) Windows provision_slot_cli works cleanly on Chinese/non-ASCII install paths with chcp 65001
+        if platform_util.IS_WINDOWS:
+            with tempfile.TemporaryDirectory(prefix="sbclaude-中文路径-") as cn_tmp:
+                cn_slots = os.path.join(cn_tmp, "slots")
+                cn_tpl = os.path.join(cn_tmp, "cli-tpl")
+                os.makedirs(cn_tpl, exist_ok=True)
+                with open(os.path.join(cn_tpl, "claude-cli-core.exe"), "wb") as f:
+                    f.write(b"MZ-cn-cli")
+                cn_slot = {"id": "slot-cn", "name": "中文测试", "mode": "external", "local_port": 18277, "expected_exit_ip": "8.8.8.8"}
+                res_cn = slot_guard.provision_slot_cli(cn_slot, slots_dir=cn_slots, cli_source_dir=cn_tpl)
+                shim_txt = _read_txt(os.path.join(config.slot_paths("slot-cn", cn_slots)["bin_dir"], "claude.cmd"))
+                launch_txt = _read_txt(res_cn["launch_cli_script"])
+                self.assertIn("chcp 65001", shim_txt.lower())
+                self.assertIn("chcp 65001", launch_txt.lower())
+                self.assertIn("中文路径", shim_txt)
+
+        # 8) macOS launcher scripts include Homebrew PATH and valid Apple .iconset sizes (no invalid 64x64)
+        start_mac = _read_txt(os.path.join(REPO_ROOT, "start-macos.command"))
+        self.assertIn("/opt/homebrew/bin", start_mac)
+        mac_app_sh = _read_txt(os.path.join(REPO_ROOT, "scripts", "macos", "create_app_launchers.sh"))
+        self.assertNotIn(" 64 ", mac_app_sh)
+
+        # 9) run_six_dim_gate populates unique `key` + `status` on all 6 dims and supports browser-guard (`require_desktop=False`)
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = os.path.join(tmp, "slots")
+            slot_b = {"id": "slot-b", "name": "Fresh Browser", "mode": "external", "local_port": 18279, "expected_exit_ip": "8.8.8.8"}
+            slot_guard.provision_slot_files(slot_b, slots_dir=sdir)
+            slot_guard.set_lock_state("slot-b", False, "ok", slots_dir=sdir)
+            gate_b = slot_guard.run_six_dim_gate(slot_b, [slot_b], slots_dir=sdir, require_firewall=False, require_desktop=False)
+            keys = [d.get("key") for d in gate_b["dims"]]
+            self.assertEqual(len(keys), 6)
+            self.assertEqual(len(set(keys)), 6)
+            self.assertTrue(all(d.get("status") in ("ok", "warn", "err") for d in gate_b["dims"]))
+            self.assertTrue(gate_b["dims"][0]["ok"])  # boundary ok without desktop binary in browser-guard mode
+
+        # 10) _read_live_state_watchdog_pid recognizes current live PID (covers --launch-default shortcuts)
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = os.path.join(tmp, "slots")
+            paths = config.slot_paths("slot-def", sdir)
+            os.makedirs(paths["root"], exist_ok=True)
+            with open(paths["watchdog_state_path"], "w", encoding="utf-8") as f:
+                json.dump({"slot_id": "slot-def", "watchdog_pid": os.getpid()}, f)
+            self.assertEqual(slot_watchdog._read_live_state_watchdog_pid("slot-def", sdir), os.getpid())
+
+        # 11) Frozen dispatcher recognizes --internal-slot_audit without opening GUI
+        sys.path.insert(0, REPO_ROOT)
+        try:
+            import desktop_app
+            self.assertEqual(desktop_app.main(["--internal-slot_audit"]), 0)
+        finally:
+            if REPO_ROOT in sys.path:
+                sys.path.remove(REPO_ROOT)
+
     def test_repo_privacy_sanitization(self):
         """Assert ZERO real secrets, private keys, personal paths, or non-allowlisted public IPs exist anywhere in the repo."""
         allowed_ips = {

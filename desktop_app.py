@@ -31,6 +31,7 @@ if _CORE_DIR not in sys.path:
 import config
 import panel_server
 import platform_util
+import slot_audit
 import slot_browser_fp
 import slot_guard
 import slot_watchdog
@@ -167,6 +168,9 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "--internal-slot_watchdog":
         sys.argv = [sys.argv[0], *args[1:]]
         return slot_watchdog.main()
+    if args and args[0] == "--internal-slot_audit":
+        sys.argv = [sys.argv[0], *args[1:]]
+        return slot_audit.main()
     if args and args[0] == "--internal-slot_browser_fp":
         sys.argv = [sys.argv[0], *args[1:]]
         return slot_browser_fp.main()

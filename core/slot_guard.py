@@ -266,25 +266,32 @@ def provision_slot_cli(
             os.chmod(paths["cli_exe_path"], 0o755)
         copied = True
 
-    wd_path = os.path.join(config.CORE_DIR, "slot_watchdog.py")
     if platform_util.IS_WINDOWS:
-        # Place `claude.cmd` shim inside slots/<id>/bin/ so typing `claude` in the protected terminal always hits the firewall-locked CLI binary
+        # Place `claude.cmd` shim inside slots/<id>/bin/ (UTF-8 + chcp 65001 for Chinese/non-ASCII install paths)
         shim_path = os.path.join(paths["bin_dir"], "claude.cmd")
-        with open(shim_path, "w", encoding="ascii", newline="") as f:
-            f.write(f'@echo off\r\n"{paths["cli_exe_path"]}" %*\r\n')
+        with open(shim_path, "w", encoding="utf-8", newline="") as f:
+            f.write(f'@echo off\r\nchcp 65001 >nul\r\n"{paths["cli_exe_path"]}" %*\r\n')
+        if config.IS_FROZEN:
+            wd_invoke = f'"{sys.executable}" --internal-slot_watchdog'
+        else:
+            wd_invoke = f'"{sys.executable}" "{os.path.join(config.CORE_DIR, "slot_watchdog.py")}"'
         body = (
-            "@echo off\r\nsetlocal\r\n"
-            f'"{sys.executable}" "{wd_path}" --slot "{sid}" --launch-cli --cwd "%CD%" %*\r\n'
+            "@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\n"
+            f'{wd_invoke} --slot "{sid}" --launch-cli --cwd "%CD%" %*\r\n'
             "endlocal\r\n"
         )
-        with open(paths["launch_cli_script"], "w", encoding="ascii", newline="") as f:
+        with open(paths["launch_cli_script"], "w", encoding="utf-8", newline="") as f:
             f.write(body)
     else:
         shim_path = os.path.join(paths["bin_dir"], "claude")
         with open(shim_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(f'#!/usr/bin/env bash\nexec "{paths["cli_exe_path"]}" "$@"\n')
         os.chmod(shim_path, 0o755)
-        body = f'#!/usr/bin/env bash\nexec "{sys.executable}" "{wd_path}" --slot "{sid}" --launch-cli --cwd "$PWD" "$@"\n'
+        if config.IS_FROZEN:
+            wd_invoke = f'"{sys.executable}" --internal-slot_watchdog'
+        else:
+            wd_invoke = f'"{sys.executable}" "{os.path.join(config.CORE_DIR, "slot_watchdog.py")}"'
+        body = f'#!/usr/bin/env bash\nexec {wd_invoke} --slot "{sid}" --launch-cli --cwd "$PWD" "$@"\n'
         with open(paths["launch_cli_script"], "w", encoding="utf-8", newline="\n") as f:
             f.write(body)
         os.chmod(paths["launch_cli_script"], 0o755)
@@ -703,8 +710,10 @@ def check_slot_firewall(slot_id: str, allowed_port: int, slots_dir: str = config
             "total": len(exes),
         }
 
-    prefix = f"SBSBClaude_{sid}_"
+    prefix = f"SBClaude_{sid}_"
     ps = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$OutputEncoding = [System.Text.Encoding]::UTF8; "
         f"$rules = Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction SilentlyContinue | "
         f"Where-Object {{ $_.DisplayName -like '{prefix}*' }}; "
         f"foreach ($r in $rules) {{ "
@@ -798,6 +807,7 @@ def run_six_dim_gate(
     *,
     slots_dir: str = config.SLOTS_DIR,
     require_firewall: bool = True,
+    require_desktop: bool = True,
     strict_mode: bool = False,
     probe_urls: tuple[str, str] = DEFAULT_PROBES,
     ssl_context: ssl.SSLContext | None = None,
@@ -818,19 +828,23 @@ def run_six_dim_gate(
         issues.append(f"端口 {port} 与其他槽位冲突")
     if any(x.get("expected_exit_ip") == expected_ip for x in others):
         issues.append(f"出口 IP {expected_ip} 与其他槽位冲突")
-    if not os.path.exists(paths["exe_path"]):
+    if require_desktop and not os.path.exists(paths["exe_path"]):
         issues.append(f"缺少桌面端程序 {paths['exe_name']}（请先下载独立桌面模板）")
     d1 = {
+        "key": "boundary",
         "title": "1. 防串号边界",
         "ok": len(issues) == 0,
+        "status": "ok" if len(issues) == 0 else "err",
         "summary": "隔离边界正常" if not issues else issues[0],
         "detail": "; ".join(issues) if issues else f"程序={paths['exe_name']} | 端口={port} | 绑定IP={expected_ip}",
     }
 
     port_alive = is_local_port_open(port, timeout=1.2)
     d3 = {
+        "key": "traffic",
         "title": "3. 专属代理端口",
         "ok": port_alive,
+        "status": "ok" if port_alive else "err",
         "summary": f"127.0.0.1:{port} 在线" if port_alive else f"127.0.0.1:{port} 未监听",
         "detail": f"模式={slot.get('mode')} | 上游={slot.get('upstream_display')}",
     }
@@ -854,15 +868,17 @@ def run_six_dim_gate(
                     geo_note = geo_info["summary"]
         d4_ok = ip_match and (not geo_blocked)
         d4 = {
+            "key": "ip",
             "title": "4. 实测出口 IP",
             "ok": d4_ok,
+            "status": "ok" if d4_ok else "err",
             "summary": f"{got_ip} ({probe.get('ms', 0)} ms)" if d4_ok else (geo_note or probe.get("error") or f"不符: {got_ip}"),
             "detail": f"实测={got_ip} | 绑定={expected_ip} | 48h唯一IP={cnt_48h} | {geo_note or probe.get('error') or '双栈一致'}",
             "ip": got_ip,
             "cnt_48h": cnt_48h,
         }
     else:
-        d4 = {"title": "4. 实测出口 IP", "ok": False, "summary": "代理未监听", "detail": f"请确保 127.0.0.1:{port} 在线", "ip": None}
+        d4 = {"key": "ip", "title": "4. 实测出口 IP", "ok": False, "status": "err", "summary": "代理未监听", "detail": f"请确保 127.0.0.1:{port} 在线", "ip": None}
 
     os_tz = os_tz_override if os_tz_override is not None else platform_util.get_os_timezone_and_region()
     tz_cmp = platform_util.compare_os_tz_with_exit_geo(os_tz, geo_info)
@@ -875,18 +891,23 @@ def run_six_dim_gate(
         d2_ok = not exit_blocked
         d2_warn = tz_mismatch and (not exit_blocked)
     d2 = {
+        "key": "tz",
         "title": "2. 地理与时区校验",
         "ok": d2_ok,
         "warn": d2_warn,
+        "status": "err" if not d2_ok else ("warn" if d2_warn else "ok"),
         "summary": tz_cmp["summary"] if (not tz_mismatch or strict_mode) else f"已注入 TZ={slot.get('tz') or 'US'} (系统时区不同)",
         "detail": tz_cmp["detail"] + (f" | 建议: {tz_cmp['fix_hint']}" if tz_cmp.get("fix_hint") else ""),
     }
 
     fw = check_slot_firewall(sid, port, slots_dir)
+    d5_ok = fw["ok"] if require_firewall else True
     d5 = {
+        "key": "fw",
         "title": "5. 内核防火墙锁",
-        "ok": fw["ok"] if require_firewall else True,
+        "ok": d5_ok,
         "raw_ok": fw["ok"],
+        "status": "ok" if fw["ok"] else ("err" if require_firewall else "warn"),
         "summary": fw["summary"],
         "detail": fw["detail"],
     }
@@ -907,9 +928,11 @@ def run_six_dim_gate(
         else ("隔离纯净" if env_clean else (f"严格模式拦截: {residue['summary']}" if strict_mode else f"已隔离 (发现 {len(residue['items'])} 处旧残留)"))
     )
     d6 = {
+        "key": "env",
         "title": "6. 配置与环境纯净",
         "ok": d6_ok,
         "warn": d6_warn,
+        "status": "err" if not d6_ok else ("warn" if d6_warn else "ok"),
         "summary": d6_sum,
         "detail": f"自愈={len(healed)} | 拉闸={lock_st['locked']} | 严格模式={'开' if strict_mode else '关'} | {residue['summary']}",
     }

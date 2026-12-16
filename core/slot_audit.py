@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import http.client
 import json
 import os
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -318,23 +320,76 @@ def run_slot_purity_check(
             temp_mihomo.stop()
 
 
+def main() -> int:
+    parser = argparse.ArgumentParser(description="SBClaude internal audit helper")
+    parser.add_argument("--probe-env-proxy", action="store_true")
+    parser.add_argument("--out-file", default="")
+    args = parser.parse_args()
+    if args.probe_env_proxy:
+        return _run_proxy_probe_worker(args.out_file)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+def _run_proxy_probe_worker(out_file: str = "") -> int:
+    """Headless worker used by Audit #9 in both Lite Python mode and Frozen PyInstaller Desktop App mode."""
+    proxy_str = str(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
+    result: dict = {"ok": False, "ip": "", "error": ""}
+    try:
+        u = urllib.parse.urlsplit(proxy_str)
+        if not u.hostname or not u.port:
+            raise ValueError(f"HTTPS_PROXY 无效: {proxy_str}")
+        c = http.client.HTTPSConnection(u.hostname, int(u.port), timeout=10, context=ssl.create_default_context())
+        try:
+            c.set_tunnel("api.ipify.org", 443)
+            c.request("GET", "/?format=json", headers={"Host": "api.ipify.org", "Connection": "close"})
+            body = c.getresponse().read(1024).decode("utf-8", errors="replace").strip()
+            result = {"ok": True, "ip": str(json.loads(body).get("ip") or "").strip(), "error": ""}
+        finally:
+            c.close()
+    except Exception as exc:
+        result = {"ok": False, "ip": "", "error": str(exc)}
+    payload = json.dumps(result, ensure_ascii=False)
+    if out_file:
+        with open(out_file, "w", encoding="utf-8") as f:
+            f.write(payload)
+    elif sys.stdout is not None:
+        sys.stdout.write(payload + "\n")
+        sys.stdout.flush()
+    return 0 if result["ok"] else 1
+
+
 def audit_subprocess_proxy_inheritance(slot: dict, slots_dir: str = config.SLOTS_DIR) -> tuple[bool, str]:
     env = slot_watchdog.build_slot_process_env(slot, slots_dir=slots_dir)
     port = int(slot["local_port"])
     expect = slot["expected_exit_ip"]
-    code = (
-        "import http.client, json, os, ssl, urllib.parse; "
-        "u = urllib.parse.urlsplit(os.environ['HTTPS_PROXY']); "
-        "c = http.client.HTTPSConnection(u.hostname, u.port, timeout=10, context=ssl.create_default_context()); "
-        "c.set_tunnel('api.ipify.org', 443); "
-        "c.request('GET', '/?format=json', headers={'Host': 'api.ipify.org', 'Connection': 'close'}); "
-        "print(c.getresponse().read().decode().strip())"
-    )
+    paths = config.slot_paths(slot["id"], slots_dir)
+    os.makedirs(paths["temp_dir"], exist_ok=True)
+    probe_out = os.path.join(paths["temp_dir"], f"proxy-probe-{os.getpid()}-{int(time.time() * 1000)}.json")
     try:
-        res = platform_util.run_quiet([sys.executable, "-B", "-c", code], env=env, timeout=14)
-        if res.returncode != 0:
-            return False, f"Python 子进程探测失败: {(res.stderr or res.stdout).strip()[:120]}"
-        got_ip = str(json.loads(res.stdout.strip()).get("ip") or "").strip()
+        if config.IS_FROZEN:
+            cmd = [sys.executable, "--internal-slot_audit", "--probe-env-proxy", "--out-file", probe_out]
+        else:
+            cmd = [sys.executable, "-B", os.path.abspath(__file__), "--probe-env-proxy", "--out-file", probe_out]
+        res = platform_util.run_quiet(cmd, env=env, timeout=14)
+        got_ip = ""
+        err_msg = ""
+        if os.path.isfile(probe_out):
+            try:
+                with open(probe_out, "r", encoding="utf-8") as f:
+                    pdata = json.load(f)
+                got_ip = str(pdata.get("ip") or "").strip()
+                err_msg = str(pdata.get("error") or "")
+            finally:
+                try:
+                    os.remove(probe_out)
+                except OSError:
+                    pass
+        if res.returncode != 0 or not got_ip:
+            return False, f"子进程代理继承探测失败: {(err_msg or res.stderr or res.stdout).strip()[:120]}"
         py_ok = got_ip == expect
         # Also test native OS curl inheriting HTTPS_PROXY implicitly (no -x flag) if curl exists
         import shutil
@@ -346,9 +401,15 @@ def audit_subprocess_proxy_inheritance(slot: dict, slots_dir: str = config.SLOTS
             curl_ip = cr.stdout.strip()
             curl_ok = (cr.returncode == 0) and (curl_ip == expect)
             curl_note = f"原生curl隐式继承出口={curl_ip or 'ERR'}"
-        return (py_ok and curl_ok), f"Python子进程={got_ip} | {curl_note} (期望={expect}, 端口=:{port})"
+        return (py_ok and curl_ok), f"子进程={got_ip} | {curl_note} (期望={expect}, 端口=:{port})"
     except Exception as exc:
         return False, f"子进程代理继承异常: {exc}"
+    finally:
+        if os.path.isfile(probe_out):
+            try:
+                os.remove(probe_out)
+            except OSError:
+                pass
 
 
 def run_deep_audit(slot: dict, all_slots: list[dict], *, slots_dir: str = config.SLOTS_DIR, store: config.SlotStore | None = None) -> dict:
@@ -459,7 +520,7 @@ def run_deep_audit(slot: dict, all_slots: list[dict], *, slots_dir: str = config
                 ok, detail = False, f"异常: {exc}"
             if ok:
                 passed += 1
-            items.append({"name": name, "ok": bool(ok), "detail": str(detail)})
+            items.append({"name": name, "title": name, "ok": bool(ok), "detail": str(detail)})
         return {"ok": passed == len(items), "passed": passed, "total": len(items), "slot_id": sid, "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"), "items": items}
     finally:
         if temp_proxy is not None:
@@ -468,3 +529,17 @@ def run_deep_audit(slot: dict, all_slots: list[dict], *, slots_dir: str = config
             temp_thread.join(timeout=2.0)
         if temp_mihomo is not None:
             temp_mihomo.stop()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="SBClaude internal audit helper")
+    parser.add_argument("--probe-env-proxy", action="store_true")
+    parser.add_argument("--out-file", default="")
+    args = parser.parse_args()
+    if args.probe_env_proxy:
+        return _run_proxy_probe_worker(args.out_file)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

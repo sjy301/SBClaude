@@ -13,6 +13,8 @@
 )
 
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
 
 # Verify Administrator privileges
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -36,7 +38,10 @@ foreach ($procName in @("cg-claude-$SlotId", "cg-claude-cli-$SlotId")) {
 }
 
 # Remove ONLY this slot's SBClaude rules (never touches any unrelated firewall rules)
-Get-NetFirewallRule -DisplayName "${prefix}*" -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+$slotRuleRegex = '^SBClaude_' + [regex]::Escape($SlotId) + '_Block_(PublicIPv4|AllIPv6|LoopbackUDP|LoopbackOtherPorts)_\d+_'
+Get-NetFirewallRule -DisplayName "${prefix}Block_*" -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName -match $slotRuleRegex } |
+    Remove-NetFirewallRule -ErrorAction SilentlyContinue
 if ($RemoveOnly) {
     Write-Output "[SBClaude] 已移除槽位 $SlotId 的防火墙规则。"
     exit 0

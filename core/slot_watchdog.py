@@ -14,6 +14,7 @@ import argparse
 import ctypes
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -83,21 +84,45 @@ def _restore_claude_uri_if_needed(original_val: str | None, slot_root: str, slot
             pass
 
 
+def _read_live_state_watchdog_pid(slot_id: str, slots_dir: str) -> int:
+    """Return live watchdog PID from watchdog_state.json (covers `--launch-default` launches without `--slot` in argv)."""
+    st_path = config.slot_paths(slot_id, slots_dir)["watchdog_state_path"]
+    if not os.path.isfile(st_path):
+        return 0
+    try:
+        with open(st_path, "r", encoding="utf-8") as f:
+            st = json.load(f)
+        if not isinstance(st, dict) or st.get("slot_id") != slot_id:
+            return 0
+        wpid = int(st.get("watchdog_pid") or 0)
+        return wpid if (wpid > 0 and _is_pid_alive(wpid)) else 0
+    except Exception:
+        return 0
+
+
+def _cmd_matches_slot_flag(cmd: str, slot_id: str) -> bool:
+    """Exact token match for `--slot <slot_id>` (prevents `slot-1` matching `slot-10`)."""
+    return bool(re.search(rf"--slot\s+\"?{re.escape(slot_id)}\"?(?:\s|$)", str(cmd or "")))
+
+
 def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str, list[int]]:
     paths = config.slot_paths(slot_id, slots_dir)
     if platform_util.IS_WINDOWS:
         exe_name = paths["exe_name"]
         cli_name = paths["cli_exe_name"]
         bdir_pat = paths["browser_data_dir"].replace("'", "''")
+        slot_re = f"--slot\\s+\"?{re.escape(slot_id)}\"?(\\s|$)".replace("'", "''")
         ps = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$OutputEncoding = [System.Text.Encoding]::UTF8; "
             f"$app = @(Get-CimInstance Win32_Process -Filter \"Name='{exe_name}'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId); "
             f"$cli = @(Get-CimInstance Win32_Process -Filter \"Name='{cli_name}'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId); "
             f"$br = @(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe' OR Name='brave.exe'\" -ErrorAction SilentlyContinue | "
             f"Where-Object {{ $_.CommandLine -like '*{bdir_pat}*' }} | Select-Object -ExpandProperty ProcessId); "
             f"$fp = @(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe' OR Name='SBClaude.exe'\" -ErrorAction SilentlyContinue | "
-            f"Where-Object {{ ($_.CommandLine -like '*slot_browser_fp.py*' -or $_.CommandLine -like '*--internal-slot_browser_fp*') -and $_.CommandLine -like '*--slot {slot_id}*' }} | Select-Object -ExpandProperty ProcessId); "
+            f"Where-Object {{ ($_.CommandLine -like '*slot_browser_fp.py*' -or $_.CommandLine -like '*--internal-slot_browser_fp*') -and $_.CommandLine -match '{slot_re}' }} | Select-Object -ExpandProperty ProcessId); "
             f"$wd = @(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe' OR Name='SBClaude.exe'\" -ErrorAction SilentlyContinue | "
-            f"Where-Object {{ ($_.CommandLine -like '*slot_watchdog.py*' -or $_.CommandLine -like '*--internal-slot_watchdog*') -and $_.CommandLine -like '*--slot {slot_id}*' -and $_.CommandLine -notlike '*--launch-cli*' }} | Select-Object -ExpandProperty ProcessId); "
+            f"Where-Object {{ ($_.CommandLine -like '*slot_watchdog.py*' -or $_.CommandLine -like '*--internal-slot_watchdog*') -and $_.CommandLine -match '{slot_re}' -and $_.CommandLine -notlike '*--launch-cli*' }} | Select-Object -ExpandProperty ProcessId); "
             f"Write-Output ('APP|' + ($app -join ',')); "
             f"Write-Output ('CLI|' + ($cli -join ',')); "
             f"Write-Output ('BR|' + ($br -join ',')); "
@@ -120,6 +145,9 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str
                 out["fp_guardian"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
             elif ln.startswith("WD|"):
                 out["watchdog"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
+        state_wpid = _read_live_state_watchdog_pid(slot_id, slots_dir)
+        if state_wpid and state_wpid not in out["watchdog"]:
+            out["watchdog"].append(state_wpid)
         return out
 
     # macOS / POSIX
@@ -137,12 +165,15 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str
                 out["cli"].append(pid)
             elif paths["browser_data_dir"] in cmd:
                 out["browser"].append(pid)
-            elif ("slot_browser_fp.py" in cmd or "--internal-slot_browser_fp" in cmd) and f"--slot {slot_id}" in cmd:
+            elif ("slot_browser_fp.py" in cmd or "--internal-slot_browser_fp" in cmd) and _cmd_matches_slot_flag(cmd, slot_id):
                 out["fp_guardian"].append(pid)
-            elif ("slot_watchdog.py" in cmd or "--internal-slot_watchdog" in cmd) and f"--slot {slot_id}" in cmd and "--launch-cli" not in cmd:
+            elif ("slot_watchdog.py" in cmd or "--internal-slot_watchdog" in cmd) and _cmd_matches_slot_flag(cmd, slot_id) and "--launch-cli" not in cmd:
                 out["watchdog"].append(pid)
     except Exception:
         pass
+    state_wpid = _read_live_state_watchdog_pid(slot_id, slots_dir)
+    if state_wpid and state_wpid not in out["watchdog"]:
+        out["watchdog"].append(state_wpid)
     return out
 
 
@@ -491,7 +522,7 @@ def launch_slot_isolated_browser(
         if platform_util.IS_WINDOWS:
             kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen(
-            platform_util.build_internal_cmd("slot_watchdog", ["--slot", sid, "--guard-only", "--slots-json", slots_json, "--slots-dir", slots_dir]),
+            platform_util.build_internal_cmd("slot_watchdog", ["--slot", sid, "--guard-only", "--browser-guard", "--slots-json", slots_json, "--slots-dir", slots_dir]),
             **kwargs,
         )
         deadline = time.monotonic() + 12.0
@@ -773,8 +804,18 @@ def launch_slot_cli_terminal(slot: dict, cwd: str, *, slots_json: str = config.S
     slot_guard.heal_slot_settings_env(slot, slots_dir=slots_dir)
     env = build_slot_process_env(slot, slots_dir=slots_dir)
     if platform_util.IS_WINDOWS:
-        cmd_line = build_windows_cli_cmd(slot, paths["cli_exe_path"])
-        subprocess.Popen(["cmd.exe", "/k", cmd_line], cwd=work_dir, env=env, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10))
+        # Write a UTF-8 helper .cmd instead of passing quoted paths to `cmd.exe /k` list argv (which list2cmdline breaks!)
+        os.makedirs(paths["temp_dir"], exist_ok=True)
+        helper_cmd = os.path.join(paths["temp_dir"], "open-cli.cmd")
+        title = f"SBClaude CLI [{sid}] 127.0.0.1:{port} to {slot['expected_exit_ip']}"
+        with open(helper_cmd, "w", encoding="utf-8", newline="") as f:
+            f.write(
+                f"@echo off\r\nchcp 65001 >nul\r\n"
+                f"title {title}\r\n"
+                f"echo [SBClaude] Slot={sid} Proxy=127.0.0.1:{port} ExitIP={slot['expected_exit_ip']}\r\n"
+                f'"{paths["cli_exe_path"]}"\r\n'
+            )
+        subprocess.Popen(["cmd.exe", "/k", helper_cmd], cwd=work_dir, env=env, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10))
     else:
         # macOS Terminal.app launch with safely quoted isolated env script (prepend slot bin to PATH)
         helper = os.path.join(paths["temp_dir"], "open-cli.command")
@@ -834,6 +875,7 @@ def run_slot_watchdog(
     slots_json: str = config.SLOTS_JSON,
     slots_dir: str = config.SLOTS_DIR,
     guard_only: bool = False,
+    browser_guard: bool = False,
     uri_arg: str = "",
 ) -> int:
     store = config.SlotStore(slots_json)
@@ -890,7 +932,14 @@ def run_slot_watchdog(
     try:
         prefs_path = os.path.join(os.path.dirname(os.path.abspath(slots_json)), "app_prefs.json")
         strict_on = bool(config.load_prefs(prefs_path).get("strict_mode"))
-        gate = slot_guard.run_six_dim_gate(slot, all_slots, slots_dir=slots_dir, require_firewall=True, strict_mode=strict_on)
+        gate = slot_guard.run_six_dim_gate(
+            slot,
+            all_slots,
+            slots_dir=slots_dir,
+            require_firewall=(not browser_guard),
+            require_desktop=(not browser_guard),
+            strict_mode=strict_on,
+        )
         if not gate["ok"]:
             failed = [f"{d['title']}:{d['summary']}" for d in gate["dims"] if not d["ok"]]
             slot_guard.append_slot_log(sid, f"[Gate] 门禁拦截 -> {' | '.join(failed)}", "ERROR", slots_dir)
@@ -970,7 +1019,8 @@ def run_slot_watchdog(
                     last_route_ip = cur_route
 
                 if proc is not None and proc.poll() is not None:
-                    if not _list_slot_pids(sid, slots_dir)["cli"]:
+                    st_after = _list_slot_pids(sid, slots_dir)
+                    if not st_after["cli"] and not st_after["browser"]:
                         slot_guard.append_slot_log(sid, f"[Watchdog] 桌面端已退出 (Exit={proc.returncode})", "INFO", slots_dir)
                         break
                     proc = None
@@ -1067,6 +1117,7 @@ def main() -> int:
     parser.add_argument("--slots-json", default=config.SLOTS_JSON)
     parser.add_argument("--slots-dir", default=config.SLOTS_DIR)
     parser.add_argument("--guard-only", action="store_true")
+    parser.add_argument("--browser-guard", action="store_true")
     parser.add_argument("--launch-cli", action="store_true")
     parser.add_argument("--cwd", default="")
     args = parser.parse_args()
@@ -1092,7 +1143,14 @@ def main() -> int:
         launch_slot_cli_terminal(slot, args.cwd, slots_json=args.slots_json, slots_dir=args.slots_dir)
         return 0
     try:
-        rc = run_slot_watchdog(sid, slots_json=args.slots_json, slots_dir=args.slots_dir, guard_only=args.guard_only, uri_arg=args.uri)
+        rc = run_slot_watchdog(
+            sid,
+            slots_json=args.slots_json,
+            slots_dir=args.slots_dir,
+            guard_only=args.guard_only,
+            browser_guard=args.browser_guard,
+            uri_arg=args.uri,
+        )
     except Exception as exc:
         if args.launch_default:
             _notify_user_and_open_panel("SBClaude 安全门禁拦截", f"槽位 {sid} 启动受阻：{exc}\n\n已为您自动打开 SBClaude 保护台排查。")

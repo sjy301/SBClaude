@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 PY_BIN="$(command -v python3 || true)"
 

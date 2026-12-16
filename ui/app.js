@@ -52,6 +52,10 @@ function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
 }
 
+function escJs(s) {
+  return esc(String(s == null ? "" : s).replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\r/g, "\\r").replace(/\n/g, "\\n"));
+}
+
 function flagSvg(cc, lg = false) {
   const code = String(cc || "").trim().toUpperCase();
   const cls = lg ? "flag-svg lg" : "flag-svg";
@@ -414,7 +418,7 @@ function renderOverviewHTML() {
   const purityLabel = (s.last_purity && s.last_purity.grade_label) || geo.purity_label || "待测纯净度";
   const purityBadgeCls = purity === "clean" ? "teal" : (purity === "risk" ? "rose" : (purity === "warn" ? "claude" : ""));
   const dims = buildSixDims(s);
-  const activeDim = dims.find(x => x.key === STATE.selectedDimKey) || dims[0];
+  const activeDim = dims.find(x => (x.key || x.title) === STATE.selectedDimKey) || dims[0];
   const diag = STATE.diagnosis;
   const tpl = d.template || {};
   const cliTpl = d.cli_template || {};
@@ -525,9 +529,10 @@ function renderOverviewHTML() {
       </div>
       <div class="dims-6">
         ${dims.map(dm => {
-          const st = dm.status || (dm.ok ? "ok" : "err");
-          const sel = activeDim && activeDim.key === dm.key ? "selected" : "";
-          return `<div class="dim-tile ${st} ${sel}" onclick="selectDim('${esc(dm.key)}')">
+          const dKey = dm.key || dm.title;
+          const st = dm.status || (!dm.ok ? "err" : (dm.warn ? "warn" : "ok"));
+          const sel = activeDim && (activeDim.key || activeDim.title) === dKey ? "selected" : "";
+          return `<div class="dim-tile ${st} ${sel}" onclick="selectDim('${escJs(dKey)}')">
             <div class="dim-k"><span class="dim-dot"></span><span>${esc(dm.title)}</span></div>
             <div class="dim-v">${esc(dm.summary)}</div>
           </div>`;
@@ -992,7 +997,7 @@ function buildSubNodeTilesHTML(activeSub, visibleNodes) {
     const ms = n.latency_ms;
     const latCls = ms == null ? "idle" : (ms < 0 ? "bad" : (ms <= 140 ? "fast" : "mid"));
     const latTxt = ms == null ? "未测" : (ms < 0 ? "超时" : `${ms}ms`);
-    return `<div class="node-tile" onclick="useRelayForNewSlot('${esc(activeSub.id)}', '${esc(n.name)}')" title="点击设为链式前置中转节点">
+    return `<div class="node-tile" onclick="useRelayForNewSlot('${escJs(activeSub.id)}', '${escJs(n.name)}')" title="点击设为链式前置中转节点">
       <div class="node-top">
         <span class="node-name">${flagSvg(n.region_code)} <span>${esc(n.name)}</span></span>
         <span class="lat-pill ${latCls}">${latTxt}</span>
@@ -1139,7 +1144,7 @@ function renderNetMonitorTab(s) {
     </div>
     ${audit && audit.items ? `<div class="audit-grid" style="margin-top:18px">
       ${audit.items.map(it => `<div class="audit-row ${it.ok ? "ok" : "err"}">
-        <div style="font-weight:800;margin-bottom:3px">${it.ok ? "✓" : "✕"} ${esc(it.title)}</div>
+        <div style="font-weight:800;margin-bottom:3px">${it.ok ? "✓" : "✕"} ${esc(it.name || it.title || "")}</div>
         <div class="mono" style="font-size:11.5px;color:var(--ink-2)">${esc(it.detail)}</div>
       </div>`).join("")}
     </div>` : ""}
@@ -1467,7 +1472,7 @@ function renderCleanDiskTab(dk) {
               <strong>${esc(ar.label)}</strong> <span class="badge claude">${ar.size_mb} MB</span>
               <div class="mono" style="font-size:11px;color:var(--muted)">${esc(ar.path)}</div>
             </div>
-            <button class="btn xs soft" onclick="openArchiveFolder('${esc(ar.path)}')">打开</button>
+            <button class="btn xs soft" onclick="openArchiveFolder('${escJs(ar.path)}')">打开</button>
           </div>
         `).join("")}
       </div>

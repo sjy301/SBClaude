@@ -233,7 +233,7 @@ def build_overview(state: PanelState) -> dict:
 
     return {
         "ok": True,
-        "version": "2.4.0",
+        "version": "2.4.1",
         "edition": "app" if config.IS_FROZEN else "lite",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
         "host_os_kind": slot_browser_fp.current_host_os_kind(),
@@ -752,7 +752,7 @@ def make_handler(state: PanelState):
                     self._send_json(200, {
                         "ok": True,
                         "app": "SBClaude",
-                        "version": "2.4.0",
+                        "version": "2.4.1",
                         "edition": "app" if config.IS_FROZEN else "lite",
                         "pid": os.getpid(),
                         "port": state.port,
@@ -782,7 +782,8 @@ def make_handler(state: PanelState):
                     if not slot:
                         self._send_json(404, {"ok": False, "error": "未找到槽位"})
                         return
-                    self._send_json(200, slot_audit.query_slot_live_connections(sid, int(slot["local_port"]), state.slots_dir))
+                    live = slot_audit.query_slot_live_connections(sid, int(slot["local_port"]), state.slots_dir)
+                    self._send_json(200, {**live, "safe": bool(live.get("ok")), "ok": True})
                     return
                 if path == "/api/slot/route_hits":
                     sid = (qs.get("slot_id") or [""])[0]
@@ -1041,7 +1042,7 @@ def make_handler(state: PanelState):
                         fix_tz=bool(body.get("fix_tz", False)),
                         flush_dns=bool(body.get("flush_dns", True)),
                     )
-                    self._send_json(200, res)
+                    self._send_json(200, {**res, "all_fixed": bool(res.get("ok")), "ok": True})
                     return
 
                 if path == "/api/slot/open_folder":
@@ -1522,7 +1523,7 @@ def make_handler(state: PanelState):
                     res = env_cleaner.archive_legacy_residue(safe_paths)
                     with state.lock:
                         state.env_cache = (0.0, {})
-                    self._send_json(200, res)
+                    self._send_json(200, {**res, "all_moved": bool(res.get("ok")), "ok": True})
                     return
 
                 if path == "/api/env/create_shortcuts":
@@ -1538,7 +1539,10 @@ def make_handler(state: PanelState):
                             raise RuntimeError(f"创建桌面快捷方式失败: {(res.stderr or res.stdout).strip()}")
                         self._send_json(200, {"ok": True, "output": res.stdout.strip()})
                     elif platform_util.IS_MACOS:
-                        res = platform_util.run_quiet(["bash", config.MAC_APP_SCRIPT], timeout=25)
+                        mac_cmd = ["bash", config.MAC_APP_SCRIPT]
+                        if config.IS_FROZEN:
+                            mac_cmd.extend(["--app-exe", sys.executable, "--data-root", config.DATA_ROOT])
+                        res = platform_util.run_quiet(mac_cmd, timeout=25)
                         if res.returncode != 0:
                             raise RuntimeError(f"创建 macOS 启动器 .app 失败: {(res.stderr or res.stdout).strip()}")
                         self._send_json(200, {"ok": True, "output": res.stdout.strip()})

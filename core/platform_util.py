@@ -65,13 +65,30 @@ RUN_REG_NAME = "SBClaudePanel"
 MAC_LAUNCH_AGENT_LABEL = "com.sbclaude.panel"
 
 
+def _decode_console_bytes(raw: bytes | None) -> str:
+    """Decode subprocess bytes cleanly: strict UTF-8 first, then Windows OEM codepage (e.g. cp936 GBK) fallback."""
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    if IS_WINDOWS:
+        try:
+            cp = int(ctypes.windll.kernel32.GetOEMCP())
+            if cp > 0:
+                return raw.decode(f"cp{cp}", errors="replace")
+        except Exception:
+            pass
+        return raw.decode("mbcs", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
 def run_quiet(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 12) -> subprocess.CompletedProcess:
-    """Execute a subprocess without flashing any console window on Windows."""
+    """Execute a subprocess without flashing any console window on Windows, with zero GBK/UTF-8 mojibake."""
     kwargs: dict = {
         "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
+        "text": False,
         "env": env,
         "timeout": timeout,
     }
@@ -80,7 +97,13 @@ def run_quiet(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         kwargs["startupinfo"] = si
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    return subprocess.run(cmd, **kwargs)
+    res = subprocess.run(cmd, **kwargs)
+    return subprocess.CompletedProcess(
+        args=res.args,
+        returncode=res.returncode,
+        stdout=_decode_console_bytes(res.stdout),
+        stderr=_decode_console_bytes(res.stderr),
+    )
 
 
 def get_pythonw_exe() -> str:
