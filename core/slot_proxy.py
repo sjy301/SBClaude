@@ -11,16 +11,19 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import json
 import os
 import socket
 import socketserver
 import struct
 import sys
 import threading
+import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
+import slot_mihomo
 
 BLOCKED_DOMAIN_SUFFIXES = ("downloads.claude.ai",)
 
@@ -172,10 +175,12 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                 host, port = self._parse_host_port(target, 443)
                 blocked, reason = is_target_blocked(host, srv.allow_loopback_targets, srv.allow_downloads_claude)
                 if not host or blocked:
+                    srv.record_route_hit(host or target, port, "REJECT", reason or "Blocked")
                     client.sendall(f"HTTP/1.1 403 Forbidden\r\nX-SBClaude-Blocked: {reason}\r\nConnection: close\r\n\r\n".encode("latin-1"))
                     return
                 upstream_sock, leftover = srv.dial_target(host, port)
                 srv.register_socket(upstream_sock)
+                srv.record_route_hit(host, port, "CLAUDE-DEDICATED" if slot_mihomo.is_claude_domain(host) else "SLOT-PROXY", "Built-in Bridge")
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 if leftover:
                     client.sendall(leftover)
@@ -188,8 +193,10 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                 port = parsed.port or (443 if parsed.scheme == "https" else 80)
                 blocked, reason = is_target_blocked(host, srv.allow_loopback_targets, srv.allow_downloads_claude)
                 if not host or blocked:
+                    srv.record_route_hit(host or target, port, "REJECT", reason or "Blocked")
                     client.sendall(f"HTTP/1.1 403 Forbidden\r\nX-SBClaude-Blocked: {reason}\r\nConnection: close\r\n\r\n".encode("latin-1"))
                     return
+                srv.record_route_hit(host, port, "CLAUDE-DEDICATED" if slot_mihomo.is_claude_domain(host) else "SLOT-PROXY", "Built-in Bridge")
                 if srv.upstream["scheme"] == "http":
                     upstream_sock = socket.create_connection((srv.upstream["host"], int(srv.upstream["port"])), timeout=12.0)
                     srv.register_socket(upstream_sock)
@@ -304,15 +311,43 @@ class SlotProxyServer(socketserver.ThreadingTCPServer):
         allow_loopback_targets: bool = False,
         allow_downloads_claude: bool = False,
         on_upstream_error=None,
+        route_hits_path: str = "",
     ):
         self.upstream = dict(upstream)
         self.allow_loopback_targets = bool(allow_loopback_targets)
         self.allow_downloads_claude = bool(allow_downloads_claude)
         self._on_upstream_error = on_upstream_error
+        self.route_hits_path = route_hits_path
+        self._hits_lock = threading.Lock()
+        self._hits_ring: list[str] = []
         self.stop_event = threading.Event()
         self._active_lock = threading.Lock()
         self._active_sockets: set[socket.socket] = set()
         super().__init__((bind_host, int(listen_port)), _ProxyHandler)
+
+    def record_route_hit(self, host: str, port: int, target: str, rule: str) -> None:
+        if not self.route_hits_path:
+            return
+        entry = {
+            "at": time.strftime("%H:%M:%S"),
+            "host": str(host or ""),
+            "port": int(port or 0),
+            "target": target,
+            "rule": rule,
+            "blocked": target == "REJECT",
+            "is_claude": slot_mihomo.is_claude_domain(host),
+        }
+        line = json.dumps(entry, ensure_ascii=False)
+        with self._hits_lock:
+            self._hits_ring.append(line)
+            if len(self._hits_ring) > 160:
+                self._hits_ring = self._hits_ring[-160:]
+            try:
+                os.makedirs(os.path.dirname(self.route_hits_path), exist_ok=True)
+                with open(self.route_hits_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(self._hits_ring) + "\n")
+            except OSError:
+                pass
 
     @property
     def bound_port(self) -> int:

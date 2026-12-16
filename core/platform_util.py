@@ -336,6 +336,36 @@ def apply_os_timezone(target_tz: str) -> dict:
     raise RuntimeError("当前操作系统暂不支持一键同步系统时区")
 
 
+def open_folder_in_file_manager(folder_path: str) -> bool:
+    """Open an existing local directory in Windows Explorer or macOS Finder."""
+    abs_p = os.path.abspath(folder_path)
+    if not os.path.isdir(abs_p):
+        raise FileNotFoundError(f"目录不存在: {abs_p}")
+    if IS_WINDOWS:
+        subprocess.Popen(["explorer.exe", abs_p], creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+        return True
+    if IS_MACOS:
+        subprocess.Popen(["open", abs_p])
+        return True
+    subprocess.Popen(["xdg-open", abs_p])
+    return True
+
+
+def flush_dns_cache() -> dict:
+    """Flush local OS DNS resolver cache safely (Windows ipconfig / macOS dscacheutil)."""
+    if IS_WINDOWS:
+        r = run_quiet(["ipconfig", "/flushdns"], timeout=10)
+        ok = r.returncode == 0
+        out = (r.stdout or r.stderr or "").strip()
+        return {"ok": ok, "detail": out[:200] or ("已刷新 Windows DNS 缓存" if ok else "DNS 刷新失败")}
+    if IS_MACOS:
+        r = run_quiet(["dscacheutil", "-flushcache"], timeout=10)
+        run_quiet(["killall", "-HUP", "mDNSResponder"], timeout=5)
+        ok = r.returncode == 0
+        return {"ok": ok, "detail": "已刷新 macOS DNS 缓存" if ok else (r.stderr or "DNS 刷新失败")[:200]}
+    return {"ok": True, "detail": "当前系统无需额外刷新"}
+
+
 def find_adspower_exe() -> str:
     if IS_WINDOWS:
         candidates = [

@@ -1,11 +1,14 @@
 # Runtime data, credentials, and downloaded binaries (NEVER commit!)
 slots/
 slots.json
+ip_pool.json
+subscriptions.json
 desktop-template/
 cli-template/
 runtime/
 ip_geo_cache.json
 app_prefs.json
+panel-crash.log
 *archive*/
 backup-shortcuts/
 .staging-*/

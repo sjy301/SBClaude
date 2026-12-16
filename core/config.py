@@ -15,8 +15,11 @@ CORE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(CORE_DIR)
 SLOTS_DIR = os.path.join(REPO_ROOT, "slots")
 SLOTS_JSON = os.path.join(REPO_ROOT, "slots.json")
+IP_POOL_JSON = os.path.join(REPO_ROOT, "ip_pool.json")
+SUBSCRIPTIONS_JSON = os.path.join(REPO_ROOT, "subscriptions.json")
 PREFS_JSON = os.path.join(REPO_ROOT, "app_prefs.json")
 GEO_CACHE_FILE = os.path.join(REPO_ROOT, "ip_geo_cache.json")
+UI_DIR = os.path.join(REPO_ROOT, "ui")
 DEFAULT_DESKTOP_SOURCE = os.path.join(REPO_ROOT, "desktop-template")
 DEFAULT_CLI_SOURCE = os.path.join(REPO_ROOT, "cli-template")
 RUNTIME_DIR = os.path.join(REPO_ROOT, "runtime")
@@ -206,6 +209,8 @@ def slot_paths(slot_id: str, slots_dir: str = SLOTS_DIR) -> dict[str, str]:
         "log_path": os.path.join(root, "shield.log"),
         "history_path": os.path.join(root, "exit_ip_history.json"),
         "proxy_state_path": os.path.join(root, "proxy_state.json"),
+        "route_hits_path": os.path.join(root, "route_hits.jsonl"),
+        "quota_cache_path": os.path.join(root, "account_quota_cache.json"),
         "mihomo_dir": os.path.join(root, "mihomo"),
         "watchdog_state_path": os.path.join(root, "watchdog_state.json"),
         "stderr_log_path": os.path.join(root, "desktop-stderr.log"),
@@ -305,6 +310,9 @@ class SlotStore:
         lang: str = "en-US",
         desktop_source: str = DEFAULT_DESKTOP_SOURCE,
         keep_existing_secret: bool = False,
+        account_email: str = "",
+        expire_at: str = "",
+        route_style: str = "",
     ) -> dict:
         sid = validate_slot_id(slot_id)
         clean_name = str(name or "").strip()
@@ -360,10 +368,21 @@ class SlotStore:
             else:
                 upstream_display = f"external://127.0.0.1:{port}"
 
+            clean_email = str(account_email or (existing.get("account_email", "") if existing else "")).strip()[:120]
+            if any(ord(c) < 32 for c in clean_email):
+                raise ValueError("账号邮箱备注包含非法字符")
+            clean_exp = str(expire_at if expire_at != "" else (existing.get("expire_at", "") if existing else "")).strip()[:32]
+            if clean_exp and not re.match(r"^\d{4}-\d{2}-\d{2}$", clean_exp):
+                raise ValueError("到期日期格式需为 YYYY-MM-DD（例如 2027-06-29）")
+            clean_style = str(route_style or (existing.get("route_style", "") if existing else "")).strip().lower()
+            if clean_style not in ("", "self_hosted", "chain_relay", "bridge", "external"):
+                clean_style = ""
+
             record = {
                 "id": sid,
                 "name": clean_name,
                 "mode": clean_mode,
+                "route_style": clean_style or ("self_hosted" if clean_mode == "mihomo" else clean_mode),
                 "local_port": port,
                 "expected_exit_ip": exit_ip,
                 "upstream_enc": upstream_enc,
@@ -371,6 +390,8 @@ class SlotStore:
                 "tz": str(tz or "America/Los_Angeles").strip() or "America/Los_Angeles",
                 "lang": str(lang or "en-US").strip() or "en-US",
                 "desktop_source": str(desktop_source or DEFAULT_DESKTOP_SOURCE).strip(),
+                "account_email": clean_email,
+                "expire_at": clean_exp,
             }
             new_items = [record if x.get("id") == sid else x for x in current] if existing else [*current, record]
             self._commit(new_items)
@@ -395,6 +416,131 @@ class SlotStore:
         sid = validate_slot_id(slot_id)
         with STORE_LOCK:
             new_items = [x for x in self._items if x.get("id") != sid]
+            if len(new_items) == len(self._items):
+                return False
+            self._commit(new_items)
+            return True
+
+
+class IpPoolStore:
+    """Thread-safe encrypted store for standby / unassigned static residential IPs (ip_pool.json)."""
+
+    def __init__(self, path: str = IP_POOL_JSON):
+        self.path = path
+        self._items: list[dict] = []
+        self.reload()
+
+    def reload(self) -> list[dict]:
+        with STORE_LOCK:
+            if not os.path.exists(self.path):
+                self._items = []
+                return []
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, list):
+                raise ValueError("ip_pool.json 格式损坏")
+            self._items = data
+            return list(self._items)
+
+    def list_items(self) -> list[dict]:
+        self.reload()
+        return [dict(x) for x in self._items]
+
+    def get(self, item_id: str) -> dict | None:
+        iid = str(item_id or "").strip()
+        for it in self.list_items():
+            if it.get("id") == iid:
+                return it
+        return None
+
+    def _commit(self, items: list[dict]) -> None:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        tmp = f"{self.path}.{uuid.uuid4().hex}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+        self._items = items
+
+    def upsert(
+        self,
+        *,
+        item_id: str = "",
+        label: str,
+        mode: str,
+        expected_exit_ip: str,
+        upstream_raw: str = "",
+        expire_at: str = "",
+        route_style: str = "self_hosted",
+        tz: str = "America/Los_Angeles",
+        keep_existing_secret: bool = False,
+    ) -> dict:
+        iid = str(item_id or "").strip() or f"ip-{uuid.uuid4().hex[:8]}"
+        clean_label = str(label or "").strip()[:48] or f"静态住宅 {expected_exit_ip}"
+        clean_mode = str(mode or "mihomo").strip().lower()
+        if clean_mode not in ("mihomo", "bridge"):
+            raise ValueError("住宅 IP 池模式仅支持 mihomo 或 bridge")
+        exit_ip = str(expected_exit_ip or "").strip()
+        if not is_public_ipv4(exit_ip):
+            raise ValueError("出口 IP 必须是公网 IPv4 地址")
+        clean_exp = str(expire_at or "").strip()[:32]
+        if clean_exp and not re.match(r"^\d{4}-\d{2}-\d{2}$", clean_exp):
+            raise ValueError("到期日期格式需为 YYYY-MM-DD")
+
+        with STORE_LOCK:
+            current = list(self._items)
+            existing = next((x for x in current if x.get("id") == iid), None)
+            others = [x for x in current if x.get("id") != iid]
+            if any(x.get("expected_exit_ip") == exit_ip for x in others):
+                raise ValueError(f"备用池中已存在出口 IP {exit_ip}")
+
+            if upstream_raw.strip():
+                if clean_mode == "mihomo":
+                    import slot_mihomo
+                    _, names = slot_mihomo.normalize_and_extract_proxy_names(upstream_raw)
+                    upstream_enc = secret_store.encrypt_secret(upstream_raw.strip(), key_hint=f"pool:{iid}:mihomo")
+                    upstream_display = f"mihomo://{len(names)}节点 ({', '.join(names[:2])})"
+                else:
+                    parsed = parse_upstream_proxy(upstream_raw)
+                    upstream_enc = secret_store.encrypt_secret(json.dumps(parsed, ensure_ascii=False), key_hint=f"pool:{iid}:bridge")
+                    upstream_display = parsed["display"]
+            elif keep_existing_secret and existing and existing.get("upstream_enc"):
+                upstream_enc = existing["upstream_enc"]
+                upstream_display = existing.get("upstream_display", "")
+            else:
+                raise ValueError("请粘贴代理配置（YAML 节点或 IP:端口:用户名:密码）")
+
+            rec = {
+                "id": iid,
+                "label": clean_label,
+                "mode": clean_mode,
+                "route_style": route_style if route_style in ("self_hosted", "chain_relay", "bridge") else "self_hosted",
+                "expected_exit_ip": exit_ip,
+                "upstream_enc": upstream_enc,
+                "upstream_display": upstream_display,
+                "expire_at": clean_exp,
+                "tz": str(tz or "America/Los_Angeles").strip() or "America/Los_Angeles",
+            }
+            new_items = [rec if x.get("id") == iid else x for x in current] if existing else [*current, rec]
+            self._commit(new_items)
+            return dict(rec)
+
+    def decrypt_upstream_raw(self, item: dict) -> str:
+        enc = item.get("upstream_enc") or ""
+        if not enc:
+            raise ValueError("备用 IP 缺少加密代理配置")
+        plain = secret_store.decrypt_secret(enc)
+        if item.get("mode") == "bridge":
+            d = json.loads(plain)
+            auth = f"{d['username']}:{d['password']}@" if d.get("username") else ""
+            return f"{d['scheme']}://{auth}{d['host']}:{d['port']}"
+        return plain
+
+    def remove(self, item_id: str) -> bool:
+        iid = str(item_id or "").strip()
+        with STORE_LOCK:
+            new_items = [x for x in self._items if x.get("id") != iid]
             if len(new_items) == len(self._items):
                 return False
             self._commit(new_items)

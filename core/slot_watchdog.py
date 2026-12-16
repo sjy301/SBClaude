@@ -612,11 +612,21 @@ def run_slot_watchdog(
             return 2
 
     if mode == "mihomo":
-        mihomo_runner = slot_mihomo.ManagedMihomoProcess(port, store.decrypt_upstream(slot), paths["mihomo_dir"])
+        mihomo_runner = slot_mihomo.ManagedMihomoProcess(
+            port,
+            store.decrypt_upstream(slot),
+            paths["mihomo_dir"],
+            enable_local_telemetry=True,
+        )
         mihomo_runner.start(wait_timeout=8.0)
         slot_guard.append_slot_log(sid, f"[Watchdog] 独立轻量 Mihomo 已上线 127.0.0.1:{port}", "OK", slots_dir)
     elif mode == "bridge":
-        proxy_srv = SlotProxyServer(port, store.decrypt_upstream(slot), on_upstream_error=lambda _m: immediate_ip_check.set())
+        proxy_srv = SlotProxyServer(
+            port,
+            store.decrypt_upstream(slot),
+            on_upstream_error=lambda _m: immediate_ip_check.set(),
+            route_hits_path=paths["route_hits_path"],
+        )
         proxy_thread = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.4}, daemon=True)
         proxy_thread.start()
         slot_guard.append_slot_log(sid, f"[Watchdog] 内置本地转发器已上线 127.0.0.1:{port}", "OK", slots_dir)
@@ -648,6 +658,8 @@ def run_slot_watchdog(
                     "watchdog_pid": os.getpid(),
                     "desktop_pid": proc.pid if proc else None,
                     "mihomo_pid": mihomo_runner.proc.pid if (mihomo_runner and mihomo_runner.proc) else None,
+                    "mihomo_ctrl_port": mihomo_runner.ctrl_port if mihomo_runner else 0,
+                    "mihomo_ctrl_secret": mihomo_runner.ctrl_secret if mihomo_runner else "",
                     "local_port": port,
                     "mode": mode,
                     "guard_only": guard_only,
@@ -773,6 +785,17 @@ def run_slot_watchdog(
             proxy_thread.join(timeout=2.0)
         if mihomo_runner is not None:
             mihomo_runner.stop()
+        try:
+            if os.path.isfile(paths["watchdog_state_path"]):
+                with open(paths["watchdog_state_path"], "r", encoding="utf-8") as _f:
+                    _st = json.load(_f)
+                if isinstance(_st, dict):
+                    _st["mihomo_ctrl_port"] = 0
+                    _st["mihomo_ctrl_secret"] = ""
+                    with open(paths["watchdog_state_path"], "w", encoding="utf-8") as _f:
+                        json.dump(_st, _f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
     return 0
 
 

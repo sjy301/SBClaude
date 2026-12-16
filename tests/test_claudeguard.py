@@ -33,11 +33,13 @@ import env_cleaner
 import panel_server
 import platform_util
 import secret_store
+import slot_account
 import slot_audit
 import slot_guard
 import slot_mihomo
 from slot_proxy import SlotProxyServer
 import slot_watchdog
+import subscription_store
 import template_downloader
 
 
@@ -837,10 +839,214 @@ rules:
                 r_rtz = c.getresponse()
                 r_rtz.read()
                 self.assertEqual(r_rtz.status, 400)
+
+                # v2.0 static UI assets must serve cleanly with zero external CDN links
+                for asset_path in ("/ui/app.css", "/ui/app.js"):
+                    c.request("GET", asset_path)
+                    ra = c.getresponse()
+                    self.assertEqual(ra.status, 200)
+                    body_txt = ra.read().decode("utf-8")
+                    self.assertGreater(len(body_txt), 500)
+                    self.assertNotIn("fonts.googleapis.com", body_txt)
+                    self.assertNotIn("cdn.jsdelivr.net", body_txt)
+
+                # v2.0 Clash Verge reference template viewer & path traversal block
+                c.request("GET", "/api/routes/clash_template?file=Script.js")
+                rtpl = c.getresponse()
+                self.assertEqual(rtpl.status, 200)
+                self.assertIn("function main", json.loads(rtpl.read().decode("utf-8"))["content"])
+                c.request("GET", "/api/routes/clash_template?file=../README.md")
+                rbad = c.getresponse()
+                rbad.read()
+                self.assertEqual(rbad.status, 400)
+
+                # v2.0 Standby IP pool -> bind to new slot without re-entering credentials
+                c.request("POST", "/api/routes/save", body=json.dumps({
+                    "label": "US-Standby-01",
+                    "mode": "bridge",
+                    "expected_exit_ip": "8.8.4.4",
+                    "upstream_raw": "1.2.3.4:10800:poolu:poolp",
+                    "expire_at": "2027-06-29",
+                }), headers={"Content-Type": "application/json"})
+                rp = c.getresponse()
+                self.assertEqual(rp.status, 200)
+                pool_item = json.loads(rp.read().decode("utf-8"))["item"]
+                self.assertNotIn("upstream_enc", pool_item)
+
+                c.request("POST", "/api/slot/save", body=json.dumps({
+                    "id": "slot-pool", "name": "Pool Bound", "local_port": 18201,
+                    "expected_exit_ip": "8.8.4.4", "pool_id": pool_item["id"],
+                    "account_email": "demo@example.com",
+                }), headers={"Content-Type": "application/json"})
+                rs2 = c.getresponse()
+                self.assertEqual(rs2.status, 200)
+                rs2_data = json.loads(rs2.read().decode("utf-8"))
+                self.assertEqual(rs2_data["slot"]["expire_at"], "2027-06-29")
+                self.assertEqual(rs2_data["slot"]["account_email"], "demo@example.com")
+
+                # Standby item was consumed on bind
+                c.request("GET", "/api/routes/overview")
+                rov = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertEqual(len(rov["standby"]), 0)
+                self.assertEqual(len(rov["bound"]), 2)
+
+                # v2.0 Subscription YAML import + chained slot creation
+                c.request("POST", "/api/subs/add", body=json.dumps({
+                    "name": "Demo Relay Sub",
+                    "raw_yaml": "proxies:\n  - {name: SG-Relay-01, type: trojan, server: 1.2.3.4, port: 443, password: relaypass}\n",
+                }), headers={"Content-Type": "application/json"})
+                rsub = c.getresponse()
+                self.assertEqual(rsub.status, 200)
+                sub_obj = json.loads(rsub.read().decode("utf-8"))["subscription"]
+                self.assertEqual(sub_obj["node_count"], 1)
+
+                c.request("POST", "/api/slot/save", body=json.dumps({
+                    "id": "slot-chain", "name": "Chain Slot", "local_port": 18202,
+                    "expected_exit_ip": "9.9.9.9", "sub_id": sub_obj["id"],
+                    "relay_name": "SG-Relay-01", "residential_raw": "1.2.3.5:10800:ru:rp",
+                }), headers={"Content-Type": "application/json"})
+                rchain = c.getresponse()
+                self.assertEqual(rchain.status, 200)
+                self.assertEqual(json.loads(rchain.read().decode("utf-8"))["slot"]["route_style"], "chain_relay")
+
+                # v2.0 route_hits, disk overview, quota refresh, and open_folder traversal guard
+                c.request("GET", "/api/slot/route_hits?slot_id=slot-1")
+                self.assertEqual(c.getresponse().status, 200)
+                c.request("GET", "/api/disk/overview")
+                dk = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(dk["ok"])
+                c.request("POST", "/api/slot/refresh_quota", body=json.dumps({"slot_id": "slot-1"}), headers={"Content-Type": "application/json"})
+                self.assertEqual(c.getresponse().status, 200)
+                c.request("POST", "/api/slot/open_folder", body=json.dumps({"archive_path": os.path.abspath(os.sep)}), headers={"Content-Type": "application/json"})
+                rtrav = c.getresponse()
+                rtrav.read()
+                self.assertEqual(rtrav.status, 400)
                 c.close()
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_v2_account_quota_route_hits_and_disk_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            slots_dir = os.path.join(tmp, "slots")
+            slot = {"id": "slot-q", "name": "Quota Slot", "mode": "mihomo", "local_port": 18220, "expected_exit_ip": "8.8.8.8"}
+            paths = config.slot_paths("slot-q", slots_dir)
+            os.makedirs(paths["profile_dir"], exist_ok=True)
+            os.makedirs(paths["user_data_dir"], exist_ok=True)
+            os.makedirs(paths["mihomo_dir"], exist_ok=True)
+
+            with open(os.path.join(paths["profile_dir"], ".claude.json"), "w", encoding="utf-8") as f:
+                json.dump({"oauthAccount": {"emailAddress": "alice@example.com", "displayName": "Alice", "billingType": "stripe_subscription"}}, f)
+            with open(os.path.join(paths["profile_dir"], ".credentials.json"), "w", encoding="utf-8") as f:
+                json.dump({"claudeAiOauth": {"accessToken": "tok-demo", "subscriptionType": "max", "rateLimitTier": "default_claude_max_5x"}}, f)
+            with open(os.path.join(paths["user_data_dir"], "plan-usage-history.json"), "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "samples": [{"t": 1700000000000, "u": {}}, {"t": 1700000090000, "org": "org-1", "u": {"fh": 34, "sd": 58}}]}, f)
+
+            info = slot_account.read_slot_account_info(slot, slots_dir)
+            self.assertEqual(info["email"], "alice@example.com")
+            self.assertEqual(info["plan_label"], "Max 5x")
+            self.assertTrue(info["quota"]["available"])
+            self.assertEqual(info["quota"]["five_hour_pct"], 34)
+            self.assertEqual(info["quota"]["seven_day_pct"], 58)
+            self.assertTrue(info["folder"]["exists"])
+
+            # Offline refresh falls back cleanly to local desktop snapshot without leaking host IP
+            ref = slot_account.refresh_slot_quota_live(slot, slots_dir)
+            self.assertTrue(ref["ok"])
+            self.assertEqual(ref["account"]["quota"]["five_hour_pct"], 34)
+
+            # Route hits aggregation from Mihomo logs
+            with open(os.path.join(paths["mihomo_dir"], "mihomo.log"), "w", encoding="utf-8") as f:
+                f.write(
+                    'time="2026-12-16T05:00:01Z" level=info msg="[TCP] 127.0.0.1:50001 --> api.anthropic.com:443 match DomainSuffix(anthropic.com) using CLAUDE-DEDICATED[US-Home]"\n'
+                    'time="2026-12-16T05:00:02Z" level=info msg="[TCP] 127.0.0.1:50002 --> google.com:443 match Match() using SLOT-PROXY[US-Home]"\n'
+                    'time="2026-12-16T05:00:03Z" level=info msg="[TCP] 127.0.0.1:50003 --> downloads.claude.ai:443 match DomainSuffix(downloads.claude.ai) using REJECT"\n'
+                )
+            hits = slot_account.get_slot_route_hits(slot, slots_dir)
+            self.assertTrue(hits["ok"])
+            self.assertEqual(hits["counts"]["total"], 3)
+            self.assertEqual(hits["counts"]["claude"], 2)
+            self.assertEqual(hits["counts"]["blocked"], 1)
+            self.assertTrue(any(h["host"] == "google.com" and "SLOT-PROXY" in h["target"] for h in hits["all_hits"]))
+
+            # Disk & safe archive inventory scan
+            arch_dir = os.path.join(tmp, "cleanup-archive-20261216-050000")
+            os.makedirs(arch_dir, exist_ok=True)
+            with open(os.path.join(arch_dir, "sample.bin"), "wb") as f:
+                f.write(b"x" * 2048)
+            disk = slot_account.scan_disk_and_archives([slot], slots_dir=slots_dir, repo_root=tmp)
+            self.assertTrue(disk["ok"])
+            self.assertEqual(len(disk["archives"]), 1)
+
+    def test_v2_subscription_parser_store_latency_and_chain_compose(self):
+        ui = subscription_store.parse_subscription_userinfo("upload=1073741824; download=2147483648; total=10737418240; expire=1800000000")
+        self.assertEqual(ui["used_gb"], 3.0)
+        self.assertEqual(ui["total_gb"], 10.0)
+        self.assertEqual(ui["used_pct"], 30.0)
+        self.assertTrue(len(ui["expire_str"]) == 10)
+
+        sample_yaml = """proxies:
+  - {name: "US-West-01", type: trojan, server: 1.2.3.4, port: 443, password: "p1"}
+  - name: "SG-Node-02"
+    type: vless
+    server: 1.2.3.5
+    port: 8443
+    uuid: "placeholder-not-uuid"
+proxy-groups:
+  - name: AUTO
+    type: select
+"""
+        nodes = subscription_store.parse_clash_proxies_yaml(sample_yaml)
+        self.assertEqual(len(nodes), 2)
+        self.assertEqual(nodes[0]["region_code"], "US")
+        self.assertEqual(nodes[1]["region_code"], "SG")
+
+        chained = subscription_store.compose_chained_mihomo_yaml(nodes[0]["raw_yaml"], nodes[0]["name"], "1.2.3.5:10800:user:pass")
+        _, landing = slot_mihomo.normalize_and_extract_proxy_names(chained)
+        self.assertEqual(landing, ["Residential-Exit"])
+        self.assertIn('dialer-proxy: "US-West-01"', chained)
+
+        # Encrypted SubscriptionStore + HTTP fetch + TCP latency test against local listener
+        tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_srv.bind(("127.0.0.1", 0))
+        tcp_srv.listen(4)
+        tcp_port = tcp_srv.getsockname()[1]
+
+        sub_yaml_bytes = f'proxies:\n  - {{name: "JP-Local", type: trojan, server: 127.0.0.1, port: {tcp_port}, password: "secret-sub-pwd"}}\n'.encode("utf-8")
+
+        class _SubSrv(BaseHTTPRequestHandler):
+            def log_message(self, *a): return
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Subscription-Userinfo", "upload=1073741824; download=1073741824; total=10737418240; expire=1800000000")
+                self.send_header("Content-Length", str(len(sub_yaml_bytes)))
+                self.end_headers()
+                self.wfile.write(sub_yaml_bytes)
+
+        http_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SubSrv)
+        hport = http_srv.server_address[1]
+        threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = subscription_store.SubscriptionStore(os.path.join(tmp, "subscriptions.json"))
+                sub = store.add_subscription(name="TestSub", url=f"http://127.0.0.1:{hport}/sub?token=secret-token-xyz", allow_loopback=True)
+                self.assertEqual(sub["node_count"], 1)
+                self.assertEqual(sub["userinfo"]["used_gb"], 2.0)
+
+                # Verify zero plaintext URL or node password on disk
+                with open(os.path.join(tmp, "subscriptions.json"), "r", encoding="utf-8") as f:
+                    disk_txt = f.read()
+                self.assertNotIn("secret-token-xyz", disk_txt)
+                self.assertNotIn("secret-sub-pwd", disk_txt)
+
+                lat = store.test_subscription_latencies(sub["id"])
+                self.assertTrue(lat["ok"])
+                self.assertGreaterEqual(lat["latencies"]["JP-Local"], 1)
+                self.assertTrue(store.remove(sub["id"]))
+        finally:
+            http_srv.shutdown()
+            http_srv.server_close()
+            tcp_srv.close()
 
     def test_repo_privacy_sanitization(self):
         """Assert ZERO real secrets, private keys, personal paths, or non-allowlisted public IPs exist anywhere in the repo."""
@@ -880,6 +1086,9 @@ rules:
                 for ip in set(ipv4_re.findall(content)):
                     if ip not in allowed_ips:
                         hits.append(f"{rel} contains unexpected IP {ip}")
+                if rel.startswith("ui" + os.sep):
+                    if re.search(r'(?:href|src)\s*=\s*["\']https?://', content, re.IGNORECASE) or "fonts.googleapis.com" in content:
+                        hits.append(f"{rel} contains external CDN reference")
                 if os.path.getsize(full) < 20:
                     hits.append(f"{rel} is unexpectedly empty/truncated ({os.path.getsize(full)}B)")
         self.assertEqual(hits, [], f"Privacy or integrity check failed: {hits}")

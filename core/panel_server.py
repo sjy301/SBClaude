@@ -1,8 +1,9 @@
-"""SBClaude standalone local web protection dashboard & API server (127.0.0.1:18865).
+"""SBClaude v2.0 standalone local web protection workbench & API server (127.0.0.1:18865).
 
 Cross-platform (Windows + macOS), zero external dependencies, single-instance
-app-window launch, 6-dim Fail-Closed control, 11-item periodic deep leak audit,
-environment cleanup & shortcut takeover, paid Claude Code CLI support, and autostart toggle.
+app-window launch, 6-dim Fail-Closed gate, 11-item deep leak audit, live Claude/domain
+route-hit telemetry, local account & quota viewer, encrypted static IP pool & Clash
+subscription relay manager, white-box safe archive cleaner, and offline workbench UI.
 """
 
 from __future__ import annotations
@@ -35,10 +36,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 import env_cleaner
 import platform_util
+import slot_account
 import slot_audit
 import slot_guard
 import slot_mihomo
 import slot_watchdog
+import subscription_store
 import template_downloader
 
 
@@ -46,9 +49,12 @@ class PanelState:
     def __init__(self, slots_json: str, slots_dir: str, port: int):
         self.slots_json = slots_json
         self.slots_dir = slots_dir
-        self.prefs_json = os.path.join(os.path.dirname(os.path.abspath(slots_json)), "app_prefs.json")
+        base_dir = os.path.dirname(os.path.abspath(slots_json))
+        self.prefs_json = os.path.join(base_dir, "app_prefs.json")
         self.port = int(port)
         self.store = config.SlotStore(slots_json)
+        self.ip_pool = config.IpPoolStore(os.path.join(base_dir, "ip_pool.json"))
+        self.sub_store = subscription_store.SubscriptionStore(os.path.join(base_dir, "subscriptions.json"))
         self.lock = threading.Lock()
         self.last_gates: dict[str, dict] = {}
         self.last_audits: dict[str, dict] = {}
@@ -119,6 +125,7 @@ def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, 
     geo = slot_guard.get_cached_geo(slot["expected_exit_ip"])
     tz_cmp = platform_util.compare_os_tz_with_exit_geo(os_tz, geo)
     cnt_48h = slot_guard.get_exit_history_48h_count(sid, state.slots_dir)
+    account_info = slot_account.read_slot_account_info(slot, state.slots_dir)
     with state.lock:
         last_gate = state.last_gates.get(sid)
         last_audit = state.last_audits.get(sid)
@@ -126,11 +133,15 @@ def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, 
         "id": sid,
         "name": slot["name"],
         "mode": slot.get("mode", "mihomo"),
+        "route_style": slot.get("route_style", "self_hosted"),
         "local_port": port,
         "expected_exit_ip": slot["expected_exit_ip"],
         "upstream_display": slot.get("upstream_display", ""),
         "tz": slot.get("tz", "America/Los_Angeles"),
         "lang": slot.get("lang", "en-US"),
+        "account_email": slot.get("account_email", ""),
+        "expire_at": slot.get("expire_at", ""),
+        "account": account_info,
         "is_default": sid == default_slot_id,
         "exe_name": paths["exe_name"],
         "exe_ready": os.path.exists(paths["exe_path"]),
@@ -147,7 +158,7 @@ def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, 
         "cnt_48h": cnt_48h,
         "last_gate": last_gate,
         "last_audit": last_audit,
-        "logs": _read_tail_logs(sid, state.slots_dir, 60),
+        "logs": _read_tail_logs(sid, state.slots_dir, 80),
     }
 
 
@@ -167,7 +178,7 @@ def build_sanitized_diagnostic_report(state: PanelState, slot_id: str = "") -> s
     slots = ov.get("slots") or []
     slot = next((s for s in slots if s["id"] == slot_id), slots[0] if slots else None)
     lines = [
-        "### SBClaude 脱敏诊断报告（已自动打码全部公网 IP，不含任何代理密码）",
+        "### SBClaude v2.0 脱敏诊断报告（已自动打码全部公网 IP，不含任何代理密码或账号邮箱）",
         f"- **OS / Platform**: `{ov['platform']}` (`{sys.platform}`)",
         f"- **Python**: `{sys.version.split()[0]}`",
         f"- **Mihomo 就绪**: `{ov['mihomo_ready']}` | **严格模式**: `{ov['strict_mode']}` | **开机自启**: `{ov['autostart_enabled']}`",
@@ -178,7 +189,7 @@ def build_sanitized_diagnostic_report(state: PanelState, slot_id: str = "") -> s
         lines.extend([
             "",
             f"#### 槽位 `{slot['id']}` 状态",
-            f"- **模式/端口**: `{slot['mode']}` / `127.0.0.1:{slot['local_port']}` | **运行中**: `{slot['runtime']['any_running']}` | **拉闸**: `{slot['lock_state']['locked']}`",
+            f"- **模式/线路/端口**: `{slot['mode']}` (`{slot.get('route_style', '')}`) / `127.0.0.1:{slot['local_port']}` | **运行中**: `{slot['runtime']['any_running']}` | **拉闸**: `{slot['lock_state']['locked']}`",
             f"- **防火墙**: `{slot['firewall']['summary']}` ({slot['firewall']['covered']}/{slot['firewall']['total']})",
             f"- **时区比对**: `{slot['tz_check'].get('summary', '')}`",
         ])
@@ -216,9 +227,11 @@ def build_overview(state: PanelState) -> dict:
 
     return {
         "ok": True,
+        "version": "2.0.0",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
         "repo_root": config.REPO_ROOT,
         "panel_url": f"http://{config.PANEL_HOST}:{state.port}/",
+        "host_route_ip": platform_util.get_local_route_ip(),
         "autostart_enabled": platform_util.get_autostart_enabled(),
         "strict_mode": state.is_strict_mode(),
         "default_slot_id": default_id,
@@ -227,6 +240,8 @@ def build_overview(state: PanelState) -> dict:
         "chromium_ready": bool(platform_util.find_chromium_browser_exe()),
         "original_os_tz": str(config.load_prefs(state.prefs_json).get("original_os_tz") or ""),
         "mihomo_ready": os.path.isfile(slot_mihomo.CG_MIHOMO_EXE) or bool(slot_mihomo.find_source_mihomo()),
+        "ip_pool_count": len(state.ip_pool.list_items()),
+        "sub_count": len(state.sub_store.list_subs()),
         "template": template_downloader.get_template_info(),
         "cli_template": template_downloader.get_cli_template_info(),
         "download_state": dl_st,
@@ -237,7 +252,51 @@ def build_overview(state: PanelState) -> dict:
     }
 
 
-def _apply_slot_firewall(slot: dict, slots_dir: str) -> dict:
+def build_routes_overview(state: PanelState) -> dict:
+    slots = state.store.list_slots()
+    bound = []
+    for s in slots:
+        sid = s["id"]
+        port = int(s["local_port"])
+        bound.append({
+            "slot_id": sid,
+            "slot_name": s["name"],
+            "expected_exit_ip": s["expected_exit_ip"],
+            "local_port": port,
+            "mode": s.get("mode", "mihomo"),
+            "route_style": s.get("route_style", "self_hosted"),
+            "upstream_display": s.get("upstream_display", ""),
+            "expire_at": s.get("expire_at", ""),
+            "tz": s.get("tz", "America/Los_Angeles"),
+            "geo": slot_guard.get_cached_geo(s["expected_exit_ip"]),
+            "port_alive": slot_guard.is_local_port_open(port, timeout=0.3),
+            "running": slot_watchdog.is_slot_running(sid, state.slots_dir)["any_running"],
+        })
+
+    standby = []
+    for it in state.ip_pool.list_items():
+        standby.append({
+            "id": it["id"],
+            "label": it["label"],
+            "mode": it.get("mode", "mihomo"),
+            "route_style": it.get("route_style", "self_hosted"),
+            "expected_exit_ip": it["expected_exit_ip"],
+            "upstream_display": it.get("upstream_display", ""),
+            "expire_at": it.get("expire_at", ""),
+            "tz": it.get("tz", "America/Los_Angeles"),
+            "geo": slot_guard.get_cached_geo(it["expected_exit_ip"]),
+        })
+
+    return {
+        "ok": True,
+        "bound": bound,
+        "standby": standby,
+        "mihomo_ready": os.path.isfile(slot_mihomo.CG_MIHOMO_EXE) or bool(slot_mihomo.find_source_mihomo()),
+        "next_free_port": state.store.next_free_port(),
+    }
+
+
+def _apply_slot_firewall(slot: dict, slots_dir: str, *, remove_only: bool = False) -> dict:
     sid = slot["id"]
     port = int(slot["local_port"])
     slot_watchdog.stop_slot_processes(sid, slots_dir)
@@ -246,21 +305,24 @@ def _apply_slot_firewall(slot: dict, slots_dir: str) -> dict:
         ps_script = config.WIN_FW_SCRIPT
         if not os.path.isfile(ps_script):
             raise FileNotFoundError(f"防火墙脚本缺失: {ps_script}")
-        arg_list = f'-NoProfile -ExecutionPolicy Bypass -File "{ps_script}" -SlotId "{sid}" -AllowedPort {port} -SlotsDir "{slots_dir}"'
+        extra = " -RemoveOnly" if remove_only else ""
+        arg_list = f'-NoProfile -ExecutionPolicy Bypass -File "{ps_script}" -SlotId "{sid}" -AllowedPort {port} -SlotsDir "{slots_dir}"{extra}'
         safe_args = arg_list.replace("'", "''")
         ps_elev = f"$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '{safe_args}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
         res = platform_util.run_quiet(["powershell.exe", "-NoProfile", "-Command", ps_elev], timeout=60)
         fw = slot_guard.check_slot_firewall(sid, port, slots_dir)
-        slot_guard.append_slot_log(sid, f"[Firewall] UAC 施加死锁结束 rc={res.returncode} | {fw['summary']}", "OK" if fw["ok"] else "WARN", slots_dir)
-        if not fw["ok"]:
+        action_txt = "移除死锁" if remove_only else "施加死锁"
+        slot_guard.append_slot_log(sid, f"[Firewall] UAC {action_txt}结束 rc={res.returncode} | {fw['summary']}", "OK" if (remove_only or fw["ok"]) else "WARN", slots_dir)
+        if not remove_only and not fw["ok"]:
             raise RuntimeError(f"防火墙校验未全部通过（请确认已允许管理员 UAC 弹窗）: {fw['summary']}")
-        return {"ok": True, "firewall": fw}
+        return {"ok": True, "firewall": fw, "removed": remove_only}
 
-    cmd = f'sudo bash "{config.MAC_PF_SCRIPT}" "{sid}" {port}'
+    cmd = f'sudo bash "{config.MAC_PF_SCRIPT}" "{sid}" {port}' + (" --remove" if remove_only else "")
     return {
         "ok": True,
         "manual_cmd": cmd,
-        "message": f"macOS 进程代理已强锁；如需额外启用系统级 PF 锚点，请在终端运行：\n{cmd}",
+        "removed": remove_only,
+        "message": f"请在 macOS 终端运行以下命令{'移除' if remove_only else '启用'}系统级 PF 锚点：\n{cmd}",
         "firewall": slot_guard.check_slot_firewall(sid, port, slots_dir),
     }
 
@@ -274,13 +336,13 @@ def _start_slot_desktop(state: PanelState, slot: dict) -> dict:
 
     paths = config.slot_paths(sid, state.slots_dir)
     if not os.path.exists(paths["exe_path"]):
-        raise RuntimeError("请先在上方点击「⬇️ 下载官方桌面模板」，再同步并启动本槽位")
+        raise RuntimeError("请先在概览台下载「官方桌面模板」，再同步并启动本槽位")
     fw = slot_guard.check_slot_firewall(sid, int(slot["local_port"]), state.slots_dir)
     if not fw["ok"]:
-        raise RuntimeError(f"Fail-Closed 拦截：请先点击「🧱 施加防火墙死锁」（{fw['summary']}）")
+        raise RuntimeError(f"Fail-Closed 拦截：请先施加防火墙死锁（{fw['summary']}）")
     lk = slot_guard.get_lock_state(sid, state.slots_dir)
     if lk["locked"]:
-        raise RuntimeError(f"Fail-Closed 拦截：槽位已拉闸锁定（{lk['reason']}），请先点击「复检并解锁」")
+        raise RuntimeError(f"Fail-Closed 拦截：槽位已拉闸锁定（{lk['reason']}），请先复检解锁")
 
     runner = platform_util.get_pythonw_exe()
     wd_script = os.path.join(config.CORE_DIR, "slot_watchdog.py")
@@ -369,6 +431,53 @@ def _resolve_proxy_source(state: PanelState, payload: dict) -> tuple[str, str, i
     raise ValueError("请先新建并保存至少一个代理槽位，才能通过独立住宅代理安全下载官方模板")
 
 
+def _resolve_upstream_from_body(state: PanelState, body: dict) -> tuple[str, str, str, str]:
+    """Resolve (mode, upstream_raw, route_style, expire_at) from pool_id, sub relay chain, or direct input."""
+    pool_id = str(body.get("pool_id") or "").strip()
+    if pool_id:
+        item = state.ip_pool.get(pool_id)
+        if not item:
+            raise ValueError(f"未找到备用静态住宅 IP: {pool_id}")
+        raw = state.ip_pool.decrypt_upstream_raw(item)
+        return (
+            str(item.get("mode") or "mihomo"),
+            raw,
+            str(item.get("route_style") or "self_hosted"),
+            str(body.get("expire_at") or item.get("expire_at") or ""),
+        )
+
+    sub_id = str(body.get("sub_id") or "").strip()
+    relay_name = str(body.get("relay_name") or "").strip()
+    residential_raw = str(body.get("residential_raw") or "").strip()
+    if sub_id and relay_name:
+        relay_yaml = state.sub_store.get_node_raw_yaml(sub_id, relay_name)
+        combined_yaml = subscription_store.compose_chained_mihomo_yaml(relay_yaml, relay_name, residential_raw)
+        return "mihomo", combined_yaml, "chain_relay", str(body.get("expire_at") or "")
+
+    mode = str(body.get("mode") or "mihomo").strip().lower()
+    route_style = str(body.get("route_style") or ("self_hosted" if mode == "mihomo" else mode)).strip().lower()
+    return mode, str(body.get("upstream_raw") or ""), route_style, str(body.get("expire_at") or "")
+
+
+def _is_path_within(candidate: str, allowed_root: str) -> bool:
+    try:
+        c = os.path.normcase(os.path.realpath(candidate))
+        r = os.path.normcase(os.path.realpath(allowed_root))
+        return c == r or c.startswith(r + os.sep)
+    except OSError:
+        return False
+
+
+def _read_ui_asset(filename: str) -> bytes | None:
+    if filename not in ("index.html", "app.css", "app.js"):
+        return None
+    full = os.path.join(config.UI_DIR, filename)
+    if not os.path.isfile(full):
+        return None
+    with open(full, "rb") as f:
+        return f.read()
+
+
 def make_handler(state: PanelState):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
@@ -390,10 +499,12 @@ def make_handler(state: PanelState):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_bytes(self, code: int, body: bytes, content_type: str) -> None:
+        def _send_bytes(self, code: int, body: bytes, content_type: str, *, no_store: bool = False) -> None:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            if no_store:
+                self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
 
@@ -401,7 +512,7 @@ def make_handler(state: PanelState):
             length = int(self.headers.get("Content-Length") or "0")
             if length <= 0:
                 return {}
-            if length > 262144:
+            if length > 524288:
                 raise ValueError("请求体过大")
             raw = self.rfile.read(length)
             data = json.loads(raw.decode("utf-8"))
@@ -413,7 +524,25 @@ def make_handler(state: PanelState):
             qs = urllib.parse.parse_qs(parsed.query)
             try:
                 if path == "/":
-                    self._send_bytes(200, DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                    html = _read_ui_asset("index.html")
+                    if html is None:
+                        self.send_error(500, "UI index.html missing")
+                        return
+                    self._send_bytes(200, html, "text/html; charset=utf-8", no_store=True)
+                    return
+                if path == "/ui/app.css":
+                    css = _read_ui_asset("app.css")
+                    if css is None:
+                        self.send_error(404)
+                        return
+                    self._send_bytes(200, css, "text/css; charset=utf-8", no_store=True)
+                    return
+                if path == "/ui/app.js":
+                    js = _read_ui_asset("app.js")
+                    if js is None:
+                        self.send_error(404)
+                        return
+                    self._send_bytes(200, js, "application/javascript; charset=utf-8", no_store=True)
                     return
                 if path == "/favicon.ico":
                     ico = os.path.join(config.ASSETS_DIR, "claudeguard.ico")
@@ -432,7 +561,7 @@ def make_handler(state: PanelState):
                     self.send_error(404)
                     return
                 if path == "/api/health":
-                    self._send_json(200, {"ok": True, "app": "SBClaude", "pid": os.getpid(), "port": state.port})
+                    self._send_json(200, {"ok": True, "app": "SBClaude", "version": "2.0.0", "pid": os.getpid(), "port": state.port})
                     return
                 if path == "/api/diagnostic/export":
                     sid = (qs.get("slot_id") or [""])[0]
@@ -459,6 +588,35 @@ def make_handler(state: PanelState):
                         self._send_json(404, {"ok": False, "error": "未找到槽位"})
                         return
                     self._send_json(200, slot_audit.query_slot_live_connections(sid, int(slot["local_port"]), state.slots_dir))
+                    return
+                if path == "/api/slot/route_hits":
+                    sid = (qs.get("slot_id") or [""])[0]
+                    slot = state.store.get(sid) if sid else state.store.get_default_slot(prefs_path=state.prefs_json)
+                    if not slot:
+                        self._send_json(200, {"ok": True, "slot_id": "", "all_hits": [], "claude_hits": [], "blocked_hits": [], "counts": {"total": 0, "claude": 0, "blocked": 0, "active_conns": 0}})
+                        return
+                    self._send_json(200, slot_account.get_slot_route_hits(slot, state.slots_dir))
+                    return
+                if path == "/api/disk/overview":
+                    self._send_json(200, slot_account.scan_disk_and_archives(state.store.list_slots(), state.slots_dir, config.REPO_ROOT))
+                    return
+                if path == "/api/routes/overview":
+                    self._send_json(200, build_routes_overview(state))
+                    return
+                if path == "/api/routes/clash_template":
+                    fn = (qs.get("file") or ["Script.js"])[0]
+                    if fn not in ("Script.js", "Merge.yaml"):
+                        self._send_json(400, {"ok": False, "error": "仅支持查看 Script.js 或 Merge.yaml"})
+                        return
+                    fp = os.path.join(config.REPO_ROOT, "examples", "clash-verge", fn)
+                    if not os.path.isfile(fp):
+                        self._send_json(404, {"ok": False, "error": f"未找到规则模板: {fn}"})
+                        return
+                    with open(fp, "r", encoding="utf-8") as f:
+                        self._send_json(200, {"ok": True, "filename": fn, "content": f.read()})
+                    return
+                if path == "/api/subs/list":
+                    self._send_json(200, {"ok": True, "subscriptions": state.sub_store.list_subs()})
                     return
                 if path == "/api/env/scan":
                     sid = (qs.get("slot_id") or [""])[0]
@@ -564,11 +722,11 @@ def make_handler(state: PanelState):
                     return
 
                 if path == "/api/slot/detect_ip":
-                    mode = str(body.get("mode") or "mihomo").strip().lower()
+                    mode, up_raw, _, _ = _resolve_upstream_from_body(state, body)
                     if mode == "mihomo":
-                        res = slot_guard.detect_mihomo_exit_ip(str(body.get("upstream_raw") or ""))
+                        res = slot_guard.detect_mihomo_exit_ip(up_raw)
                     elif mode == "bridge":
-                        res = slot_guard.detect_upstream_exit_ip(str(body.get("upstream_raw") or ""))
+                        res = slot_guard.detect_upstream_exit_ip(up_raw)
                     elif mode == "external":
                         p = config.validate_local_port(int(body.get("local_port") or 0))
                         res = slot_guard.probe_exit_ip_via_local_port(p)
@@ -585,23 +743,29 @@ def make_handler(state: PanelState):
                     had_slots = len(state.store.list_slots()) > 0
                     req_sid = config.validate_slot_id(str(body.get("id") or ""))
                     prev_slot = state.store.get(req_sid)
+                    mode, up_raw, route_style, exp_at = _resolve_upstream_from_body(state, body)
                     if prev_slot and slot_watchdog.is_slot_running(req_sid, state.slots_dir)["any_running"]:
                         req_port = int(body.get("local_port") or prev_slot["local_port"])
-                        req_mode = str(body.get("mode") or prev_slot["mode"]).strip().lower()
-                        if req_port != int(prev_slot["local_port"]) or req_mode != str(prev_slot["mode"]).lower():
-                            raise RuntimeError("槽位正在运行中，请先点击「停止本槽位」后再修改代理模式或端口")
+                        if req_port != int(prev_slot["local_port"]) or mode != str(prev_slot["mode"]).lower():
+                            raise RuntimeError("槽位正在运行中，请先停止该槽位后再修改代理模式或端口")
                     rec = state.store.upsert(
-                        slot_id=str(body.get("id") or ""),
+                        slot_id=req_sid,
                         name=str(body.get("name") or ""),
-                        mode=str(body.get("mode") or "mihomo"),
+                        mode=mode,
                         local_port=int(body.get("local_port") or state.store.next_free_port()),
                         expected_exit_ip=str(body.get("expected_exit_ip") or ""),
-                        upstream_raw=str(body.get("upstream_raw") or ""),
+                        upstream_raw=up_raw,
                         tz=str(body.get("tz") or "America/Los_Angeles"),
                         lang=str(body.get("lang") or "en-US"),
                         keep_existing_secret=bool(body.get("keep_existing_secret")),
+                        account_email=str(body.get("account_email") or ""),
+                        expire_at=exp_at,
+                        route_style=route_style,
                     )
                     slot_guard.provision_slot_files(rec, slots_dir=state.slots_dir)
+                    pool_id = str(body.get("pool_id") or "").strip()
+                    if pool_id and body.get("consume_pool", True):
+                        state.ip_pool.remove(pool_id)
                     if not had_slots:
                         config.save_prefs({"default_slot_id": rec["id"]}, path=state.prefs_json)
                     state.invalidate_fw_cache(rec["id"])
@@ -616,13 +780,50 @@ def make_handler(state: PanelState):
                     self._send_json(200, {"ok": True, "default_slot_id": sid})
                     return
 
+                if path == "/api/slot/refresh_quota":
+                    slot = state.store.get(str(body.get("slot_id") or ""))
+                    if not slot:
+                        raise ValueError("未找到槽位")
+                    self._send_json(200, slot_account.refresh_slot_quota_live(slot, state.slots_dir))
+                    return
+
+                if path == "/api/slot/open_folder":
+                    archive_path = str(body.get("archive_path") or "").strip()
+                    if archive_path:
+                        if not (
+                            _is_path_within(archive_path, config.REPO_ROOT)
+                            or _is_path_within(archive_path, state.slots_dir)
+                        ):
+                            raise ValueError("禁止打开 SBClaude 目录范围之外的任意路径")
+                        platform_util.open_folder_in_file_manager(archive_path)
+                        self._send_json(200, {"ok": True, "path": os.path.abspath(archive_path)})
+                        return
+
+                    sid = config.validate_slot_id(str(body.get("slot_id") or ""))
+                    paths = config.slot_paths(sid, state.slots_dir)
+                    subdir = str(body.get("subdir") or "").strip()
+                    sub_map = {
+                        "": paths["root"],
+                        "desktop": paths["desktop_dir"],
+                        "desktop-data": paths["user_data_dir"],
+                        "browser-data": paths["browser_data_dir"],
+                        "profile": paths["profile_dir"],
+                        "bin": paths["bin_dir"],
+                    }
+                    if subdir not in sub_map:
+                        raise ValueError("不支持的子目录名称")
+                    target_dir = sub_map[subdir]
+                    os.makedirs(target_dir, exist_ok=True)
+                    platform_util.open_folder_in_file_manager(target_dir)
+                    self._send_json(200, {"ok": True, "path": target_dir})
+                    return
+
                 if path == "/api/slot/check":
                     sid = str(body.get("slot_id") or "")
                     slot = state.store.get(sid)
                     if not slot:
                         raise ValueError("未找到槽位")
                     all_slots = state.store.list_slots()
-                    # Spin up ephemeral proxy if slot isn't currently listening so check can measure real exit IP
                     temp_mh = temp_br = temp_th = None
                     port = int(slot["local_port"])
                     if not slot_guard.is_local_port_open(port, timeout=0.35) and slot.get("mode") in ("mihomo", "bridge"):
@@ -687,7 +888,16 @@ def make_handler(state: PanelState):
                     slot = state.store.get(str(body.get("slot_id") or ""))
                     if not slot:
                         raise ValueError("未找到槽位")
-                    res = _apply_slot_firewall(slot, state.slots_dir)
+                    res = _apply_slot_firewall(slot, state.slots_dir, remove_only=False)
+                    state.invalidate_fw_cache(slot["id"])
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/slot/firewall_remove":
+                    slot = state.store.get(str(body.get("slot_id") or ""))
+                    if not slot:
+                        raise ValueError("未找到槽位")
+                    res = _apply_slot_firewall(slot, state.slots_dir, remove_only=True)
                     state.invalidate_fw_cache(slot["id"])
                     self._send_json(200, res)
                     return
@@ -705,29 +915,6 @@ def make_handler(state: PanelState):
                         raise ValueError("未找到槽位")
                     url = str(body.get("url") or "https://claude.ai").strip() or "https://claude.ai"
                     res = slot_watchdog.launch_slot_isolated_browser(slot, url=url, slots_json=state.slots_json, slots_dir=state.slots_dir)
-                    self._send_json(200, res)
-                    return
-
-                if path == "/api/env/sync_tz":
-                    target_tz = str(body.get("target_tz") or "").strip()
-                    platform_util.resolve_target_os_tz(target_tz)
-                    cur_prefs = config.load_prefs(state.prefs_json)
-                    cur_os = platform_util.get_os_timezone_and_region()
-                    res = platform_util.apply_os_timezone(target_tz)
-                    if not cur_prefs.get("original_os_tz") and cur_os.get("tz"):
-                        config.save_prefs({"original_os_tz": cur_os["tz"]}, path=state.prefs_json)
-                    with state.lock:
-                        state.env_cache = (0.0, {})
-                    self._send_json(200, res)
-                    return
-
-                if path == "/api/env/restore_tz":
-                    orig = str(config.load_prefs(state.prefs_json).get("original_os_tz") or "").strip()
-                    if not orig:
-                        raise ValueError("未找到已备份的原系统时区记录")
-                    res = platform_util.apply_os_timezone(orig)
-                    with state.lock:
-                        state.env_cache = (0.0, {})
                     self._send_json(200, res)
                     return
 
@@ -769,6 +956,115 @@ def make_handler(state: PanelState):
                         slot_guard.set_lock_state(s["id"], True, "用户触发紧急拉闸", slots_dir=state.slots_dir)
                         killed_slots.append(s["id"])
                     self._send_json(200, {"ok": True, "locked_slots": killed_slots})
+                    return
+
+                if path == "/api/routes/save":
+                    mode, up_raw, route_style, exp_at = _resolve_upstream_from_body(state, body)
+                    rec = state.ip_pool.upsert(
+                        item_id=str(body.get("id") or ""),
+                        label=str(body.get("label") or ""),
+                        mode=mode,
+                        expected_exit_ip=str(body.get("expected_exit_ip") or ""),
+                        upstream_raw=up_raw,
+                        expire_at=exp_at,
+                        route_style=route_style,
+                        tz=str(body.get("tz") or "America/Los_Angeles"),
+                        keep_existing_secret=bool(body.get("keep_existing_secret")),
+                    )
+                    pub = {k: v for k, v in rec.items() if k != "upstream_enc"}
+                    self._send_json(200, {"ok": True, "item": pub})
+                    return
+
+                if path == "/api/routes/probe":
+                    pool_id = str(body.get("pool_id") or "").strip()
+                    slot_id = str(body.get("slot_id") or "").strip()
+                    if pool_id:
+                        it = state.ip_pool.get(pool_id)
+                        if not it:
+                            raise ValueError("未找到该备用住宅 IP")
+                        raw = state.ip_pool.decrypt_upstream_raw(it)
+                        res = slot_guard.detect_mihomo_exit_ip(raw) if it.get("mode") == "mihomo" else slot_guard.detect_upstream_exit_ip(raw)
+                        self._send_json(200, {"ok": bool(res.get("ok")), "pool_id": pool_id, "matched": res.get("ip") == it["expected_exit_ip"], **res})
+                        return
+                    if slot_id:
+                        slot = state.store.get(slot_id)
+                        if not slot:
+                            raise ValueError("未找到槽位")
+                        port = int(slot["local_port"])
+                        if slot_guard.is_local_port_open(port, timeout=0.4):
+                            res = slot_guard.probe_exit_ip_via_local_port(port)
+                            if res.get("ok") and res.get("ip"):
+                                res["geo"] = slot_guard.fetch_exit_ip_geo(port, res["ip"])
+                        else:
+                            mode, raw, _ = _resolve_proxy_source(state, {"slot_id": slot_id})
+                            if mode == "external":
+                                raise RuntimeError(f"外部端口 127.0.0.1:{port} 未监听")
+                            res = slot_guard.detect_mihomo_exit_ip(raw) if mode == "mihomo" else slot_guard.detect_upstream_exit_ip(raw)
+                        self._send_json(200, {"ok": bool(res.get("ok")), "slot_id": slot_id, "matched": res.get("ip") == slot["expected_exit_ip"], **res})
+                        return
+                    raise ValueError("请指定 pool_id 或 slot_id")
+
+                if path == "/api/routes/remove":
+                    iid = str(body.get("id") or "").strip()
+                    ok = state.ip_pool.remove(iid)
+                    self._send_json(200, {"ok": ok, "message": "已移出备用静态住宅 IP 池" if ok else "未找到该备用项"})
+                    return
+
+                if path == "/api/subs/add":
+                    sub = state.sub_store.add_subscription(
+                        name=str(body.get("name") or ""),
+                        url=str(body.get("url") or ""),
+                        raw_yaml=str(body.get("raw_yaml") or ""),
+                    )
+                    self._send_json(200, {"ok": True, "subscription": sub})
+                    return
+
+                if path == "/api/subs/refresh":
+                    sub = state.sub_store.refresh_subscription(str(body.get("sub_id") or ""))
+                    self._send_json(200, {"ok": True, "subscription": sub})
+                    return
+
+                if path == "/api/subs/test_latency":
+                    res = state.sub_store.test_subscription_latencies(str(body.get("sub_id") or ""))
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/subs/set_active":
+                    ok = state.sub_store.set_active(str(body.get("sub_id") or ""))
+                    self._send_json(200, {"ok": ok})
+                    return
+
+                if path == "/api/subs/remove":
+                    ok = state.sub_store.remove(str(body.get("sub_id") or ""))
+                    self._send_json(200, {"ok": ok})
+                    return
+
+                if path == "/api/env/sync_tz":
+                    target_tz = str(body.get("target_tz") or "").strip()
+                    platform_util.resolve_target_os_tz(target_tz)
+                    cur_prefs = config.load_prefs(state.prefs_json)
+                    cur_os = platform_util.get_os_timezone_and_region()
+                    res = platform_util.apply_os_timezone(target_tz)
+                    if not cur_prefs.get("original_os_tz") and cur_os.get("tz"):
+                        config.save_prefs({"original_os_tz": cur_os["tz"]}, path=state.prefs_json)
+                    with state.lock:
+                        state.env_cache = (0.0, {})
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/env/restore_tz":
+                    orig = str(config.load_prefs(state.prefs_json).get("original_os_tz") or "").strip()
+                    if not orig:
+                        raise ValueError("未找到已备份的原系统时区记录")
+                    res = platform_util.apply_os_timezone(orig)
+                    with state.lock:
+                        state.env_cache = (0.0, {})
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/env/flush_dns":
+                    res = platform_util.flush_dns_cache()
+                    self._send_json(200, res)
                     return
 
                 if path == "/api/template/download":
@@ -856,7 +1152,6 @@ def make_handler(state: PanelState):
                     req_paths = body.get("paths") or []
                     if not isinstance(req_paths, list):
                         raise ValueError("paths 参数无效")
-                    # Strict allowlist: only permit archiving paths reported by scan_legacy_residue or unshielded global claude bins
                     scan = env_cleaner.scan_legacy_residue(check_system=False)
                     allowed = {os.path.normcase(os.path.abspath(it["path"])) for it in scan["items"]} | {
                         os.path.normcase(os.path.abspath(p)) for p in env_cleaner._find_unshielded_global_claude_bins()
@@ -903,734 +1198,8 @@ def make_handler(state: PanelState):
     return Handler
 
 
-DASHBOARD_HTML = r"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>SBClaude · Claude 本地安全网络保护台</title>
-<link rel="icon" href="/favicon.ico" />
-<style>
-  :root {
-    --bg: #faf8f5; --surface: #ffffff; --surface-soft: #f4efe8; --border: #e7dfd4;
-    --text: #1c1a17; --muted: #6e665c; --brand: #c96442; --brand-dark: #a94f31;
-    --ok: #1f8a5b; --ok-bg: #e7f6ee; --warn: #b4690e; --warn-bg: #fef4e4;
-    --err: #c9372c; --err-bg: #fdecec; --console: #1a1815;
-    --radius: 14px; --shadow: 0 2px 10px rgba(28,26,23,.05);
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
-  .topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 20px; background: rgba(250,248,245,.94); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
-  .brand img { width: 30px; height: 30px; border-radius: 8px; }
-  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--surface-soft); border: 1px solid var(--border); }
-  .pill.ok { background: var(--ok-bg); color: var(--ok); border-color: #bfe6d2; }
-  .pill.warn { background: var(--warn-bg); color: var(--warn); border-color: #f4d6a5; }
-  .pill.err { background: var(--err-bg); color: var(--err); border-color: #f6c2be; }
-  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  button { cursor: pointer; font: inherit; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--text); padding: 7px 12px; font-size: 13px; font-weight: 600; transition: .15s; }
-  button:hover { background: var(--surface-soft); }
-  button.primary { background: var(--brand); color: #fff; border-color: var(--brand); }
-  button.primary:hover { background: var(--brand-dark); }
-  button.danger { background: var(--err); color: #fff; border-color: var(--err); }
-  button.danger:hover { opacity: .9; }
-  button.ok-btn { background: var(--ok); color: #fff; border-color: var(--ok); }
-  button:disabled { opacity: .55; cursor: not-allowed; }
-  .wrap { max-width: 1120px; margin: 16px auto 40px; padding: 0 18px; }
-  .tabs { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
-  .tab { display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); font-size: 13px; font-weight: 600; cursor: pointer; }
-  .tab.active { background: var(--text); color: #fff; border-color: var(--text); }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: #9b9387; }
-  .dot.on { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
-  .dot.lock { background: var(--err); }
-  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px; box-shadow: var(--shadow); margin-bottom: 14px; }
-  .hero { display: grid; grid-template-columns: 160px 1fr; gap: 20px; align-items: center; }
-  .orb-wrap { display: flex; flex-direction: column; align-items: center; gap: 8px; }
-  .orb { width: 112px; height: 112px; border-radius: 50%; display: flex; flex-direction: column; align-items: center; justify-content: center; font-weight: 800; font-size: 14px; color: #fff; background: radial-gradient(circle at 32% 30%, #e18867, var(--brand)); box-shadow: 0 10px 28px rgba(201,100,66,.28); text-align: center; }
-  .orb.safe { background: radial-gradient(circle at 32% 30%, #34b57b, var(--ok)); box-shadow: 0 10px 28px rgba(31,138,91,.30); }
-  .orb.locked { background: radial-gradient(circle at 32% 30%, #e05247, var(--err)); box-shadow: 0 10px 28px rgba(201,55,44,.32); }
-  .hero-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
-  .hero-title h2 { margin: 0; font-size: 20px; }
-  .route-chip { font-family: Consolas, Menlo, monospace; font-size: 12px; background: var(--surface-soft); padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); display: inline-block; margin-bottom: 10px; }
-  .banner { padding: 10px 12px; border-radius: 10px; font-size: 13px; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-  .banner.err { background: var(--err-bg); color: var(--err); border: 1px solid #f6c2be; }
-  .banner.warn { background: var(--warn-bg); color: var(--warn); border: 1px solid #f4d6a5; }
-  .banner.ok { background: var(--ok-bg); color: var(--ok); border: 1px solid #bfe6d2; }
-  .cwd-bar { display: flex; gap: 8px; align-items: center; margin: 10px 0; }
-  .cwd-bar input { flex: 1; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); font-family: Consolas, Menlo, monospace; font-size: 12px; }
-  .actions-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-top: 10px; }
-  .dims-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
-  .dim-card { border: 1px solid var(--border); border-radius: 10px; padding: 10px; background: var(--surface-soft); cursor: pointer; }
-  .dim-card.ok { background: var(--ok-bg); border-color: #bfe6d2; }
-  .dim-card.warn { background: var(--warn-bg); border-color: #f4d6a5; }
-  .dim-card.err { background: var(--err-bg); border-color: #f6c2be; }
-  .dim-card .t { font-size: 11px; font-weight: 700; color: var(--muted); margin-bottom: 4px; }
-  .dim-card .v { font-size: 12px; font-weight: 700; word-break: break-word; }
-  .dim-detail { margin-top: 8px; font-size: 12px; color: var(--muted); padding: 8px 10px; background: var(--surface-soft); border-radius: 8px; font-family: Consolas, Menlo, monospace; }
-  .tpl-bar { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  .tpl-box { border: 1px solid var(--border); border-radius: 10px; padding: 12px; background: var(--surface-soft); }
-  .prog { height: 6px; border-radius: 99px; background: #e5ddd2; overflow: hidden; margin-top: 6px; }
-  .prog > div { height: 100%; background: var(--brand); transition: width .25s; }
-  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  .console { background: var(--console); color: #e9e3d8; border-radius: 10px; padding: 12px; font-family: Consolas, Menlo, monospace; font-size: 12px; height: 220px; overflow-y: auto; line-height: 1.5; }
-  .log-OK { color: #5ad496; } .log-WARN { color: #f6c453; } .log-ERROR { color: #ff7b72; }
-  .conn-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
-  .conn-tbl th, .conn-tbl td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); font-family: Consolas, Menlo, monospace; }
-  .audit-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 8px; margin-top: 10px; }
-  .audit-item { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); font-size: 12px; }
-  .audit-item.ok { background: var(--ok-bg); border-color: #bfe6d2; }
-  .audit-item.err { background: var(--err-bg); border-color: #f6c2be; }
-  .modal-bg { position: fixed; inset: 0; background: rgba(20,18,15,.52); display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
-  .modal-bg.open { display: flex; }
-  .modal { background: var(--surface); border-radius: 16px; max-width: 640px; width: 100%; max-height: 88vh; overflow-y: auto; padding: 20px; box-shadow: 0 18px 50px rgba(0,0,0,.25); }
-  .field { margin-bottom: 12px; }
-  .field label { display: block; font-size: 12px; font-weight: 700; margin-bottom: 4px; color: var(--muted); }
-  .field input, .field select, .field textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font: inherit; font-size: 13px; }
-  .field textarea { min-height: 92px; font-family: Consolas, Menlo, monospace; font-size: 12px; }
-  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .empty { text-align: center; padding: 44px 20px; }
-  .toast { position: fixed; right: 20px; bottom: 20px; background: var(--text); color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 13px; display: none; z-index: 80; max-width: 420px; }
-  @media (max-width: 860px) { .hero, .tpl-bar, .split { grid-template-columns: 1fr; } .dims-grid { grid-template-columns: repeat(2, 1fr); } }
-</style>
-</head>
-<body>
-<div class="topbar">
-  <div class="brand">
-    <img src="/assets/claudeguard.png" alt="SBClaude" />
-    <span>SBClaude 网络保护台</span>
-    <span id="osPill" class="pill">检测中...</span>
-    <span id="envPill" class="pill" style="cursor:pointer" onclick="openEnvModal()">环境检查中...</span>
-  </div>
-  <div class="top-actions">
-    <button id="autostartBtn" onclick="toggleAutostart()">开机自启: 检测中</button>
-    <button id="strictBtn" onclick="toggleStrictMode()" title="开启后，系统时区不匹配或存在旧 Claude 残留/裸奔快捷方式也将硬拦截启动">🔓 严格模式: 关</button>
-    <button onclick="openEnvModal()">🧹 环境清理与快捷方式</button>
-    <button onclick="runDeepAudit()">🩺 11项深度体检</button>
-    <button id="safeUpgBtn" onclick="runSafeUpgrade()">⬆️ 安全升级</button>
-    <button onclick="copyDiagnosticReport()" title="生成不含密码且已打码公网 IP 的诊断摘要，方便排错或提 GitHub Issue">📋 复制诊断</button>
-    <button class="danger" onclick="emergencyKillAll()">🔒 紧急拉闸</button>
-    <button class="primary" onclick="openSlotModal(null)">➕ 新建账号槽位</button>
-  </div>
-</div>
-
-<div class="wrap">
-  <div id="upgradeBanner"></div>
-  <div id="slotTabs" class="tabs"></div>
-  <div id="mainArea"></div>
-</div>
-
-<!-- Slot Create/Edit Modal -->
-<div id="slotModal" class="modal-bg">
-  <div class="modal">
-    <h3 id="slotModalTitle" style="margin-top:0">新建隔离账号槽位</h3>
-    <div class="row2">
-      <div class="field"><label>槽位 ID（英文/数字，如 slot-1）</label><input id="fId" placeholder="slot-1" /></div>
-      <div class="field"><label>账号显示名（如 主力 Pro / 副号 2）</label><input id="fName" placeholder="主力账号" /></div>
-    </div>
-    <div class="row2">
-      <div class="field"><label>代理接入模式</label>
-        <select id="fMode" onchange="onModeChange()">
-          <option value="mihomo">独立轻量 Mihomo（推荐：支持 Reality/Hy2/链式/四段式）</option>
-          <option value="bridge">内置本地转发器（零依赖：HTTP/SOCKS5 四段式直连）</option>
-          <option value="external">外部本地端口（自备监听 127.0.0.1:端口）</option>
-        </select>
-      </div>
-      <div class="field"><label>专属本地监听端口（禁止与其他槽位冲突）</label><input id="fPort" type="number" /></div>
-    </div>
-    <div id="upstreamBox" class="field">
-      <label>上游住宅代理配置（支持粘贴 Clash YAML 节点，或单行 IP:端口:用户名:密码 / socks5://）</label>
-      <textarea id="fUpstream" placeholder="示例1（单行四段式）：&#10;1.2.3.4:12345:user:pass&#10;&#10;示例2（Clash 节点 YAML，支持 dialer-proxy 中转链）：&#10;- {name: US-Home, type: socks5, server: 1.2.3.4, port: 12345, username: u, password: p, dialer-proxy: Relay}"></textarea>
-    </div>
-    <div class="row2">
-      <div class="field">
-        <label>绑定预期出口公网 IP（创建后锁死防串号）</label>
-        <div style="display:flex;gap:6px">
-          <input id="fExitIp" placeholder="点击右侧自动实测填入" />
-          <button type="button" onclick="detectExitIp()">🔍 实测出口</button>
-        </div>
-      </div>
-      <div class="field">
-        <label>进程注入时区（建议与出口地一致）</label>
-        <input id="fTz" value="America/Los_Angeles" />
-      </div>
-    </div>
-    <div id="detectResult" style="font-size:12px;color:var(--muted);margin-bottom:10px"></div>
-    <div style="display:flex;justify-content:flex-end;gap:8px">
-      <button onclick="closeModal('slotModal')">取消</button>
-      <button class="primary" onclick="saveSlot()">保存并初始化槽位</button>
-    </div>
-  </div>
-</div>
-
-<!-- Environment Cleanup, Timezone & Shortcut Takeover Modal -->
-<div id="envModal" class="modal-bg">
-  <div class="modal">
-    <h3 style="margin-top:0">🧹 环境体检、旧残留归档与快捷方式安全接管</h3>
-    <div id="envModalBody" style="font-size:13px">加载中...</div>
-    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
-      <button onclick="closeModal('envModal')">关闭</button>
-    </div>
-  </div>
-</div>
-
-<div id="toast" class="toast"></div>
-
-<script>
-let STATE = null;
-let ACTIVE_ID = "";
-let EDITING_ID = null;
-let SELECTED_DIM = 0;
-
-function toast(msg, isErr=false) {
-  const el = document.getElementById("toast");
-  el.textContent = msg;
-  el.style.background = isErr ? "#c9372c" : "#1c1a17";
-  el.style.display = "block";
-  clearTimeout(window._tt);
-  window._tt = setTimeout(() => el.style.display = "none", 4200);
-}
-
-async function api(url, opts={}) {
-  const res = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
-    ...opts,
-  });
-  const data = await res.json();
-  if (!res.ok || data.ok === false) throw new Error(data.error || ("HTTP " + res.status));
-  return data;
-}
-
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
-}
-
-function activeSlot() {
-  if (!STATE || !STATE.slots.length) return null;
-  return STATE.slots.find(s => s.id === ACTIVE_ID) || STATE.slots[0];
-}
-
-async function refresh(quiet=false) {
-  try {
-    STATE = await api("/api/overview");
-    if (!ACTIVE_ID || !STATE.slots.some(s => s.id === ACTIVE_ID)) {
-      ACTIVE_ID = STATE.default_slot_id || (STATE.slots[0]?.id || "");
-    }
-    render();
-    if (STATE.download_state?.running || STATE.cli_download_state?.running || STATE.upgrade_state?.running) pollDownload();
-    if (activeSlot()) refreshConnections();
-  } catch (e) {
-    if (!quiet) toast("刷新失败: " + e.message, true);
-  }
-}
-
-function render() {
-  document.getElementById("osPill").textContent = (STATE.platform === "macos" ? "macOS" : "Windows") + (STATE.mihomo_ready ? " · Mihomo就绪" : " · 内置转发就绪");
-  const eq = STATE.env_quick || {};
-  const resItems = (eq.residue?.items || []).length;
-  const envPill = document.getElementById("envPill");
-  envPill.className = "pill " + (resItems ? "warn" : "ok");
-  envPill.textContent = resItems ? `⚠️ 发现 ${resItems} 处旧残留` : "✅ 系统无旧残留";
-
-  const ab = document.getElementById("autostartBtn");
-  ab.textContent = STATE.autostart_enabled ? "🚀 开机自启: 已开启" : "🚀 开机自启: 已关闭";
-  ab.className = STATE.autostart_enabled ? "ok-btn" : "";
-
-  const sb = document.getElementById("strictBtn");
-  sb.textContent = STATE.strict_mode ? "🔒 严格模式: 开" : "🔓 严格模式: 关";
-  sb.className = STATE.strict_mode ? "primary" : "";
-
-  const ub = document.getElementById("upgradeBanner");
-  const us = STATE.upgrade_state || {};
-  document.getElementById("safeUpgBtn").disabled = !!us.running;
-  if (us.message && us.stage !== "idle") {
-    const ucls = us.ok === false ? "err" : (us.ok === true ? "ok" : "warn");
-    ub.innerHTML = `<div class="banner ${ucls}" style="display:block"><div><strong>⬆️ 一键安全升级：</strong>${esc(us.message)} (${us.percent||0}%)</div><div class="prog"><div style="width:${us.percent||0}%"></div></div></div>`;
-  } else {
-    ub.innerHTML = "";
-  }
-
-  const tabs = document.getElementById("slotTabs");
-  tabs.innerHTML = STATE.slots.map(s => {
-    const dotCls = s.lock_state?.locked ? "lock" : (s.runtime?.any_running ? "on" : "");
-    return `<div class="tab ${s.id===ACTIVE_ID?'active':''}" onclick="selectSlot('${esc(s.id)}')">
-      <span class="dot ${dotCls}"></span>
-      <span>${esc(s.name)}</span>
-      <span style="opacity:.7;font-size:11px">:${s.local_port}</span>
-      ${s.is_default ? '<span style="font-size:10px;background:#c96442;color:#fff;padding:1px 6px;border-radius:99px">默认</span>' : ''}
-    </div>`;
-  }).join("");
-
-  const slot = activeSlot();
-  const main = document.getElementById("mainArea");
-  if (!slot) {
-    main.innerHTML = `<div class="card empty">
-      <h2>欢迎使用 SBClaude 本地安全保护台</h2>
-      <p style="color:var(--muted);max-width:560px;margin:8px auto 18px">单号开箱即用，也支持多号同屏隔离。第 1 步请点击下方按钮新建您的第一个账号槽位（粘贴独立住宅代理或 Clash 节点 YAML），接着一键下载官方绿色桌面端/CLI 模板即可安全使用。</p>
-      <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
-        <button class="primary" onclick="openSlotModal(null)">➕ 新建第 1 个账号槽位</button>
-        <button onclick="openEnvModal()">🧹 先做环境清理与快捷方式设置</button>
-      </div>
-    </div>`;
-    return;
-  }
-
-  const running = slot.runtime?.running;
-  const cliRunning = slot.runtime?.cli_running;
-  const locked = slot.lock_state?.locked;
-  const fwOk = slot.firewall?.ok;
-  const orbCls = locked ? "locked" : ((running || cliRunning || fwOk) ? "safe" : "");
-  const orbText = locked ? "已拉闸锁定" : (running ? "防护运行中" : (cliRunning ? "CLI 保护中" : (fwOk ? "护盾待命" : "待施加锁")));
-
-  let banners = "";
-  if (locked) {
-    banners += `<div class="banner err"><span>🔒 Fail-Closed 已拉闸：${esc(slot.lock_state.reason)}</span><button onclick="runCheck(true)">🔄 复检并解锁</button></div>`;
-  }
-  if (!fwOk) {
-    banners += `<div class="banner warn"><span>🧱 内核防火墙未死锁（${esc(slot.firewall?.summary)}）——必须上锁后才允许启动</span><button class="primary" onclick="applyFirewall()">🧱 一键施加防火墙死锁</button></div>`;
-  }
-  if (slot.tz_check && slot.tz_check.matched === false) {
-    banners += `<div class="banner warn"><span>🕒 时区/区域提示：${esc(slot.tz_check.summary)}（${esc(slot.tz_check.fix_hint || slot.tz_check.detail)}）</span><button onclick="openEnvModal()">查看同步建议</button></div>`;
-  }
-
-  const dims = slot.last_gate?.dims || [
-    {title:"1. 防串号边界", ok: slot.exe_ready, summary: slot.exe_ready ? slot.exe_name : "待下载桌面模板", detail: `端口=${slot.local_port} | 出口=${slot.expected_exit_ip}`},
-    {title:"2. 地理与时区校验", ok: !(slot.geo?.blocked), warn: slot.tz_check?.matched === false, summary: slot.tz_check?.summary || "待实测", detail: slot.tz_check?.detail || ""},
-    {title:"3. 专属代理端口", ok: slot.port_alive, summary: slot.port_alive ? `:${slot.local_port} 在线` : `:${slot.local_port} 待命`, detail: `${slot.mode} | ${slot.upstream_display}`},
-    {title:"4. 实测出口 IP", ok: !!slot.geo?.ok, summary: slot.expected_exit_ip, detail: `${slot.geo?.summary || '点击下方 6 维复检实测'} | 48h唯一IP=${slot.cnt_48h}`},
-    {title:"5. 内核防火墙锁", ok: fwOk, summary: slot.firewall?.summary || "", detail: slot.firewall?.detail || ""},
-    {title:"6. 配置与环境纯净", ok: !locked, warn: resItems > 0, summary: locked ? "已拉闸" : (resItems ? `有${resItems}处旧残留` : "隔离纯净"), detail: `登录态=${slot.logged_in?.logged_in ? slot.logged_in.sources.join('+') : '未登录'}`},
-  ];
-  const selDim = dims[SELECTED_DIM] || dims[0];
-
-  const tpl = STATE.template || {};
-  const cliTpl = STATE.cli_template || {};
-  const dls = STATE.download_state || {};
-  const cdls = STATE.cli_download_state || {};
-
-  const audit = slot.last_audit;
-  let auditHtml = "";
-  if (audit && audit.items) {
-    auditHtml = `<div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <strong>🩺 11 项深度防漏体检报告（${audit.passed}/${audit.total} · ${esc(audit.checked_at)}）</strong>
-        <button onclick="runDeepAudit()">重新体检</button>
-      </div>
-      <div class="audit-list">
-        ${audit.items.map(it => `<div class="audit-item ${it.ok?'ok':'err'}"><strong>${it.ok?'✅':'❌'} ${esc(it.name)}</strong><div style="margin-top:3px;color:var(--muted)">${esc(it.detail)}</div></div>`).join("")}
-      </div>
-    </div>`;
-  }
-
-  main.innerHTML = `
-  <div class="card">
-    <div class="hero">
-      <div class="orb-wrap">
-        <div class="orb ${orbCls}"><div>${orbText}</div><div style="font-size:11px;opacity:.9;margin-top:4px">${esc(slot.id)}</div></div>
-        ${slot.is_default ? '<span class="pill ok">桌面快捷方式默认入口</span>' : `<button style="font-size:11px;padding:4px 8px" onclick="setDefaultSlot()">设为默认主槽位</button>`}
-      </div>
-      <div>
-        <div class="hero-title">
-          <h2>${esc(slot.name)}</h2>
-          <span class="pill ${slot.logged_in?.logged_in?'ok':''}">${slot.logged_in?.logged_in ? '已登录 ('+esc(slot.logged_in.sources.join('/'))+')' : '未登录'}</span>
-          ${slot.geo?.summary ? `<span class="pill">${esc(slot.geo.summary)}</span>` : ''}
-          <span class="pill">48h唯一IP: ${slot.cnt_48h}</span>
-        </div>
-        <div class="route-chip">127.0.0.1:${slot.local_port} (${esc(slot.mode)}) ➔ 锁定出口 ${esc(slot.expected_exit_ip)} · 时区 ${esc(slot.tz)}</div>
-        ${banners}
-        <div class="cwd-bar">
-          <span style="font-size:12px;color:var(--muted);white-space:nowrap">CLI 工作目录:</span>
-          <input id="cliCwd" value="${esc(window._lastCwd || '')}" placeholder="留空则使用用户主目录，或填入项目绝对路径（供付费 Claude Code CLI 使用）" />
-        </div>
-        <div class="actions-grid">
-          <button class="primary" onclick="startDesktop()">${running ? '🪟 切回桌面端窗口' : '🚀 受保护启动桌面端'}</button>
-          <button class="ok-btn" onclick="launchCli()">💻 启动付费 Claude Code</button>
-          <button onclick="runCheck(false)">🔍 6 维门禁复检</button>
-          <button onclick="applyFirewall()">🧱 施加防火墙死锁</button>
-          <button onclick="openIsolatedBrowser()" title="复用本机 Chrome/Edge 启动独立数据目录+远程DNS+禁WebRTC/QUIC/扩展的轻量隔离登录窗（多号仍建议搭配 AdsPower）">🧭 隔离登录浏览器</button>
-          <button onclick="openAdsPower()" title="高价值多号推荐使用专业指纹浏览器 AdsPower，点击复制本槽位专属代理地址">🌐 AdsPower / 复制代理</button>
-          <button onclick="deliverUriPrompt()">🔗 投递 claude:// 链接</button>
-          <button onclick="openSlotModal(activeSlot())">⚙️ 编辑槽位</button>
-          <button onclick="archiveReset()">♻️ 归档重置会话</button>
-          <button onclick="removeSlot()">🗑️ 移出列表</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="dims-grid">
-      ${dims.map((d, i) => {
-        const cls = !d.ok ? 'err' : (d.warn ? 'warn' : 'ok');
-        return `<div class="dim-card ${cls}" onclick="SELECTED_DIM=${i};render()">
-          <div class="t">${esc(d.title)}</div>
-          <div class="v">${!d.ok?'❌':(d.warn?'⚠️':'✅')} ${esc(d.summary)}</div>
-        </div>`;
-      }).join("")}
-    </div>
-    <div class="dim-detail"><strong>${esc(selDim.title)}：</strong>${esc(selDim.detail || selDim.summary)}</div>
-  </div>
-
-  <div class="card">
-    <div class="tpl-bar">
-      <div class="tpl-box">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-          <div><strong>🖥️ 官方桌面端独立模板</strong> <span class="pill ${tpl.ready?'ok':'warn'}">${tpl.ready ? ('v'+(tpl.version||'已就绪')) : '未下载'}</span></div>
-          <div style="display:flex;gap:6px">
-            <button onclick="downloadTemplate()" ${dls.running?'disabled':''}>⬇️ ${tpl.ready?'更新模板':'下载官方桌面模板'}</button>
-            ${tpl.ready ? `<button onclick="rebuildDesktop()">🔄 同步到本槽位</button>` : ''}
-          </div>
-        </div>
-        ${dls.message ? `<div style="font-size:12px;color:var(--muted);margin-top:6px">${esc(dls.message)} (${dls.percent||0}%)</div><div class="prog"><div style="width:${dls.percent||0}%"></div></div>` : ''}
-      </div>
-      <div class="tpl-box">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-          <div><strong>💻 官方 Claude Code CLI (付费)</strong> <span class="pill ${cliTpl.ready?'ok':''}">${cliTpl.ready ? ('v'+(cliTpl.version||'已就绪')) : '未下载'}</span></div>
-          <div style="display:flex;gap:6px">
-            <button onclick="downloadCliTemplate()" ${cdls.running?'disabled':''}>⬇️ ${cliTpl.ready?'更新 CLI':'下载官方 CLI'}</button>
-            ${cliTpl.ready ? `<button onclick="syncSlotCli()">🔄 同步到本槽位</button>` : ''}
-          </div>
-        </div>
-        ${cdls.message ? `<div style="font-size:12px;color:var(--muted);margin-top:6px">${esc(cdls.message)} (${cdls.percent||0}%)</div><div class="prog"><div style="width:${cdls.percent||0}%"></div></div>` : ''}
-      </div>
-    </div>
-  </div>
-
-  ${auditHtml}
-
-  <div class="split">
-    <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-        <strong>📡 实时 TCP/UDP 抓流审计</strong>
-        <div style="display:flex;gap:6px">
-          <button onclick="refreshConnections()">刷新</button>
-          <button class="danger" onclick="stopSlot()">⏹ 停止本槽位</button>
-        </div>
-      </div>
-      <div id="connBox" style="max-height:220px;overflow-y:auto;font-size:12px;color:var(--muted)">等待刷新...</div>
-    </div>
-    <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-        <strong>📜 本槽位安全护盾日志</strong>
-        <span style="font-size:11px;color:var(--muted)">${esc(slot.exe_name)}</span>
-      </div>
-      <div class="console">${(slot.logs||[]).map(ln => {
-        const cls = ln.includes("[ERROR]") ? "log-ERROR" : (ln.includes("[WARN]") ? "log-WARN" : (ln.includes("[OK]") ? "log-OK" : ""));
-        return `<div class="${cls}">${esc(ln)}</div>`;
-      }).join("") || '<div style="opacity:.6">暂无日志</div>'}</div>
-    </div>
-  </div>`;
-}
-
-function selectSlot(id) { ACTIVE_ID = id; SELECTED_DIM = 0; render(); refreshConnections(); }
-
-async function refreshConnections() {
-  const slot = activeSlot();
-  const box = document.getElementById("connBox");
-  if (!slot || !box) return;
-  try {
-    const data = await api("/api/slot/connections?slot_id=" + encodeURIComponent(slot.id));
-    if (!data.running) {
-      box.innerHTML = `<div style="padding:18px 0">当前未运行（空闲零外连 ✅）</div>`;
-      return;
-    }
-    const hdr = `<div style="margin-bottom:6px">进程=${data.total_procs} (桌面 ${data.app_count} / CLI ${data.cli_count}) | 安全连:${slot.local_port}=${data.established_safe} | 异常=${data.unsafe_count} | UDP=${data.udp_count}</div>`;
-    const rows = (data.connections || []).map(c => `<tr style="color:${c.safe?'var(--ok)':'var(--err)'}"><td>${c.role}#${c.pid}</td><td>${c.proto}</td><td>${esc(c.remote)}</td><td>${esc(c.label)}</td></tr>`).join("");
-    box.innerHTML = hdr + (rows ? `<table class="conn-tbl"><thead><tr><th>角色</th><th>协议</th><th>远端</th><th>判定</th></tr></thead><tbody>${rows}</tbody></table>` : "暂无活跃外连");
-  } catch (e) { box.textContent = "抓流失败: " + e.message; }
-}
-
-function openSlotModal(slot) {
-  EDITING_ID = slot ? slot.id : null;
-  document.getElementById("slotModalTitle").textContent = slot ? `编辑槽位 (${slot.id})` : "新建隔离账号槽位";
-  document.getElementById("fId").value = slot ? slot.id : `slot-${(STATE?.slots?.length||0)+1}`;
-  document.getElementById("fId").disabled = !!slot;
-  document.getElementById("fName").value = slot ? slot.name : `账号 ${(STATE?.slots?.length||0)+1}`;
-  document.getElementById("fMode").value = slot ? slot.mode : (STATE?.mihomo_ready ? "mihomo" : "bridge");
-  document.getElementById("fPort").value = slot ? slot.local_port : (STATE?.next_free_port || 18101);
-  document.getElementById("fUpstream").value = "";
-  document.getElementById("fUpstream").placeholder = slot ? "留空则保留当前已加密保存的上游配置，粘贴新内容则覆盖" : "粘贴 Clash YAML 节点，或单行 IP:端口:用户名:密码";
-  document.getElementById("fExitIp").value = slot ? slot.expected_exit_ip : "";
-  document.getElementById("fExitIp").disabled = !!slot;
-  document.getElementById("fTz").value = slot ? slot.tz : "America/Los_Angeles";
-  document.getElementById("detectResult").textContent = "";
-  onModeChange();
-  document.getElementById("slotModal").classList.add("open");
-}
-
-function closeModal(id) { document.getElementById(id).classList.remove("open"); }
-function onModeChange() {
-  document.getElementById("upstreamBox").style.display = document.getElementById("fMode").value === "external" ? "none" : "block";
-}
-
-async function detectExitIp() {
-  const el = document.getElementById("detectResult");
-  el.textContent = "正在通过该配置双栈实测出口 IP 与地理归属...";
-  try {
-    const res = await api("/api/slot/detect_ip", {
-      method: "POST",
-      body: JSON.stringify({
-        mode: document.getElementById("fMode").value,
-        upstream_raw: document.getElementById("fUpstream").value,
-        local_port: Number(document.getElementById("fPort").value || 0),
-      }),
-    });
-    if (!EDITING_ID) document.getElementById("fExitIp").value = res.ip;
-    if (res.geo?.timezone) document.getElementById("fTz").value = res.geo.timezone;
-    el.innerHTML = `<span style="color:var(--ok)">✅ 实测出口: <strong>${esc(res.ip)}</strong> (${res.ms}ms) ${res.geo?.summary ? '· '+esc(res.geo.summary) : ''}</span>`;
-  } catch (e) {
-    el.innerHTML = `<span style="color:var(--err)">❌ ${esc(e.message)}</span>`;
-  }
-}
-
-async function saveSlot() {
-  try {
-    const res = await api("/api/slot/save", {
-      method: "POST",
-      body: JSON.stringify({
-        id: document.getElementById("fId").value,
-        name: document.getElementById("fName").value,
-        mode: document.getElementById("fMode").value,
-        local_port: Number(document.getElementById("fPort").value),
-        expected_exit_ip: document.getElementById("fExitIp").value,
-        upstream_raw: document.getElementById("fUpstream").value,
-        tz: document.getElementById("fTz").value,
-        keep_existing_secret: !!EDITING_ID && !document.getElementById("fUpstream").value.trim(),
-      }),
-    });
-    ACTIVE_ID = res.slot.id;
-    closeModal("slotModal");
-    toast("槽位已保存并完成目录隔离初始化");
-    await refresh();
-  } catch (e) { toast("保存失败: " + e.message, true); }
-}
-
-async function setDefaultSlot() {
-  try { await api("/api/slot/set_default", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) }); toast("已设为桌面快捷方式默认启动槽位"); await refresh(); }
-  catch (e) { toast(e.message, true); }
-}
-async function toggleAutostart() {
-  try { const r = await api("/api/autostart/toggle", { method:"POST", body: JSON.stringify({enabled: !STATE.autostart_enabled}) }); toast(r.autostart_enabled ? "已开启开机静默自启" : "已关闭开机自启"); await refresh(); }
-  catch (e) { toast("自启切换失败: " + e.message, true); }
-}
-async function toggleStrictMode() {
-  try {
-    const next = !STATE.strict_mode;
-    await api("/api/strict_mode/toggle", { method:"POST", body: JSON.stringify({enabled: next}) });
-    toast(next ? "已开启严格模式：时区不匹配或存在旧残留将硬拦截启动 🔒" : "已切回标准模式：时区与旧残留改为黄灯提示");
-    await refresh();
-  } catch (e) { toast("切换失败: " + e.message, true); }
-}
-async function runSafeUpgrade() {
-  if (!ACTIVE_ID) return toast("请先新建至少一个槽位", true);
-  if (!confirm("将通过当前槽位独立代理检查官方新版 → 下载验签 → 停机同步本槽位 → 自动重锁防火墙，确认开始？")) return;
-  try {
-    await api("/api/upgrade/safe", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) });
-    toast("已开始一键安全升级，请留意上方进度条与 UAC 弹窗");
-    pollDownload();
-    await refresh(true);
-  } catch (e) { toast(e.message, true); }
-}
-async function copyDiagnosticReport() {
-  try {
-    const r = await api("/api/diagnostic/export?slot_id=" + encodeURIComponent(ACTIVE_ID || ""));
-    if (navigator.clipboard) {
-      await navigator.clipboard.writeText(r.markdown);
-      toast("已复制脱敏诊断报告（已自动打码公网 IP，可直接贴进 GitHub Issue）✅");
-    } else {
-      prompt("请复制以下脱敏诊断报告：", r.markdown);
-    }
-  } catch (e) { toast("导出失败: " + e.message, true); }
-}
-async function runCheck(unlock=false) {
-  toast("正在执行 6 维 Fail-Closed 门禁复检...");
-  try { const r = await api("/api/slot/check", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID, unlock}) }); toast(`6 维体检完成: ${r.gate.passed}/${r.gate.total}`, !r.gate.ok); await refresh(); }
-  catch (e) { toast("复检失败: " + e.message, true); }
-}
-async function startDesktop() {
-  try { const r = await api("/api/slot/start", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) }); toast(r.message); await refresh(); }
-  catch (e) { toast(e.message, true); }
-}
-async function stopSlot() {
-  try { await api("/api/slot/stop", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) }); toast("已停止该槽位全部进程"); await refresh(); }
-  catch (e) { toast(e.message, true); }
-}
-async function launchCli() {
-  const cwd = document.getElementById("cliCwd")?.value || "";
-  window._lastCwd = cwd;
-  try { const r = await api("/api/slot/launch_cli", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID, cwd}) }); toast(`已启动受保护终端 (${r.cli_exe})`); await refresh(); }
-  catch (e) { toast(e.message, true); }
-}
-async function applyFirewall() {
-  toast(STATE.platform==="windows" ? "正在唤起管理员 UAC 施加内核防火墙死锁..." : "正在查询 macOS PF 命令...");
-  try {
-    const r = await api("/api/slot/firewall", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) });
-    if (r.manual_cmd) alert(r.message);
-    else toast("防火墙死锁校验通过 ✅");
-    await refresh();
-  } catch (e) { toast(e.message, true); }
-}
-async function openIsolatedBrowser() {
-  const url = prompt("将在本槽位轻量隔离浏览器中打开（独立Cookie/禁本地DNS/禁WebRTC/禁扩展；注意不改底层硬件指纹，高价值多号仍建议用 AdsPower）：", "https://claude.ai");
-  if (!url) return;
-  toast("正在校验槽位出口并启动轻量隔离登录浏览器...");
-  try {
-    const r = await api("/api/slot/open_browser", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID, url}) });
-    toast(r.message);
-    await refresh(true);
-  } catch (e) { toast(e.message, true); }
-}
-async function openAdsPower() {
-  try {
-    const r = await api("/api/slot/open_adspower", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) });
-    if (navigator.clipboard) navigator.clipboard.writeText(r.proxy).catch(()=>{});
-    toast(r.message);
-  } catch (e) { toast(e.message, true); }
-}
-async function deliverUriPrompt() {
-  const uri = prompt("请粘贴登录邮件或浏览器中的 claude:// 回调链接：");
-  if (!uri) return;
-  try { await api("/api/slot/deliver_uri", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID, uri}) }); toast("已定向投递登录回调链接 ✅"); }
-  catch (e) { toast(e.message, true); }
-}
-async function runDeepAudit() {
-  if (!ACTIVE_ID) return toast("请先新建账号槽位", true);
-  toast("正在执行 11 项深度防漏体检（约 5-12 秒）...");
-  try { const r = await api("/api/slot/audit", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) }); toast(`深度体检完成: ${r.audit.passed}/${r.audit.total}`, !r.audit.ok); await refresh(); }
-  catch (e) { toast(e.message, true); }
-}
-async function archiveReset() {
-  if (!confirm("将把本槽位的 desktop-data、env 和 profile 登录凭证安全归档（不会永久删除），确认继续？")) return;
-  try { const r = await api("/api/slot/reset", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) }); toast("已安全归档至 " + r.archived_to); await refresh(); }
-  catch (e) { toast(e.message, true); }
-}
-async function removeSlot() {
-  if (!confirm(`确定将槽位 ${ACTIVE_ID} 移出列表？（磁盘上的 slots/${ACTIVE_ID} 数据目录将完整保留）`)) return;
-  try { const r = await api("/api/slot/remove", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) }); toast(r.message); ACTIVE_ID=""; await refresh(); }
-  catch (e) { toast(e.message, true); }
-}
-async function emergencyKillAll() {
-  if (!confirm("紧急拉闸将立即终止所有槽位桌面端/CLI 进程并锁定全部槽位，确认？")) return;
-  try { const r = await api("/api/emergency/kill_all", { method:"POST", body: "{}" }); toast(`紧急拉闸完成，已锁定 ${r.locked_slots.length} 个槽位`); await refresh(); }
-  catch (e) { toast(e.message, true); }
-}
-async function downloadTemplate() {
-  try { await api("/api/template/download", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) }); toast("已开始通过当前槽位独立代理下载官方桌面端模板"); pollDownload(); }
-  catch (e) { toast(e.message, true); }
-}
-async function downloadCliTemplate() {
-  try { await api("/api/cli/download", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) }); toast("已开始通过当前槽位独立代理下载官方 Claude Code CLI"); pollDownload(); }
-  catch (e) { toast(e.message, true); }
-}
-async function checkOfficialUpdate() {
-  if (!ACTIVE_ID) return toast("请先新建至少一个槽位", true);
-  toast("正在通过独立代理检查官方最新版本...");
-  try {
-    const r = await api("/api/template/check_update", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) });
-    toast(r.update_available ? `发现官方新版 v${r.latest_version}（当前 ${r.current_version||'未下载'}）` : `已是官方最新版 v${r.latest_version} ✅`);
-  } catch (e) { toast(e.message, true); }
-}
-async function rebuildDesktop() {
-  try { await api("/api/slot/rebuild", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) }); toast("已同步最新桌面模板，请重新点击「施加防火墙死锁」"); await refresh(); }
-  catch (e) { toast(e.message, true); }
-}
-async function syncSlotCli() {
-  try { await api("/api/slot/sync_cli", { method:"POST", body: JSON.stringify({slot_id: ACTIVE_ID}) }); toast("已同步最新 CLI 到本槽位，请重新点击「施加防火墙死锁」"); await refresh(); }
-  catch (e) { toast(e.message, true); }
-}
-function pollDownload() {
-  clearInterval(window._dlPoll);
-  window._dlPoll = setInterval(async () => {
-    await refresh(true);
-    if (!STATE?.download_state?.running && !STATE?.cli_download_state?.running && !STATE?.upgrade_state?.running) clearInterval(window._dlPoll);
-  }, 1000);
-}
-
-async function openEnvModal() {
-  document.getElementById("envModal").classList.add("open");
-  const body = document.getElementById("envModalBody");
-  body.textContent = "正在扫描系统旧残留、未受保护快捷方式与时区一致性...";
-  try {
-    const r = await api("/api/env/scan?slot_id=" + encodeURIComponent(ACTIVE_ID || ""));
-    const items = r.residue.items || [];
-    const scs = r.residue.unprotected_shortcuts || [];
-    const msix = r.residue.msix_packages || [];
-    const tz = r.tz_check || {};
-    const exitIana = r.exit_geo?.timezone || "";
-    const origTz = r.original_os_tz || "";
-    const curOsTz = r.os_tz?.tz || "";
-    const canSyncTz = (tz.matched === false) && !!exitIana && !(r.exit_geo?.blocked);
-    const canRestoreTz = !!origTz && origTz.toLowerCase() !== curOsTz.toLowerCase();
-    body.innerHTML = `
-      <div class="banner ${tz.matched===false?'warn':'ok'}" style="display:block">
-        <div><strong>🕒 系统时区 / 区域 vs 出口地理：</strong>${esc(tz.summary)}<div style="font-size:12px;margin-top:3px">${esc(tz.detail)}${tz.fix_hint ? '<br>参考命令：<code>'+esc(tz.fix_hint)+'</code>' : ''}</div></div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
-          ${canSyncTz ? `<button class="primary" onclick="syncOsTimezone('${esc(exitIana)}')">🕒 一键同步系统时区到 ${esc(exitIana)}</button>` : ''}
-          ${canRestoreTz ? `<button onclick="restoreOsTimezone('${esc(origTz)}')">↩️ 恢复原系统时区 (${esc(origTz)})</button>` : ''}
-        </div>
-      </div>
-      <div style="margin:12px 0">
-        <strong>1. 旧 Claude 残留文件/目录（共 ${items.length} 项）</strong>
-        ${items.length ? `<div style="margin-top:6px">${items.map((it,i)=>`<label style="display:block;padding:4px 0"><input type="checkbox" class="resChk" value="${esc(it.path)}" checked /> <strong>${esc(it.label)}</strong> · <code>${esc(it.path)}</code></label>`).join("")}</div>
-        <button class="primary" style="margin-top:8px" onclick="archiveSelectedResidue()">📦 一键安全归档选中残留（不永久删除）</button>`
-        : '<div style="color:var(--ok);margin-top:4px">✅ 未发现旧 Claude 目录或登录残留</div>'}
-        ${msix.length ? `<div style="color:var(--warn);margin-top:6px">⚠️ 检测到 Microsoft Store 版 Claude (${esc(msix.join(', '))})，建议在系统「应用与功能」中手动卸载防误点。</div>` : ''}
-      </div>
-      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
-      <div>
-        <strong>2. 桌面安全快捷方式 & 未受保护入口接管</strong>
-        <p style="color:var(--muted);margin:6px 0">在桌面生成「Claude 网络保护台」和「Claude 桌面版 (安全防护)」无黑框快捷方式${r.platform==='macos'?'（macOS 生成到 ~/Applications .app）':''}。</p>
-        ${scs.length ? `<div style="color:var(--warn);margin-bottom:8px">⚠️ 发现 ${scs.length} 个未受保护的 Claude 快捷方式：${scs.map(x=>`<code>${esc(x.path)}</code>`).join('、')}</div>` : '<div style="color:var(--ok);margin-bottom:8px">✅ 未发现裸奔 Claude 快捷方式</div>'}
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="primary" onclick="createShortcuts(false)">🖥️ 生成桌面无黑框图标</button>
-          ${r.platform==='windows' ? `<button onclick="createShortcuts(true)">🛡️ 生成图标并接管裸奔快捷方式</button>` : ''}
-          ${r.platform==='windows' ? `<button onclick="bindClaudeUri()">🔗 绑定 claude:// 协议到安全入口</button>` : ''}
-        </div>
-        ${r.platform==='windows' ? `<div style="font-size:11px;color:var(--muted);margin-top:6px">当前 claude:// 注册表：<code>${esc(r.claude_uri_binding || '未设置')}</code></div>` : ''}
-      </div>`;
-  } catch (e) { body.innerHTML = `<div style="color:var(--err)">扫描失败: ${esc(e.message)}</div>`; }
-}
-
-async function archiveSelectedResidue() {
-  const paths = [...document.querySelectorAll(".resChk:checked")].map(el => el.value);
-  if (!paths.length) return toast("请至少勾选一项", true);
-  try { const r = await api("/api/env/archive_residue", { method:"POST", body: JSON.stringify({paths}) }); toast(`已归档 ${r.moved.length} 项到 ${r.archive_dir}`); openEnvModal(); refresh(true); }
-  catch (e) { toast(e.message, true); }
-}
-async function createShortcuts(takeover) {
-  try { const r = await api("/api/env/create_shortcuts", { method:"POST", body: JSON.stringify({takeover_unprotected: takeover}) }); toast("桌面安全快捷方式已生成 ✅"); openEnvModal(); }
-  catch (e) { toast(e.message, true); }
-}
-async function bindClaudeUri() {
-  try { await api("/api/env/bind_uri", { method:"POST", body: "{}" }); toast("已将 claude:// 回调安全绑定到默认保护槽位 ✅"); openEnvModal(); }
-  catch (e) { toast(e.message, true); }
-}
-async function syncOsTimezone(targetIana) {
-  if (!confirm(`将把本机系统时区同步为 ${targetIana}（原系统时区会自动备份，随时可一键恢复），确认继续？`)) return;
-  try {
-    const r = await api("/api/env/sync_tz", { method:"POST", body: JSON.stringify({target_tz: targetIana}) });
-    toast(`已同步系统时区：${r.before} ➔ ${r.after} ✅`);
-    openEnvModal(); refresh(true);
-  } catch (e) { toast(e.message, true); }
-}
-async function restoreOsTimezone(origTz) {
-  if (!confirm(`确认将系统时区恢复回原来的 ${origTz}？`)) return;
-  try {
-    const r = await api("/api/env/restore_tz", { method:"POST", body: "{}" });
-    toast(`已恢复原系统时区：${r.after} ✅`);
-    openEnvModal(); refresh(true);
-  } catch (e) { toast(e.message, true); }
-}
-
-refresh();
-setInterval(() => refresh(true), 6000);
-</script>
-</body>
-</html>
-"""
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="SBClaude Web Protection Dashboard")
+    parser = argparse.ArgumentParser(description="SBClaude Web Protection Workbench")
     parser.add_argument("--host", default=config.PANEL_HOST)
     parser.add_argument("--port", type=int, default=config.PANEL_PORT)
     parser.add_argument("--slots-json", default=config.SLOTS_JSON)
@@ -1640,7 +1209,6 @@ def main() -> int:
     args = parser.parse_args()
 
     url = f"http://{args.host}:{args.port}/"
-    # Single-instance behavior: verify it is actually SBClaude listening on args.port
     if slot_guard.is_local_port_open(args.port, host=args.host, timeout=0.35):
         is_sbclaude = False
         try:

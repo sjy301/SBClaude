@@ -25,27 +25,30 @@
 
 ---
 
-## 核心能力一览
+## 核心能力一览（v2.0 全新工作台）
 
-- **单号即用 & 多号完全隔离**：支持仅配置 1 个主力号开箱即用，也支持并排开启多个账号槽位（`slot-1`、`slot-2`…）。每个槽位拥有独立本地端口、独立住宅出口 IP（禁止重复绑定）、独立二进制副本、独立 `desktop-data` / `profile` / `APPDATA` / `TEMP` 目录。
-- **双引擎独立代理（不改主 Clash 配置）**：
-  - **独立轻量 Mihomo 模式（推荐）**：每槽位自拉起零 TUN、零控制端口的独立 Mihomo，直接支持 VLESS-Reality、Hysteria2、Trojan、`dialer-proxy` 链式中转以及单行 `IP:端口:用户名:密码`，内置硬拒绝 `downloads.claude.ai`、QUIC UDP 443、Anthropic IPv6 及内网 CIDR。
-  - **内置转发器模式（零额外依赖）**：纯 Python 硬化代理（`request_queue_size=128`、双线程 `SHUT_WR` 半关闭防 SSE 断流、内置 403 拦截更新与私网请求）。
-  - **外部端口模式**：直接对接您自备的 `127.0.0.1:<端口>` 监听。
+- **全新原创离线工作台 UI（v2.0）**：深焙侧边栏 + 温润陶白 Bento 卡片 + 动态星芒盾牌雷达动效（100% 离线零外部 CDN），6 大模块分区清晰：**概览台 / 账号中心 / 线路池 / 网络防御 / 环境清理 / 使用必读**。
+- **账号中心与本地额度可视化**：每张账号卡集中展示登录邮箱（自动识别 `profile/.claude.json`）、订阅等级（`Pro` / `Max` / `Free`）、**5 小时与每周额度进度条**（本地读取 + 经槽位专属代理安全刷新）、绑定出口 IP 与国家旗帜，以及**独立沙箱目录路径（`slots/<id>/`）、磁盘占用 MB 与一键打开文件夹**。
+- **静态住宅 IP 池 + 可选 Clash 中转订阅 + 自建节点直连三选一**：
+  - **自建加密节点直连**：已有自建 VLESS-Reality / Hysteria2 / Trojan 节点的用户**无需导入任何机场订阅**，直接填写即可开跑。
+  - **静态住宅 IP + 订阅中转链**：支持导入 Clash 订阅（URL / YAML，DPAPI / Keychain 加密存储）、显示订阅已用流量与到期时间、并发 TCP 测速并一键作为前置跳板自动拼装 `dialer-proxy` 链式配置。
+  - **备用静态住宅 IP 池**：预先加密囤入备用静态住宅 IP（支持到期倒计时提醒与在线探测），开新号时一键绑定无需重填密码。
+- **内置防护分流规则 + 实时域名/Claude 专线出口命中显示**：
+  - 每槽位内置轻量 Mihomo 自动注入 **24 个 Anthropic/Claude 核心与遥测域名 → `CLAUDE-DEDICATED`**、Anthropic IPv4 CIDR 兜底、硬拒绝 `downloads.claude.ai`、QUIC UDP/443、WebRTC STUN/TURN UDP 与 IPv6/私网 CIDR，无需改动宿主机 Clash 配置。
+  - 概览台与流量页实时展示 **Claude 专线独立命中监控** + **全域名路由命中流（如 `google.com ──► SLOT-PROXY`、`api.anthropic.com ──► CLAUDE-DEDICATED`、`downloads.claude.ai ──► REJECT`）** 与可筛选彩色审计日志。
+- **单号即用 & 多号完全隔离**：支持仅配置 1 个主力号开箱即用，也支持并排开启多个账号槽位（`slot-1`、`slot-2`…）。每个槽位拥有独立本地端口、独立住宅出口 IP（禁止重复绑定）、独立二进制副本、独立 `desktop-data` / `browser-data` / `profile` / `APPDATA` / `TEMP` 目录。
 - **Fail-Closed 内核级防火墙死锁（Windows）& PF 锚点（macOS）**：
-  - Windows 下采用**数学补集端口锁**：封禁非 `127.0.0.1` 的全部 IPv4、全部 IPv6、全部回环 UDP，以及回环 TCP 的 `1..(Port-1)` 与 `(Port+1)..65535`，仅放行本槽位专属端口，杜绝串号与直连漏网。
-  - 凭据使用系统原生保险库加密落盘（Windows DPAPI / macOS Keychain），`slots.json` 零明文密码。
+  - Windows 下采用**数学补集端口锁**：封禁非 `127.0.0.1` 的全部 IPv4、全部 IPv6、全部回环 UDP，以及回环 TCP 的 `1..(Port-1)` 与 `(Port+1)..65535`，仅放行本槽位专属端口，杜绝串号与直连漏网；支持一键施加/修复或单槽移除规则。
+  - 凭据使用系统原生保险库加密落盘（Windows DPAPI / macOS Keychain），`slots.json` / `ip_pool.json` / `subscriptions.json` 零明文密码。
 - **独立绿色下载官方客户端（Desktop + 付费 Claude Code CLI）**：
   - 全程经由您的独立住宅代理下载官方发行包，校验 **SHA-1 / SHA-256** 与 **Anthropic 官方数字签名**（Windows Authenticode / macOS `codesign`），绿色解压到 `desktop-template/` 与 `cli-template/`，不污染系统安装目录，不触碰 `Squirrel.exe`。
-  - 付费用户可直接在保护台选择项目目录一键拉起受防火墙死锁、全套 20 项防封环境变量与 `permissions.deny` 红线保护的 **Claude Code CLI** 终端。
-- **面向大众的一键上手体验**：
-  - **零黑框桌面图标**：Windows 通过 `.vbs` + `pythonw` + Edge/Chrome `--app` 独立应用窗口呈现；macOS 自动在 `~/Applications` 生成原生 `.app` 图标。
-  - **环境清理与安全接管**：一键扫描旧 Claude Desktop / CLI / `~/.claude.json` / 未受保护快捷方式，**全部安全归档（永不永久删除）**，并支持将旧桌面/开始菜单快捷方式和 `claude://` 回调接管为受保护入口。
-  - **内置轻量隔离登录浏览器 + 一键时区同步/恢复**：
-    - 点击 **「🧭 隔离登录浏览器」** 可直接复用本机 Chrome / Edge / Brave 拉起独立沙盒窗口（独立 `browser-data` 目录与 Cookie、强制走本槽位 `127.0.0.1:<端口>`、硬锁远程 DNS `--host-resolver-rules=MAP * ~NOTFOUND`、禁 WebRTC 非代理 UDP / QUIC / 扩展 / 同步 / 浏览器自带 DoH / 地理位置），单账号开箱即用免装第三方软件。**注：轻量隔离不篡改底层 Canvas / WebGL 硬件指纹，多号防关联注册或高价值账号仍建议搭配 AdsPower 等专业指纹浏览器。**
-    - **时区 / 区域一致性检测与一键修复**：自动比对宿主机 OS 时区/区域与实测出口 IP 所属国家及 IANA 时区，支持 **「🕒 一键同步系统时区」** 与 **「↩️ 一键恢复原系统时区」**（修改前自动备份原时区，随时可一键还原）。
-  - **实时看门狗 + 11 项自动深度体检 + 严格模式 & 一键安全升级**：监控网卡/Wi-Fi 切换、系统休眠唤醒、代理掉线与出口 IP 漂移，异常瞬间强杀并锁定（Fail-Closed）；每 30 分钟自动执行 11 项防漏深度体检；顶部支持一键切换 **「🔒 严格模式」**（开启后系统时区不一致或存在旧残留也将强制拦截启动）与 **「⬆️ 安全升级」**（自动检测新版 → 代理下载验签 → 停机同步 → 重锁防火墙）。
-  - **一键开关开机静默自启**：支持 Windows `HKCU\...\Run` 与 macOS `~/Library/LaunchAgents` 一键启停。
+  - 付费用户可直接在保护台一键拉起受防火墙死锁、全套防封环境变量与 `permissions.deny` 红线保护的 **Claude Code CLI** 终端。
+- **100% 白盒安全归档清理 + 磁盘空间管理 + 内置新手使用必读**：
+  - **零黑盒、永不静默删除**：一键扫描旧 Claude 残留、未受保护快捷方式与全局 `claude` 命令，全部展示完整路径供勾选并安全移入 `cleanup-archive-*` / `reset-archive-*`；配套可视化磁盘占用条与历史归档目录管理。
+  - **内置轻量隔离登录浏览器 + 一键时区同步/恢复 + 一键刷新本机 DNS 缓存**：
+    - 点击 **「🌐 隔离浏览器」** 直接复用本机 Chrome / Edge / Brave 拉起独立沙盒窗口（独立 `browser-data`、强制走本槽位 `127.0.0.1:<端口>`、硬锁远程 DNS、禁 WebRTC / QUIC / 扩展 / 同步 / 地理位置）。**注：轻量隔离不篡改底层 Canvas / WebGL 硬件指纹，多号防关联仍建议搭配 AdsPower 等专业指纹浏览器。**
+    - 自动比对宿主机 OS 时区与出口 IP 时区，支持 **一键同步 / 一键还原系统时区** 与 **一键刷新本机 DNS 缓存**。
+  - **实时看门狗 + 11 项深度体检（环形评分）+ 严格模式 & 一键安全升级 + 开机静默自启**。
 
 ---
 
