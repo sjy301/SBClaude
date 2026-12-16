@@ -38,7 +38,13 @@ import config
 import platform_util
 
 DEFAULT_CHECK_URL = "https://ip.net.coffee"
-PROFILE_SCHEMA_VERSION = 1
+PROFILE_SCHEMA_VERSION = 2
+DEFAULT_FP_MODE = "stealth_native"
+ALLOWED_FP_MODES = frozenset({"stealth_native", "multi_spoof"})
+FP_MODE_LABELS = {
+    "stealth_native": "真机零穿帮模式 (推荐)",
+    "multi_spoof": "多号差异化模式 (含 Worker 同步)",
+}
 
 # Realistic Windows Direct3D11 ANGLE WebGL hardware profiles
 WIN_GPU_POOL: list[tuple[str, str]] = [
@@ -172,6 +178,7 @@ def generate_slot_fingerprint(
     *,
     os_kind: str | None = None,
     browser_pref: str = "auto",
+    fp_mode: str = DEFAULT_FP_MODE,
     seed: int | None = None,
 ) -> dict:
     """Create a realistic, strictly host-OS-adaptive fingerprint profile aligned to the slot's exit IP."""
@@ -182,6 +189,10 @@ def generate_slot_fingerprint(
     pref = str(browser_pref or "auto").strip().lower()
     if pref not in ALLOWED_BROWSER_PREFS:
         pref = "auto"
+
+    mode = str(fp_mode or DEFAULT_FP_MODE).strip().lower()
+    if mode not in ALLOWED_FP_MODES:
+        mode = DEFAULT_FP_MODE
 
     fp_seed = int(seed) if seed is not None else (secrets.randbelow(0x7FFFFFFE) + 1)
     rng = random.Random(fp_seed)
@@ -228,6 +239,8 @@ def generate_slot_fingerprint(
         "os_kind": kind,
         "os_label": os_label,
         "platform": platform_str,
+        "fp_mode": mode,
+        "fp_mode_label": FP_MODE_LABELS[mode],
         "browser_pref": pref,
         "webgl_vendor": vendor,
         "webgl_renderer": renderer,
@@ -268,6 +281,7 @@ def ensure_slot_fingerprint(
     *,
     force_new: bool = False,
     browser_pref: str | None = None,
+    fp_mode: str | None = None,
     os_kind: str | None = None,
 ) -> dict:
     """Load persistent fingerprint profile for a slot, or create/sync it to host OS + exit IP geo."""
@@ -287,20 +301,36 @@ def ensure_slot_fingerprint(
 
     if existing is None:
         keep_pref = browser_pref or "auto"
-        if force_new and browser_pref is None and os.path.isfile(fp_path):
+        keep_mode = fp_mode or DEFAULT_FP_MODE
+        if force_new and os.path.isfile(fp_path):
             try:
                 with open(fp_path, "r", encoding="utf-8") as f:
                     prev = json.load(f)
-                if isinstance(prev, dict) and prev.get("browser_pref") in ALLOWED_BROWSER_PREFS:
-                    keep_pref = prev["browser_pref"]
+                if isinstance(prev, dict):
+                    if browser_pref is None and prev.get("browser_pref") in ALLOWED_BROWSER_PREFS:
+                        keep_pref = prev["browser_pref"]
+                    if fp_mode is None and prev.get("fp_mode") in ALLOWED_FP_MODES:
+                        keep_mode = prev["fp_mode"]
             except Exception:
                 pass
-        fp = generate_slot_fingerprint(slot, geo=geo, os_kind=target_os, browser_pref=keep_pref)
+        fp = generate_slot_fingerprint(slot, geo=geo, os_kind=target_os, browser_pref=keep_pref, fp_mode=keep_mode)
         _save_fp_atomic(fp_path, fp)
         return fp
 
-    # Keep hardware seed stable across launches, but sync dynamic geo/timezone/browser preference
+    # Keep hardware seed stable across launches, but sync dynamic geo/timezone/browser preference/fp_mode
     changed = False
+    if existing.get("fp_mode") not in ALLOWED_FP_MODES:
+        existing["fp_mode"] = DEFAULT_FP_MODE
+        existing["fp_mode_label"] = FP_MODE_LABELS[DEFAULT_FP_MODE]
+        changed = True
+    if fp_mode is not None:
+        clean_mode = str(fp_mode).strip().lower()
+        if clean_mode not in ALLOWED_FP_MODES:
+            raise ValueError(f"不支持的指纹模式: {fp_mode}")
+        if existing.get("fp_mode") != clean_mode:
+            existing["fp_mode"] = clean_mode
+            existing["fp_mode_label"] = FP_MODE_LABELS[clean_mode]
+            changed = True
     if browser_pref is not None:
         clean_pref = str(browser_pref).strip().lower()
         if clean_pref not in ALLOWED_BROWSER_PREFS:
@@ -331,8 +361,17 @@ def ensure_slot_fingerprint(
 
 
 def build_stealth_init_js(fp: dict) -> str:
-    """Build deterministic, zero-global-leak stealth JS injected via Page.addScriptToEvaluateOnNewDocument."""
+    """Build deterministic, zero-global-leak stealth JS injected via Page.addScriptToEvaluateOnNewDocument.
+
+    - `stealth_native` (DEFAULT): Zero main-thread vs WebWorker contradiction! Keeps native CPU/RAM/screen/WebGL
+      untouched while scrubbing WebRTC host/LAN ICE leaks, Battery API, Network Info hints, and MediaDevice IDs.
+    - `multi_spoof`: Adds OS-adaptive hardware/Canvas/Audio/ClientRects differentiation + Blob Worker sync.
+    """
+    mode = str(fp.get("fp_mode") or DEFAULT_FP_MODE).strip().lower()
+    if mode not in ALLOWED_FP_MODES:
+        mode = DEFAULT_FP_MODE
     cfg = {
+        "mode": mode,
         "seed": int(fp.get("seed") or 1337),
         "platform": str(fp.get("platform") or ("Win32" if platform_util.IS_WINDOWS else "MacIntel")),
         "vendor": str(fp.get("webgl_vendor") or ""),
@@ -380,15 +419,116 @@ def build_stealth_init_js(fp: dict) -> str:
     }} catch (_e) {{}}
   }};
 
-  // 1. OS-adaptive Navigator properties (matches real host OS, never cross-OS)
+  // Always align Navigator locale with Blink Emulation.setLocaleOverride
   const navProto = Object.getPrototypeOf(navigator);
-  defGetter(navProto, "platform", C.platform);
-  defGetter(navProto, "hardwareConcurrency", C.cores);
-  defGetter(navProto, "deviceMemory", C.mem);
   defGetter(navProto, "language", C.locale);
   defGetter(navProto, "languages", Object.freeze(C.languages.slice()));
 
-  // 2. Screen & DPR consistency
+  // Always neutralize host Battery Status, Network Info, and MediaDevice UUID cross-account leaks
+  if (typeof navigator.getBattery === "function") {{
+    const fakeBattery = Object.freeze({{
+      charging: true,
+      chargingTime: 0,
+      dischargingTime: Infinity,
+      level: 1.0,
+      onchargingchange: null,
+      onchargingtimechange: null,
+      ondischargingtimechange: null,
+      onlevelchange: null,
+      addEventListener() {{}},
+      removeEventListener() {{}},
+      dispatchEvent() {{ return true; }},
+    }});
+    try {{
+      Object.defineProperty(navProto, "getBattery", {{
+        value: maskFn(function getBattery() {{ return Promise.resolve(fakeBattery); }}, "getBattery"),
+        configurable: true,
+        writable: true,
+      }});
+    }} catch (_e) {{}}
+  }}
+
+  if (navigator.connection) {{
+    const connProto = Object.getPrototypeOf(navigator.connection);
+    defGetter(connProto, "effectiveType", "4g");
+    defGetter(connProto, "rtt", 50);
+    defGetter(connProto, "downlink", 10);
+    defGetter(connProto, "saveData", false);
+  }}
+
+  if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === "function") {{
+    const origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+    try {{
+      Object.defineProperty(Object.getPrototypeOf(navigator.mediaDevices), "enumerateDevices", {{
+        value: maskFn(function enumerateDevices() {{
+          return origEnum().then(list => (list || []).map(d => ({{
+            deviceId: "",
+            groupId: "",
+            kind: d.kind,
+            label: "",
+            toJSON() {{ return {{ deviceId: "", groupId: "", kind: d.kind, label: "" }}; }},
+          }})));
+        }}, "enumerateDevices"),
+        configurable: true,
+        writable: true,
+      }});
+    }} catch (_e) {{}}
+  }}
+
+  // Always run defense-in-depth WebRTC host/LAN/mDNS/IPv6 ICE candidate scrubber
+  const isLeakyCandidate = (candStr) => {{
+    if (!candStr || typeof candStr !== "string") return false;
+    if (/\\btyp\\s+host\\b/i.test(candStr)) return true;
+    if (/\\.local\\b/i.test(candStr)) return true;
+    if (/(?:^|\\s)(?:10\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|169\\.254\\.|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|fe80:|fc00:|fd00:)/i.test(candStr)) return true;
+    return false;
+  }};
+  const OrigRTC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+  if (typeof OrigRTC === "function") {{
+    const WrappedRTC = maskFn(function RTCPeerConnection(cfg, constraints) {{
+      const pc = new OrigRTC(cfg, constraints);
+      const origAddEv = pc.addEventListener.bind(pc);
+      pc.addEventListener = maskFn(function addEventListener(type, listener, opts) {{
+        if (type === "icecandidate" && typeof listener === "function") {{
+          return origAddEv(type, function (ev) {{
+            if (ev && ev.candidate && isLeakyCandidate(ev.candidate.candidate)) return;
+            return listener.call(this, ev);
+          }}, opts);
+        }}
+        return origAddEv(type, listener, opts);
+      }}, "addEventListener");
+      try {{
+        let userHandler = null;
+        Object.defineProperty(pc, "onicecandidate", {{
+          get() {{ return userHandler; }},
+          set(fn) {{
+            userHandler = fn;
+            origAddEv("icecandidate", function (ev) {{
+              if (!userHandler) return;
+              if (ev && ev.candidate && isLeakyCandidate(ev.candidate.candidate)) return;
+              userHandler.call(this, ev);
+            }});
+          }},
+          configurable: true,
+        }});
+      }} catch (_e) {{}}
+      return pc;
+    }}, "RTCPeerConnection");
+    WrappedRTC.prototype = OrigRTC.prototype;
+    try {{
+      window.RTCPeerConnection = WrappedRTC;
+      if ("webkitRTCPeerConnection" in window) window.webkitRTCPeerConnection = WrappedRTC;
+    }} catch (_e) {{}}
+  }}
+
+  // stealth_native stops here: main-thread === WebWorker === native OS with 0% hardware contradiction!
+  if (C.mode !== "multi_spoof") return;
+
+  // --- multi_spoof hardware differentiation + Blob Worker sync ---
+  defGetter(navProto, "platform", C.platform);
+  defGetter(navProto, "hardwareConcurrency", C.cores);
+  defGetter(navProto, "deviceMemory", C.mem);
+
   const scrProto = Object.getPrototypeOf(screen);
   defGetter(scrProto, "width", C.sw);
   defGetter(scrProto, "height", C.sh);
@@ -400,7 +540,37 @@ def build_stealth_init_js(fp: dict) -> str:
     defGetter(window, "devicePixelRatio", C.dpr);
   }} catch (_e) {{}}
 
-  // 3. Deterministic PRNG (Mulberry32)
+  // Sync hardwareConcurrency/deviceMemory/platform into Blob Workers so Worker checks match main thread
+  if (typeof window.Worker === "function") {{
+    const OrigWorker = window.Worker;
+    const workerShim =
+      "(() => {{" +
+      "const p = Object.getPrototypeOf(self.navigator);" +
+      "const def = (k, v) => {{ try {{ Object.defineProperty(p, k, {{ get: () => v, configurable: true }}); }} catch (_e) {{}} }};" +
+      "def('platform', " + JSON.stringify(C.platform) + ");" +
+      "def('hardwareConcurrency', " + Number(C.cores) + ");" +
+      "def('deviceMemory', " + Number(C.mem) + ");" +
+      "def('language', " + JSON.stringify(C.locale) + ");" +
+      "def('languages', Object.freeze(" + JSON.stringify(C.languages) + "));" +
+      "}})();\\n";
+    const WrappedWorker = maskFn(function Worker(scriptURL, options) {{
+      try {{
+        const sUrl = String(scriptURL || "");
+        const isMod = options && options.type === "module";
+        if (!isMod && sUrl.startsWith("blob:")) {{
+          const wrapperCode = workerShim + "importScripts(" + JSON.stringify(sUrl) + ");";
+          const wrappedBlob = new Blob([wrapperCode], {{ type: "application/javascript" }});
+          return new OrigWorker(URL.createObjectURL(wrappedBlob), options);
+        }}
+      }} catch (_e) {{}}
+      return new OrigWorker(scriptURL, options);
+    }}, "Worker");
+    WrappedWorker.prototype = OrigWorker.prototype;
+    try {{
+      window.Worker = WrappedWorker;
+    }} catch (_e) {{}}
+  }}
+
   const makeRng = (seed) => {{
     let a = seed >>> 0;
     return () => {{
@@ -412,7 +582,6 @@ def build_stealth_init_js(fp: dict) -> str:
     }};
   }};
 
-  // 4. WebGL1 & WebGL2 UNMASKED_VENDOR / UNMASKED_RENDERER
   const patchWebGL = (proto) => {{
     if (!proto || !proto.getParameter) return;
     const origGet = proto.getParameter;
@@ -428,7 +597,6 @@ def build_stealth_init_js(fp: dict) -> str:
   if (typeof WebGLRenderingContext !== "undefined") patchWebGL(WebGLRenderingContext.prototype);
   if (typeof WebGL2RenderingContext !== "undefined") patchWebGL(WebGL2RenderingContext.prototype);
 
-  // 5. Subtle deterministic Canvas 2D noise (consistent per slot seed, visually invisible)
   const perturbImageData = (imgData) => {{
     const d = imgData && imgData.data;
     if (!d || d.length < 16) return;
@@ -487,7 +655,6 @@ def build_stealth_init_js(fp: dict) -> str:
     }}
   }}
 
-  // 6. Subtle deterministic AudioContext perturbation (1e-7 scale)
   if (typeof AudioBuffer !== "undefined" && AudioBuffer.prototype.getChannelData) {{
     const origCh = AudioBuffer.prototype.getChannelData;
     const touched = new WeakSet();
@@ -508,7 +675,6 @@ def build_stealth_init_js(fp: dict) -> str:
     }} catch (_e) {{}}
   }}
 
-  // 7. Sub-pixel ClientRects micro-jitter (±0.0001 px, zero layout impact)
   const rectJitter = ((makeRng(C.seed ^ 0x2EC7)()) - 0.5) * 0.0002;
   if (typeof Element !== "undefined" && Element.prototype.getBoundingClientRect) {{
     const origRect = Element.prototype.getBoundingClientRect;
@@ -523,52 +689,6 @@ def build_stealth_init_js(fp: dict) -> str:
     }}, "getBoundingClientRect");
     try {{
       Object.defineProperty(Element.prototype, "getBoundingClientRect", {{ value: wRect, configurable: true, writable: true }});
-    }} catch (_e) {{}}
-  }}
-
-  // 8. Defense-in-depth WebRTC host/LAN/IPv6 ICE candidate scrubber
-  const isLeakyCandidate = (candStr) => {{
-    if (!candStr || typeof candStr !== "string") return false;
-    if (/\\btyp\\s+host\\b/i.test(candStr)) return true;
-    if (/\\.local\\b/i.test(candStr)) return true;
-    if (/(?:^|\\s)(?:10\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|169\\.254\\.|fe80:|fc00:|fd00:)/i.test(candStr)) return true;
-    return false;
-  }};
-  const OrigRTC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
-  if (typeof OrigRTC === "function") {{
-    const WrappedRTC = maskFn(function RTCPeerConnection(cfg, constraints) {{
-      const pc = new OrigRTC(cfg, constraints);
-      const origAddEv = pc.addEventListener.bind(pc);
-      pc.addEventListener = maskFn(function addEventListener(type, listener, opts) {{
-        if (type === "icecandidate" && typeof listener === "function") {{
-          return origAddEv(type, function (ev) {{
-            if (ev && ev.candidate && isLeakyCandidate(ev.candidate.candidate)) return;
-            return listener.call(this, ev);
-          }}, opts);
-        }}
-        return origAddEv(type, listener, opts);
-      }}, "addEventListener");
-      try {{
-        let userHandler = null;
-        Object.defineProperty(pc, "onicecandidate", {{
-          get() {{ return userHandler; }},
-          set(fn) {{
-            userHandler = fn;
-            origAddEv("icecandidate", function (ev) {{
-              if (!userHandler) return;
-              if (ev && ev.candidate && isLeakyCandidate(ev.candidate.candidate)) return;
-              userHandler.call(this, ev);
-            }});
-          }},
-          configurable: true,
-        }});
-      }} catch (_e) {{}}
-      return pc;
-    }}, "RTCPeerConnection");
-    WrappedRTC.prototype = OrigRTC.prototype;
-    try {{
-      window.RTCPeerConnection = WrappedRTC;
-      if ("webkitRTCPeerConnection" in window) window.webkitRTCPeerConnection = WrappedRTC;
     }} catch (_e) {{}}
   }}
 }})();"""
@@ -787,6 +907,20 @@ def _is_pid_alive(pid: int) -> bool:
         return False
 
 
+def read_active_browser_cdp_port(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> int:
+    """Return active loopback CDP port for this slot's fingerprint browser if recorded and valid."""
+    p = config.slot_paths(slot_id, slots_dir)["browser_cdp_path"]
+    if not os.path.isfile(p):
+        return 0
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        port = int(d.get("cdp_port") or 0)
+        return port if 1024 <= port <= 65535 else 0
+    except Exception:
+        return 0
+
+
 def run_cdp_guardian(
     slot_id: str,
     cdp_port: int,
@@ -796,7 +930,7 @@ def run_cdp_guardian(
     initial_url: str = DEFAULT_CHECK_URL,
     ready_file: str = "",
 ) -> int:
-    """Attach to Chromium's loopback CDP port, inject stealth fingerprint overrides on all tabs, and exit when browser closes."""
+    """Attach to Chromium's loopback CDP port, inject stealth fingerprint overrides on all tabs/workers, and exit when browser closes."""
     paths = config.slot_paths(slot_id, slots_dir)
     if not os.path.isfile(paths["fingerprint_path"]):
         return 2
@@ -804,8 +938,22 @@ def run_cdp_guardian(
         fp = json.load(f)
     init_js = build_stealth_init_js(fp)
 
+    # Record active loopback CDP port so slot_audit.py allows ONLY this loopback debug port for browser_pids
+    cdp_state_path = paths["browser_cdp_path"]
+    try:
+        os.makedirs(os.path.dirname(cdp_state_path), exist_ok=True)
+        with open(cdp_state_path, "w", encoding="utf-8") as cf:
+            json.dump({"cdp_port": int(cdp_port), "browser_pid": int(browser_pid), "ts": time.time()}, cf)
+    except OSError:
+        pass
+
     ws_url = _fetch_browser_ws_url(cdp_port, timeout=10.0)
     if not ws_url:
+        try:
+            if os.path.isfile(cdp_state_path):
+                os.remove(cdp_state_path)
+        except OSError:
+            pass
         return 3
 
     ws = SimpleWebSocketClient(ws_url, timeout=5.0)
@@ -822,11 +970,15 @@ def run_cdp_guardian(
         ws.send_text(json.dumps(payload, ensure_ascii=True))
         return msg_id
 
-    def _apply_to_session(session_id: str, target_url: str = "") -> None:
+    def _apply_to_session(session_id: str, target_type: str = "page", target_url: str = "") -> None:
         nonlocal navigated_first
         if not session_id or session_id in configured_sessions:
             return
         configured_sessions.add(session_id)
+        if target_type in ("worker", "shared_worker", "service_worker"):
+            _send("Emulation.setTimezoneOverride", {"timezoneId": str(fp.get("timezone") or "America/Los_Angeles")}, session_id=session_id)
+            _send("Emulation.setLocaleOverride", {"locale": str(fp.get("locale") or "en-US")}, session_id=session_id)
+            return
         nav = ""
         if (not navigated_first) and initial_url and target_url in ("", "about:blank", "chrome://newtab/", "edge://newtab/"):
             nav = initial_url
@@ -859,15 +1011,16 @@ def run_cdp_guardian(
                 if ev.get("id") == get_targets_id:
                     infos = (ev.get("result") or {}).get("targetInfos") or []
                     for info in infos:
-                        if info.get("type") == "page" and info.get("targetId"):
+                        if info.get("type") in ("page", "worker", "shared_worker", "service_worker") and info.get("targetId"):
                             _send("Target.attachToTarget", {"targetId": info["targetId"], "flatten": True})
 
                 elif method == "Target.attachedToTarget":
                     sess = str(params.get("sessionId") or "")
                     tinfo = params.get("targetInfo") or {}
-                    if tinfo.get("type") in ("page", "iframe", ""):
-                        _apply_to_session(sess, str(tinfo.get("url") or ""))
-                        if not ready_written and ready_file:
+                    ttype = str(tinfo.get("type") or "page")
+                    if ttype in ("page", "iframe", "worker", "shared_worker", "service_worker", ""):
+                        _apply_to_session(sess, ttype, str(tinfo.get("url") or ""))
+                        if not ready_written and ready_file and ttype in ("page", ""):
                             try:
                                 with open(ready_file, "w", encoding="utf-8") as rf:
                                     json.dump({"ok": True, "cdp_port": cdp_port, "session_id": sess, "ts": time.time()}, rf)
@@ -877,7 +1030,7 @@ def run_cdp_guardian(
 
                 elif method == "Target.targetCreated":
                     tinfo = params.get("targetInfo") or {}
-                    if tinfo.get("type") == "page" and tinfo.get("targetId"):
+                    if tinfo.get("type") in ("page", "worker", "shared_worker", "service_worker") and tinfo.get("targetId"):
                         _send("Target.attachToTarget", {"targetId": tinfo["targetId"], "flatten": True})
 
             # Fallback mark ready after 2.5s if attached
@@ -895,6 +1048,11 @@ def run_cdp_guardian(
         return 0
     finally:
         ws.close()
+        try:
+            if os.path.isfile(cdp_state_path):
+                os.remove(cdp_state_path)
+        except OSError:
+            pass
     return 0
 
 

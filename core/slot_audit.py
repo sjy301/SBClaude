@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 import env_cleaner
 import platform_util
+import slot_browser_fp
 import slot_guard
 import slot_mihomo
 import slot_watchdog
@@ -24,30 +25,69 @@ DEFAULT_ANTHROPIC_ENDPOINTS = (
     "https://api.anthropic.com/v1/messages",
     "https://platform.claude.com/",
 )
+CLAUDE_PURITY_ENDPOINTS = (
+    "https://claude.ai/",
+    "https://api.anthropic.com/v1/messages",
+    "https://platform.claude.com/",
+)
 
 
-def classify_tcp_connection(remote_addr: str, remote_port: int, state: str, allowed_port: int) -> tuple[bool, str]:
+def classify_tcp_connection(
+    remote_addr: str,
+    remote_port: int,
+    state: str,
+    allowed_port: int,
+    *,
+    local_addr: str = "",
+    local_port: int = 0,
+    extra_loopback_ports: tuple[int, ...] = (),
+) -> tuple[bool, str]:
     st = str(state or "").strip().lower()
     raddr = str(remote_addr or "").strip()
     rport = int(remote_port or 0)
-    if st == "bound" and rport == 0 and raddr in ("0.0.0.0", "::", ""):
-        return True, "未建立外连(Bound)"
+    laddr = str(local_addr or "").strip()
+    lport = int(local_port or 0)
+    if st in ("bound", "listen") and rport == 0 and raddr in ("0.0.0.0", "::", "127.0.0.1", ""):
+        return True, "本地监听/未建外连"
     if raddr == "127.0.0.1" and rport == int(allowed_port):
         return True, f"专属端口 127.0.0.1:{allowed_port}"
+    if raddr == "127.0.0.1" and extra_loopback_ports:
+        if rport in extra_loopback_ports or (laddr == "127.0.0.1" and lport in extra_loopback_ports):
+            cdp_p = rport if rport in extra_loopback_ports else lport
+            return True, f"回环 CDP 守护 127.0.0.1:{cdp_p}"
     return False, f"高危: 异常连接 {raddr}:{rport} ({state})"
 
 
 def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str = config.SLOTS_DIR) -> dict:
     sid = config.validate_slot_id(slot_id)
     rt = slot_watchdog.is_slot_running(sid, slots_dir)
-    app_pids, cli_pids = rt["app_pids"], rt["cli_pids"]
-    all_pids = sorted(set(app_pids + cli_pids))
+    app_pids = rt.get("app_pids", [])
+    cli_pids = rt.get("cli_pids", [])
+    browser_pids = rt.get("browser_pids", [])
+    all_pids = sorted(set(app_pids + cli_pids + browser_pids))
     pid_role = {p: "Desktop" for p in app_pids}
     for p in cli_pids:
         pid_role[p] = "CLI"
+    for p in browser_pids:
+        pid_role[p] = "Browser"
 
     if not all_pids:
-        return {"ok": True, "running": False, "app_count": 0, "cli_count": 0, "total_procs": 0, "established_safe": 0, "unsafe_count": 0, "udp_count": 0, "connections": []}
+        return {
+            "ok": True,
+            "running": False,
+            "app_count": 0,
+            "cli_count": 0,
+            "browser_count": 0,
+            "total_procs": 0,
+            "established_safe": 0,
+            "safe_count": 0,
+            "unsafe_count": 0,
+            "udp_count": 0,
+            "connections": [],
+        }
+
+    cdp_port = slot_browser_fp.read_active_browser_cdp_port(sid, slots_dir) if browser_pids else 0
+    browser_extra_ports = (cdp_port,) if cdp_port > 0 else ()
 
     conns: list[dict] = []
     established_safe = unsafe_count = udp_count = 0
@@ -68,21 +108,27 @@ def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str 
                 if len(parts) < 6:
                     continue
                 pid, local_ep, raddr, rport, state = int(parts[1]), parts[2], parts[3], (int(parts[4]) if parts[4].isdigit() else 0), parts[5]
-                if state.lower() == "bound" and rport == 0 and raddr in ("0.0.0.0", "::", ""):
+                role = pid_role.get(pid, "Slot")
+                if state.lower() in ("bound", "listen") and rport == 0 and raddr in ("0.0.0.0", "::", "127.0.0.1", ""):
                     continue
-                safe, label = classify_tcp_connection(raddr, rport, state, allowed_port)
+                lh, lp_s = local_ep.rsplit(":", 1) if ":" in local_ep else (local_ep, "0")
+                lp = int(lp_s) if lp_s.isdigit() else 0
+                extra_ports = browser_extra_ports if role == "Browser" else ()
+                safe, label = classify_tcp_connection(raddr, rport, state, allowed_port, local_addr=lh, local_port=lp, extra_loopback_ports=extra_ports)
                 if safe:
                     established_safe += 1
                 else:
                     unsafe_count += 1
-                conns.append({"pid": pid, "role": pid_role.get(pid, "Slot"), "proto": "TCP", "local": local_ep, "remote": f"{raddr}:{rport}", "state": state, "safe": safe, "label": label})
+                conns.append({"pid": pid, "role": role, "process": role, "proto": "TCP", "local": local_ep, "remote": f"{raddr}:{rport}", "state": state, "safe": safe, "label": label})
             elif ln.startswith("UDP|"):
                 parts = ln.split("|")
                 if len(parts) < 3:
                     continue
+                pid = int(parts[1])
+                role = pid_role.get(pid, "Slot")
                 udp_count += 1
                 unsafe_count += 1
-                conns.append({"pid": int(parts[1]), "role": pid_role.get(int(parts[1]), "Slot"), "proto": "UDP", "local": parts[2], "remote": "*:*", "state": "UDP", "safe": False, "label": "高危: 检测到 UDP 端点!"})
+                conns.append({"pid": pid, "role": role, "process": role, "proto": "UDP", "local": parts[2], "remote": "*:*", "state": "UDP", "safe": False, "label": "高危: 检测到 UDP 端点!"})
     else:
         pid_csv = ",".join(str(p) for p in all_pids)
         res = platform_util.run_quiet(["lsof", "-nP", "-a", "-p", pid_csv, "-i"], timeout=6)
@@ -91,22 +137,26 @@ def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str 
             if len(parts) < 9 or not parts[1].isdigit():
                 continue
             pid = int(parts[1])
+            role = pid_role.get(pid, "Slot")
             proto = parts[7].upper()
             name = parts[8]
             if proto == "UDP":
                 udp_count += 1
                 unsafe_count += 1
-                conns.append({"pid": pid, "role": pid_role.get(pid, "Slot"), "proto": "UDP", "local": name, "remote": "*:*", "state": "UDP", "safe": False, "label": "高危: 检测到 UDP 端点!"})
+                conns.append({"pid": pid, "role": role, "process": role, "proto": "UDP", "local": name, "remote": "*:*", "state": "UDP", "safe": False, "label": "高危: 检测到 UDP 端点!"})
             elif "->" in name:
                 loc, rem = name.split("->", 1)
+                lh, lp_s = loc.rsplit(":", 1) if ":" in loc else (loc, "0")
+                lp = int(lp_s) if lp_s.isdigit() else 0
                 rh, rp_s = rem.rsplit(":", 1) if ":" in rem else (rem, "0")
                 rp = int(rp_s) if rp_s.isdigit() else 0
-                safe, label = classify_tcp_connection(rh, rp, "ESTABLISHED", allowed_port)
+                extra_ports = browser_extra_ports if role == "Browser" else ()
+                safe, label = classify_tcp_connection(rh, rp, "ESTABLISHED", allowed_port, local_addr=lh, local_port=lp, extra_loopback_ports=extra_ports)
                 if safe:
                     established_safe += 1
                 else:
                     unsafe_count += 1
-                conns.append({"pid": pid, "role": pid_role.get(pid, "Slot"), "proto": "TCP", "local": loc, "remote": rem, "state": "ESTABLISHED", "safe": safe, "label": label})
+                conns.append({"pid": pid, "role": role, "process": role, "proto": "TCP", "local": loc, "remote": rem, "state": "ESTABLISHED", "safe": safe, "label": label})
 
     conns.sort(key=lambda x: (x["safe"], x["role"], x["remote"]))
     return {
@@ -114,8 +164,10 @@ def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str 
         "running": True,
         "app_count": len(app_pids),
         "cli_count": len(cli_pids),
+        "browser_count": len(browser_pids),
         "total_procs": len(all_pids),
         "established_safe": established_safe,
+        "safe_count": established_safe,
         "unsafe_count": unsafe_count,
         "udp_count": udp_count,
         "connections": conns[:80],
@@ -165,6 +217,105 @@ def probe_anthropic_endpoints_via_local_port(
                 except Exception:
                     pass
     return all_clean, " | ".join(parts)
+
+
+def run_slot_purity_check(
+    slot: dict,
+    *,
+    slots_dir: str = config.SLOTS_DIR,
+    store: config.SlotStore | None = None,
+    geo_url_override: str | None = None,
+    endpoints: tuple[str, ...] = CLAUDE_PURITY_ENDPOINTS,
+    probe_urls: tuple[str, str] = slot_guard.DEFAULT_PROBES,
+    ssl_context: ssl.SSLContext | None = None,
+    allow_non_public: bool = False,
+) -> dict:
+    """Pre-registration IP purity & Anthropic Cloudflare reachability check strictly via 127.0.0.1:<slot_port>."""
+    sid = slot["id"]
+    port = int(slot["local_port"])
+    paths = config.slot_paths(sid, slots_dir)
+    mode = str(slot.get("mode") or "mihomo").lower()
+
+    temp_mihomo = temp_proxy = temp_thread = None
+    if not slot_guard.is_local_port_open(port, timeout=0.4) and store is not None:
+        if mode == "mihomo":
+            temp_mihomo = slot_mihomo.ManagedMihomoProcess(port, store.decrypt_upstream(slot), paths["mihomo_dir"])
+            temp_mihomo.start(wait_timeout=8.0)
+        elif mode == "bridge":
+            temp_proxy = SlotProxyServer(port, store.decrypt_upstream(slot))
+            temp_thread = threading.Thread(target=temp_proxy.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
+            temp_thread.start()
+
+    try:
+        if not slot_guard.is_local_port_open(port, timeout=0.6):
+            raise RuntimeError(f"专属端口 127.0.0.1:{port} 未监听，无法执行出口纯净度体检")
+
+        pr = slot_guard.probe_exit_ip_via_local_port(
+            port,
+            probe_urls=probe_urls,
+            timeout=10.0,
+            ssl_context=ssl_context,
+            allow_non_public=allow_non_public,
+        )
+        ip_match = bool(pr.get("ok")) and pr.get("ip") == slot["expected_exit_ip"]
+        measured_ip = str(pr.get("ip") or slot["expected_exit_ip"])
+        geo = slot_guard.fetch_exit_ip_geo(
+            port,
+            measured_ip,
+            geo_url_override=geo_url_override,
+            force_refresh=True,
+            timeout=8.0,
+        )
+        anth_ok, anth_detail = probe_anthropic_endpoints_via_local_port(
+            port,
+            endpoints=endpoints,
+            timeout=10.0,
+            ssl_context=ssl_context,
+        )
+
+        warnings: list[str] = []
+        if not ip_match:
+            warnings.append(f"出口不匹配或探测异常（实测={pr.get('ip') or pr.get('error')}，绑定={slot['expected_exit_ip']}）")
+        for r in geo.get("purity_reasons") or []:
+            warnings.append(r)
+        if not anth_ok:
+            warnings.append(f"Anthropic/Claude 端点疑似 Cloudflare 拦截或超时：{anth_detail}")
+
+        if geo.get("blocked") or not ip_match:
+            grade, grade_label = "risk", "高危不建议注册"
+        elif geo.get("purity") == "warn" or not anth_ok:
+            grade, grade_label = "warn", "存在风控预警（建议谨慎或换纯净住宅 IP）"
+        else:
+            grade, grade_label = "clean", "住宅纯净 · 可安全注册/使用"
+
+        slot_guard.append_slot_log(
+            sid,
+            f"[PurityCheck] {grade_label} | IP={measured_ip} | ISP={geo.get('isp', '')} | hosting={geo.get('hosting')} proxy={geo.get('proxy')} | {anth_detail}",
+            "OK" if grade == "clean" else ("WARN" if grade == "warn" else "ERROR"),
+            slots_dir,
+        )
+        return {
+            "ok": True,
+            "slot_id": sid,
+            "ready": grade == "clean",
+            "grade": grade,
+            "grade_label": grade_label,
+            "ip_match": ip_match,
+            "measured_ip": measured_ip,
+            "ms": pr.get("ms", 0),
+            "geo": geo,
+            "anthropic_ok": anth_ok,
+            "anthropic_detail": anth_detail,
+            "warnings": warnings,
+            "checked_at": time.strftime("%H:%M:%S"),
+        }
+    finally:
+        if temp_proxy is not None:
+            temp_proxy.shutdown_and_sever()
+        if temp_thread is not None:
+            temp_thread.join(timeout=2.0)
+        if temp_mihomo is not None:
+            temp_mihomo.stop()
 
 
 def audit_subprocess_proxy_inheritance(slot: dict, slots_dir: str = config.SLOTS_DIR) -> tuple[bool, str]:

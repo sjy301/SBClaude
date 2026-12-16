@@ -59,6 +59,7 @@ class PanelState:
         self.lock = threading.Lock()
         self.last_gates: dict[str, dict] = {}
         self.last_audits: dict[str, dict] = {}
+        self.last_purities: dict[str, dict] = {}
         self.fw_cache: dict[str, tuple[float, dict]] = {}
         self.fw_ttl = 20.0
         self.env_cache: tuple[float, dict] = (0.0, {})
@@ -131,6 +132,7 @@ def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, 
     with state.lock:
         last_gate = state.last_gates.get(sid)
         last_audit = state.last_audits.get(sid)
+        last_purity = state.last_purities.get(sid)
     return {
         "id": sid,
         "name": slot["name"],
@@ -161,6 +163,7 @@ def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, 
         "cnt_48h": cnt_48h,
         "last_gate": last_gate,
         "last_audit": last_audit,
+        "last_purity": last_purity,
         "logs": _read_tail_logs(sid, state.slots_dir, 80),
     }
 
@@ -181,7 +184,7 @@ def build_sanitized_diagnostic_report(state: PanelState, slot_id: str = "") -> s
     slots = ov.get("slots") or []
     slot = next((s for s in slots if s["id"] == slot_id), slots[0] if slots else None)
     lines = [
-        "### SBClaude v2.3 脱敏诊断报告（已自动打码全部公网 IP，不含任何代理密码或账号邮箱）",
+        "### SBClaude v2.4 脱敏诊断报告（已自动打码全部公网 IP，不含任何代理密码或账号邮箱）",
         f"- **OS / Platform**: `{ov['platform']}` (`{sys.platform}`)",
         f"- **Python**: `{sys.version.split()[0]}`",
         f"- **Mihomo 就绪**: `{ov['mihomo_ready']}` | **严格模式**: `{ov['strict_mode']}` | **开机自启**: `{ov['autostart_enabled']}`",
@@ -230,7 +233,7 @@ def build_overview(state: PanelState) -> dict:
 
     return {
         "ok": True,
-        "version": "2.3.0",
+        "version": "2.4.0",
         "edition": "app" if config.IS_FROZEN else "lite",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
         "host_os_kind": slot_browser_fp.current_host_os_kind(),
@@ -749,7 +752,7 @@ def make_handler(state: PanelState):
                     self._send_json(200, {
                         "ok": True,
                         "app": "SBClaude",
-                        "version": "2.3.0",
+                        "version": "2.4.0",
                         "edition": "app" if config.IS_FROZEN else "lite",
                         "pid": os.getpid(),
                         "port": state.port,
@@ -808,15 +811,32 @@ def make_handler(state: PanelState):
                     paths = config.slot_paths(slot["id"], state.slots_dir)
                     bdir_mb = round(slot_account._dir_size_bytes(paths["browser_data_dir"], use_cache=False) / (1024 * 1024), 2) if os.path.isdir(paths["browser_data_dir"]) else 0.0
                     rt = slot_watchdog.is_slot_running(slot["id"], state.slots_dir)
+                    login_st = slot_guard.detect_slot_logged_in(slot["id"], state.slots_dir)
+                    with state.lock:
+                        last_purity = state.last_purities.get(slot["id"])
+                    standby_ips = [
+                        {
+                            "id": it["id"],
+                            "label": it["label"],
+                            "expected_exit_ip": it["expected_exit_ip"],
+                            "mode": it.get("mode", "mihomo"),
+                            "tz": it.get("tz", "America/Los_Angeles"),
+                        }
+                        for it in state.ip_pool.list_items()
+                    ]
                     self._send_json(200, {
                         "ok": True,
                         "slot_id": slot["id"],
                         "slot_name": slot["name"],
                         "expected_exit_ip": slot["expected_exit_ip"],
+                        "logged_in": bool(login_st.get("logged_in")),
+                        "geo": geo,
+                        "last_purity": last_purity,
                         "fingerprint": fp,
                         "browser_data_mb": bdir_mb,
                         "browser_running": bool(rt.get("browser_running")),
                         "available_browsers": platform_util.list_installed_chromium_browsers(),
+                        "standby_ips": standby_ips,
                         "check_url": slot_browser_fp.DEFAULT_CHECK_URL,
                     })
                     return
@@ -1168,6 +1188,7 @@ def make_handler(state: PanelState):
                         raise ValueError("未找到槽位")
                     geo = slot_guard.get_cached_geo(slot["expected_exit_ip"])
                     bpref = body.get("browser_pref")
+                    fp_mode = body.get("fp_mode")
                     regen = bool(body.get("regenerate"))
                     fp = slot_browser_fp.ensure_slot_fingerprint(
                         slot,
@@ -1175,8 +1196,65 @@ def make_handler(state: PanelState):
                         geo=geo,
                         force_new=regen,
                         browser_pref=str(bpref) if bpref else None,
+                        fp_mode=str(fp_mode) if fp_mode else None,
                     )
-                    self._send_json(200, {"ok": True, "fingerprint": fp, "message": "已重新生成同系统自适应指纹 ✅" if regen else "已保存浏览器内核偏好 ✅"})
+                    msg = (
+                        "已重新生成同系统自适应指纹 ✅"
+                        if regen
+                        else (f"已切换为「{fp['fp_mode_label']}」 ✅" if fp_mode else "已保存浏览器内核偏好 ✅")
+                    )
+                    self._send_json(200, {"ok": True, "fingerprint": fp, "message": msg})
+                    return
+
+                if path == "/api/slot/purity_check":
+                    slot = state.store.get(str(body.get("slot_id") or ""))
+                    if not slot:
+                        raise ValueError("未找到槽位")
+                    res = slot_audit.run_slot_purity_check(slot, slots_dir=state.slots_dir, store=state.store)
+                    with state.lock:
+                        state.last_purities[slot["id"]] = res
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/slot/swap_ip_retry":
+                    sid = config.validate_slot_id(str(body.get("slot_id") or ""))
+                    pool_id = str(body.get("pool_id") or "").strip()
+                    if pool_id:
+                        pool_item = state.ip_pool.get(pool_id)
+                        if not pool_item:
+                            raise ValueError(f"未找到备用静态住宅 IP: {pool_id}")
+                        mode = str(pool_item.get("mode") or "mihomo")
+                        up_raw = state.ip_pool.decrypt_upstream_raw(pool_item)
+                        route_style = str(pool_item.get("route_style") or "self_hosted")
+                        exp_at = str(body.get("expire_at") or pool_item.get("expire_at") or "")
+                        new_exit_ip = str(body.get("expected_exit_ip") or pool_item.get("expected_exit_ip") or "")
+                        new_tz = str(body.get("tz") or pool_item.get("tz") or "")
+                    else:
+                        mode, up_raw, route_style, exp_at = _resolve_upstream_from_body(state, body)
+                        new_exit_ip = str(body.get("expected_exit_ip") or "").strip()
+                        new_tz = str(body.get("tz") or "").strip()
+                    if not new_exit_ip:
+                        raise ValueError("请先实测新代理的出口公网 IP，或从备用 IP 池选择")
+                    res = slot_watchdog.swap_unlogged_slot_ip_and_retry(
+                        state.store,
+                        sid,
+                        mode=mode,
+                        expected_exit_ip=new_exit_ip,
+                        upstream_raw=up_raw,
+                        tz=new_tz,
+                        lang=str(body.get("lang") or ""),
+                        expire_at=exp_at,
+                        route_style=route_style,
+                        slots_dir=state.slots_dir,
+                        slots_json=state.slots_json,
+                        relaunch=bool(body.get("relaunch", False)),
+                    )
+                    if pool_id and body.get("consume_pool", True):
+                        state.ip_pool.remove(pool_id)
+                    state.invalidate_fw_cache(sid)
+                    with state.lock:
+                        state.last_purities.pop(sid, None)
+                    self._send_json(200, res)
                     return
 
                 if path == "/api/slot/fingerprint/reset":

@@ -965,6 +965,44 @@ rules:
                 self.assertFalse(os.path.exists(dirty_cookie))
                 self.assertEqual(rfpr["fingerprint"]["browser_pref"], "edge")
                 self.assertNotEqual(rfpr["fingerprint"]["seed"], orig_seed)
+
+                # v2.4 fp_mode switch + unlogged swap_ip_retry + logged-in hard refusal
+                c.request("POST", "/api/slot/fingerprint/update", body=json.dumps({"slot_id": "slot-1", "fp_mode": "multi_spoof"}), headers={"Content-Type": "application/json"})
+                rfpm = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(rfpm["ok"])
+                self.assertEqual(rfpm["fingerprint"]["fp_mode"], "multi_spoof")
+
+                # Add a fresh standby IP and swap unlogged slot-1 to it
+                c.request("POST", "/api/routes/save", body=json.dumps({
+                    "label": "Fresh-Swap-IP",
+                    "mode": "bridge",
+                    "expected_exit_ip": "1.2.3.5",
+                    "upstream_raw": "1.2.3.5:10800:su:sp",
+                    "tz": "Asia/Tokyo",
+                }), headers={"Content-Type": "application/json"})
+                sw_pool = json.loads(c.getresponse().read().decode("utf-8"))["item"]
+                c.request("POST", "/api/slot/swap_ip_retry", body=json.dumps({
+                    "slot_id": "slot-1",
+                    "pool_id": sw_pool["id"],
+                    "relaunch": False,
+                }), headers={"Content-Type": "application/json"})
+                rsw = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(rsw["ok"])
+                self.assertEqual(rsw["new_ip"], "1.2.3.5")
+                self.assertEqual(state.store.get("slot-1")["expected_exit_ip"], "1.2.3.5")
+
+                # Once slot-1 is logged in, swap_ip_retry MUST refuse with 400 to prevent cross-account taint
+                pdir_1 = config.slot_paths("slot-1", sdir)["profile_dir"]
+                os.makedirs(pdir_1, exist_ok=True)
+                with open(os.path.join(pdir_1, ".claude.json"), "w", encoding="utf-8") as cf:
+                    cf.write('{"oauthAccount":{"emailAddress":"logged@example.com"}}')
+                c.request("POST", "/api/slot/swap_ip_retry", body=json.dumps({
+                    "slot_id": "slot-1", "mode": "bridge", "expected_exit_ip": "1.2.3.4",
+                    "upstream_raw": "1.2.3.4:10800:u:p", "relaunch": False,
+                }), headers={"Content-Type": "application/json"})
+                rsw_deny = c.getresponse()
+                rsw_deny.read()
+                self.assertEqual(rsw_deny.status, 400)
                 c.close()
             finally:
                 srv.shutdown()
@@ -1222,6 +1260,126 @@ proxy-groups:
             # 7) Internal frozen dispatcher supports --internal-slot_browser_fp
             cmd_fp = platform_util.build_internal_cmd("slot_browser_fp", ["--slot", "slot-fp"], frozen_override=True)
             self.assertEqual(cmd_fp[1:], ["--internal-slot_browser_fp", "--slot", "slot-fp"])
+
+    def test_v24_vm_grade_hardening_dual_mode_audit_env_mihomo_purity(self):
+        slot = {
+            "id": "slot-vm",
+            "name": "VM Hardened",
+            "mode": "external",
+            "local_port": 18266,
+            "expected_exit_ip": "8.8.8.8",
+            "tz": "America/Los_Angeles",
+            "lang": "en-US",
+        }
+        # 1) Dual-mode stealth_native (default) vs multi_spoof (with Blob Worker sync)
+        fp_native = slot_browser_fp.generate_slot_fingerprint(slot, os_kind="windows", seed=777)
+        self.assertEqual(fp_native["fp_mode"], "stealth_native")
+        js_native = slot_browser_fp.build_stealth_init_js(fp_native)
+        self.assertIn("getBattery", js_native)
+        self.assertIn("enumerateDevices", js_native)
+        self.assertIn('if (C.mode !== "multi_spoof") return;', js_native)
+
+        fp_multi = slot_browser_fp.generate_slot_fingerprint(slot, os_kind="macos", fp_mode="multi_spoof", seed=777)
+        self.assertEqual(fp_multi["fp_mode"], "multi_spoof")
+        js_multi = slot_browser_fp.build_stealth_init_js(fp_multi)
+        self.assertIn("WrappedWorker", js_multi)
+        self.assertIn("importScripts(", js_multi)
+
+        # 2) Browser socket audit: allows slot port + loopback CDP (both directions), blocks other ports & public IPs
+        self.assertTrue(slot_audit.classify_tcp_connection("127.0.0.1", 18266, "Established", 18266)[0])
+        self.assertTrue(
+            slot_audit.classify_tcp_connection(
+                "127.0.0.1", 59123, "Established", 18266,
+                local_addr="127.0.0.1", local_port=45123, extra_loopback_ports=(45123,),
+            )[0]
+        )
+        self.assertFalse(
+            slot_audit.classify_tcp_connection(
+                "127.0.0.1", 7890, "Established", 18266,
+                local_addr="127.0.0.1", local_port=59124, extra_loopback_ports=(45123,),
+            )[0]
+        )
+        self.assertFalse(
+            slot_audit.classify_tcp_connection(
+                "160.79.104.10", 443, "Established", 18266,
+                local_addr="192.168.1.1", local_port=59125, extra_loopback_ports=(45123,),
+            )[0]
+        )
+        # Non-browser roles (extra_loopback_ports=()) must NOT pass CDP loopback sockets
+        self.assertFalse(
+            slot_audit.classify_tcp_connection(
+                "127.0.0.1", 59123, "Established", 18266,
+                local_addr="127.0.0.1", local_port=45123, extra_loopback_ports=(),
+            )[0]
+        )
+
+        # 3) Virtual sandbox env isolation (blank gitconfig, XDG, full proxy vars; never clobbers USERPROFILE/HOME)
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = os.path.join(tmp, "slots")
+            env = slot_watchdog.build_slot_process_env(slot, slots_dir=sdir)
+            paths = config.slot_paths("slot-vm", sdir)
+            self.assertTrue(os.path.isfile(paths["gitconfig_path"]))
+            self.assertEqual(env["GIT_CONFIG_GLOBAL"], paths["gitconfig_path"])
+            self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+            self.assertEqual(env["XDG_CACHE_HOME"], paths["xdg_cache_dir"])
+            self.assertEqual(env["PIP_PROXY"], "http://127.0.0.1:18266")
+            self.assertEqual(env["UV_HTTPS_PROXY"], "http://127.0.0.1:18266")
+            self.assertEqual(env["LC_ALL"], "en_US.UTF-8")
+
+        # 4) Mihomo hardened rules include full UDP reject, CGNAT 100.64.0.0/10 reject, and domestic DoH reject
+        ym, _ = slot_mihomo.build_mihomo_config_yaml(18266, "1.2.3.4:10800:u:p")
+        self.assertIn("NETWORK,UDP,REJECT", ym)
+        self.assertIn("IP-CIDR,100.64.0.0/10,REJECT,no-resolve", ym)
+        self.assertIn("DOMAIN-SUFFIX,dns.alidns.com,REJECT", ym)
+
+        # 5) IP Purity classification + live loopback purity_check
+        self.assertEqual(slot_guard.assess_ip_purity({"ok": True, "blocked": False, "country": "US", "hosting": False, "proxy": False})["purity"], "clean")
+        self.assertEqual(slot_guard.assess_ip_purity({"ok": True, "blocked": False, "country": "US", "hosting": True, "proxy": False})["purity"], "warn")
+        self.assertEqual(slot_guard.assess_ip_purity({"ok": False, "blocked": True, "country": "CN", "hosting": False, "proxy": False})["purity"], "risk")
+
+        class _PurityMockSrv(BaseHTTPRequestHandler):
+            def log_message(self, *a): return
+            def do_GET(self):
+                if self.path == "/ip":
+                    self.send_response(200); self.end_headers(); self.wfile.write(b"8.8.8.8")
+                elif self.path == "/geo-clean":
+                    body = json.dumps({"status": "success", "countryCode": "US", "regionName": "CA", "city": "LA", "timezone": "America/Los_Angeles", "isp": "Home Fiber", "hosting": False, "proxy": False, "mobile": False}).encode()
+                    self.send_response(200); self.end_headers(); self.wfile.write(body)
+                elif self.path == "/geo-dc":
+                    body = json.dumps({"status": "success", "countryCode": "US", "regionName": "CA", "city": "LA", "timezone": "America/Los_Angeles", "isp": "Cloud VPS", "hosting": True, "proxy": False, "mobile": False}).encode()
+                    self.send_response(200); self.end_headers(); self.wfile.write(body)
+                else:
+                    self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+
+        psrv = ThreadingHTTPServer(("127.0.0.1", 0), _PurityMockSrv)
+        pport = psrv.server_address[1]
+        threading.Thread(target=psrv.serve_forever, daemon=True).start()
+        mh = _MockHttpProxy()
+        threading.Thread(target=mh.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                sdir = os.path.join(tmp, "slots")
+                slot_live = dict(slot, local_port=mh.port)
+                r_clean = slot_audit.run_slot_purity_check(
+                    slot_live, slots_dir=sdir,
+                    geo_url_override=f"http://127.0.0.1:{pport}/geo-clean",
+                    endpoints=(f"http://127.0.0.1:{pport}/ok",),
+                    probe_urls=(f"http://127.0.0.1:{pport}/ip", f"http://127.0.0.1:{pport}/ip"),
+                )
+                self.assertTrue(r_clean["ready"])
+                self.assertEqual(r_clean["grade"], "clean")
+
+                r_dc = slot_audit.run_slot_purity_check(
+                    slot_live, slots_dir=sdir,
+                    geo_url_override=f"http://127.0.0.1:{pport}/geo-dc",
+                    endpoints=(f"http://127.0.0.1:{pport}/ok",),
+                    probe_urls=(f"http://127.0.0.1:{pport}/ip", f"http://127.0.0.1:{pport}/ip"),
+                )
+                self.assertFalse(r_dc["ready"])
+                self.assertEqual(r_dc["grade"], "warn")
+        finally:
+            mh.shutdown(); mh.server_close()
+            psrv.shutdown(); psrv.server_close()
 
     def test_repo_privacy_sanitization(self):
         """Assert ZERO real secrets, private keys, personal paths, or non-allowlisted public IPs exist anywhere in the repo."""

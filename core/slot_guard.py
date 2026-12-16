@@ -91,13 +91,36 @@ def set_lock_state(slot_id: str, locked: bool, reason: str = "", slots_dir: str 
     return state
 
 
+def _locale_to_posix_utf8(lang: str) -> str:
+    clean = str(lang or "en-US").strip().replace("-", "_")
+    if not clean or "_" not in clean:
+        return "en_US.UTF-8"
+    return f"{clean}.UTF-8"
+
+
+def ensure_slot_sandbox_env_files(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str, str]:
+    """Create isolated per-slot env directories & blank gitconfig (prevents host ~/.gitconfig personal email leaks)."""
+    paths = config.slot_paths(slot_id, slots_dir)
+    for d in (
+        paths["env_dir"], paths["appdata_dir"], paths["localappdata_dir"], paths["temp_dir"],
+        paths["xdg_cache_dir"], paths["xdg_data_dir"], paths["xdg_state_dir"], paths["npm_cache_dir"],
+    ):
+        os.makedirs(d, exist_ok=True)
+    if not os.path.isfile(paths["gitconfig_path"]):
+        with open(paths["gitconfig_path"], "w", encoding="utf-8", newline="\n") as f:
+            f.write("# SBClaude isolated per-slot gitconfig (blocks host ~/.gitconfig email/proxy leaks)\n")
+    return paths
+
+
 def required_slot_env(slot: dict, slots_dir: str = config.SLOTS_DIR, blocker_script: str = config.BLOCKER_SCRIPT) -> dict[str, str]:
     paths = config.slot_paths(slot["id"], slots_dir)
     proxy_url = f"http://127.0.0.1:{int(slot['local_port'])}"
+    posix_loc = _locale_to_posix_utf8(str(slot.get("lang") or "en-US"))
     return {
         "HTTP_PROXY": proxy_url,
         "HTTPS_PROXY": proxy_url,
         "ALL_PROXY": proxy_url,
+        "FTP_PROXY": proxy_url,
         "http_proxy": proxy_url,
         "https_proxy": proxy_url,
         "all_proxy": proxy_url,
@@ -110,7 +133,18 @@ def required_slot_env(slot: dict, slots_dir: str = config.SLOTS_DIR, blocker_scr
         "GLOBAL_AGENT_HTTPS_PROXY": proxy_url,
         "npm_config_proxy": proxy_url,
         "npm_config_https_proxy": proxy_url,
+        "NPM_CONFIG_CACHE": paths["npm_cache_dir"],
+        "PIP_PROXY": proxy_url,
+        "UV_HTTP_PROXY": proxy_url,
+        "UV_HTTPS_PROXY": proxy_url,
+        "YARN_HTTP_PROXY": proxy_url,
+        "YARN_HTTPS_PROXY": proxy_url,
         "CLAUDE_CONFIG_DIR": paths["profile_dir"],
+        "GIT_CONFIG_GLOBAL": paths["gitconfig_path"],
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "XDG_CACHE_HOME": paths["xdg_cache_dir"],
+        "XDG_DATA_HOME": paths["xdg_data_dir"],
+        "XDG_STATE_HOME": paths["xdg_state_dir"],
         "DISABLE_TELEMETRY": "1",
         "DO_NOT_TRACK": "1",
         "DISABLE_AUTOUPDATER": "1",
@@ -118,7 +152,8 @@ def required_slot_env(slot: dict, slots_dir: str = config.SLOTS_DIR, blocker_scr
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
         "BROWSER": blocker_script,
         "TZ": str(slot.get("tz") or "America/Los_Angeles"),
-        "LANG": "en_US.UTF-8",
+        "LANG": posix_loc,
+        "LC_ALL": posix_loc,
     }
 
 
@@ -143,7 +178,7 @@ def required_permissions_deny() -> list[str]:
 
 
 def heal_slot_settings_env(slot: dict, slots_dir: str = config.SLOTS_DIR, blocker_script: str = config.BLOCKER_SCRIPT) -> tuple[bool, list[str]]:
-    paths = config.slot_paths(slot["id"], slots_dir)
+    paths = ensure_slot_sandbox_env_files(slot["id"], slots_dir)
     os.makedirs(paths["profile_dir"], exist_ok=True)
     cfg: dict = {}
     if os.path.exists(paths["settings_path"]):
@@ -417,6 +452,35 @@ def probe_exit_ip_via_local_port(
     return {"ok": True, "ip": ip1, "ms": ms, "fallback": used_fallback, "error": ""}
 
 
+def assess_ip_purity(entry: dict) -> dict:
+    """Classify exit IP registration suitability from geo/hosting/proxy telemetry."""
+    out = dict(entry)
+    if not out.get("countryCode") and out.get("country"):
+        out["countryCode"] = out["country"]
+    blocked = bool(out.get("blocked"))
+    hosting = bool(out.get("hosting"))
+    is_proxy = bool(out.get("proxy"))
+    reasons: list[str] = []
+    if blocked:
+        reasons.append(f"受限国家/地区 ({out.get('countryCode') or out.get('country')})")
+        purity, label = "risk", "受限高危"
+    else:
+        if hosting:
+            reasons.append("被识别为机房/数据中心(Hosting) IP，注册易触发风控")
+        if is_proxy:
+            reasons.append("已被公开库标记为代理/VPN(Proxy) IP")
+        if reasons:
+            purity, label = "warn", "机房/代理预警"
+        elif "hosting" in out or "proxy" in out:
+            purity, label = "clean", "住宅纯净"
+        else:
+            purity, label = "unknown", "待测纯净度"
+    out["purity"] = purity
+    out["purity_label"] = label
+    out["purity_reasons"] = reasons
+    return out
+
+
 def fetch_exit_ip_geo(
     local_port: int,
     ip: str,
@@ -424,6 +488,7 @@ def fetch_exit_ip_geo(
     cache_file: str | None = None,
     geo_url_override: str | None = None,
     timeout: float = 8.0,
+    force_refresh: bool = False,
 ) -> dict:
     clean_ip = str(ip or "").strip()
     if not clean_ip:
@@ -440,13 +505,16 @@ def fetch_exit_ip_geo(
         except Exception:
             pass
     cached = cache.get(clean_ip)
-    if isinstance(cached, dict) and (now - float(cached.get("ts", 0))) < 24 * 3600 and not geo_url_override:
-        out = dict(cached)
-        if not out.get("countryCode") and out.get("country"):
-            out["countryCode"] = out["country"]
-        return out
+    if (
+        not force_refresh
+        and isinstance(cached, dict)
+        and (now - float(cached.get("ts", 0))) < 24 * 3600
+        and not geo_url_override
+        and "hosting" in cached
+    ):
+        return assess_ip_purity(cached)
 
-    url = geo_url_override or f"http://ip-api.com/json/{clean_ip}?fields=status,countryCode,regionName,city,timezone,isp,lat,lon"
+    url = geo_url_override or f"http://ip-api.com/json/{clean_ip}?fields=status,countryCode,regionName,city,timezone,isp,org,as,lat,lon,proxy,hosting,mobile"
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname or "ip-api.com"
     port = parsed.port or 80
@@ -465,10 +533,15 @@ def fetch_exit_ip_geo(
         city = str(data.get("city") or "")
         tz = str(data.get("timezone") or "")
         isp = str(data.get("isp") or "")
+        org = str(data.get("org") or "")
+        asn = str(data.get("as") or "")
         lat = data.get("lat")
         lon = data.get("lon")
+        is_proxy = bool(data.get("proxy", False))
+        hosting = bool(data.get("hosting", False))
+        mobile = bool(data.get("mobile", False))
         blocked = cc in config.BLOCKED_COUNTRIES
-        entry = {
+        entry = assess_ip_purity({
             "ok": not blocked,
             "blocked": blocked,
             "ip": clean_ip,
@@ -478,11 +551,16 @@ def fetch_exit_ip_geo(
             "city": city,
             "timezone": tz,
             "isp": isp,
+            "org": org,
+            "as": asn,
             "lat": lat,
             "lon": lon,
+            "proxy": is_proxy,
+            "hosting": hosting,
+            "mobile": mobile,
             "summary": f"{cc} · {region}/{city} · {isp}".strip(" ·/"),
             "ts": now,
-        }
+        })
         if cache_file and not geo_url_override:
             cache[clean_ip] = entry
             try:
@@ -511,10 +589,7 @@ def get_cached_geo(ip: str, cache_file: str | None = None) -> dict | None:
         with open(cache_file, "r", encoding="utf-8") as f:
             loaded = json.load(f)
         if isinstance(loaded, dict) and isinstance(loaded.get(ip), dict):
-            out = dict(loaded[ip])
-            if not out.get("countryCode") and out.get("country"):
-                out["countryCode"] = out["country"]
-            return out
+            return assess_ip_purity(loaded[ip])
     except Exception:
         pass
     return None

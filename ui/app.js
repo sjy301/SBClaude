@@ -39,9 +39,9 @@ const ROUTE_STYLE_LABELS = {
 
 const BUILTIN_RULES_PREVIEW = [
   { group: "REJECT", kind: "更新防篡改", rule: "DOMAIN-SUFFIX, downloads.claude.ai -> REJECT", desc: "阻断桌面端静默拉取未加墙新版本" },
-  { group: "REJECT", kind: "防 QUIC 绕过", rule: "UDP / 443 -> REJECT", desc: "禁用 HTTP/3 UDP 直连，强制走 TCP 代理隧道" },
-  { group: "REJECT", kind: "防 WebRTC 泄露", rule: "UDP / 3478, 3479, 5349, 19302, 19305 -> REJECT", desc: "封死 STUN/TURN 探针泄露真实宽带 IP" },
-  { group: "REJECT", kind: "防 IPv6 / 私网穿透", rule: "IP-CIDR6 ::/0, 2607:6bc0::/48, RFC1918 -> REJECT", desc: "阻断 IPv6 与私网侧信道回环探测" },
+  { group: "REJECT", kind: "防 QUIC / 全量 UDP 泄露", rule: "UDP / 443, STUN(3478/3479/5349/19302/19305) & NETWORK,UDP -> REJECT", desc: "全量封死 HTTP/3、WebRTC STUN 与一切裸 UDP 逃逸，强制走 TCP 隧道" },
+  { group: "REJECT", kind: "防国内 DoH 绕过", rule: "dns.alidns.com, doh.pub, doh.360.cn, dns.pub -> REJECT", desc: "阻断应用内嵌国内 DoH 绕过远端 DNS 解析" },
+  { group: "REJECT", kind: "防 IPv6 / CGNAT / 私网穿透", rule: "IP-CIDR6 ::/0, 2607:6bc0::/48, 100.64.0.0/10, RFC1918 -> REJECT", desc: "阻断 IPv6、CGNAT/Tailscale 与局域网私网侧信道回环探测" },
   { group: "CLAUDE", kind: "Claude 专线域名", rule: "24 个 Anthropic/Claude 核心与遥测域名 -> CLAUDE-DEDICATED", desc: "claude.ai, anthropic.com, claudeusercontent.com 全量走专属落地" },
   { group: "CLAUDE", kind: "Anthropic IP 段", rule: "160.79.104.0/21, 153.61.224.0/22 -> CLAUDE-DEDICATED", desc: "按目标 IPv4 CIDR 兜底，防止直连 IP 逃逸" },
   { group: "PROXY",  kind: "默认全量出口", rule: "MATCH -> SLOT-PROXY", desc: "其余所有常规域名同样锁定在当前槽位出口，杜绝分流不一致" },
@@ -259,7 +259,7 @@ function updateTopChrome() {
   document.getElementById("nbCleanup").textContent = resItems.length ? String(resItems.length) : "";
   const verEl = document.getElementById("brandVerBadge");
   if (verEl) {
-    verEl.textContent = (d.edition === "app" ? "App " : "Lite ") + "v" + String(d.version || "2.3").split(".").slice(0, 2).join(".");
+    verEl.textContent = (d.edition === "app" ? "App " : "Lite ") + "v" + String(d.version || "2.4").split(".").slice(0, 2).join(".");
   }
 
   const dot = document.getElementById("globalStatusDot");
@@ -395,7 +395,7 @@ function renderOverviewHTML() {
   if (!s) {
     return `<div class="empty-state">
       <div style="display:flex;justify-content:center">${renderShieldRadarSVG("standby")}</div>
-      <h2>欢迎使用 SBClaude v2.3 本地安全网络工作台</h2>
+      <h2>欢迎使用 SBClaude v2.4 本地安全网络工作台</h2>
       <p>为每个 Claude 桌面版与付费 CLI 提供独立沙箱、独立本地代理与内核级数学补集防火墙死锁。支持「自建直连节点」与「住宅 IP + 订阅中转链」，100% 离线安全运行。</p>
       <div class="action-bar" style="justify-content:center">
         <button class="btn primary" onclick="openSlotModal(null)">+ 新建首个隔离账号</button>
@@ -410,6 +410,9 @@ function renderOverviewHTML() {
   const geo = s.geo || {};
   const countryCode = geo.countryCode || "";
   const cityLabel = countryCode ? `${countryCode}${geo.city ? " · " + geo.city : ""}` : "待探测归属地";
+  const purity = (s.last_purity && s.last_purity.grade) || geo.purity || "unknown";
+  const purityLabel = (s.last_purity && s.last_purity.grade_label) || geo.purity_label || "待测纯净度";
+  const purityBadgeCls = purity === "clean" ? "teal" : (purity === "risk" ? "rose" : (purity === "warn" ? "claude" : ""));
   const dims = buildSixDims(s);
   const activeDim = dims.find(x => x.key === STATE.selectedDimKey) || dims[0];
   const diag = STATE.diagnosis;
@@ -440,9 +443,13 @@ function renderOverviewHTML() {
             <span>${esc(cityLabel)}</span>
           </div>
           <div class="shield-exit-ip">${esc(s.expected_exit_ip)}</div>
+          <div style="margin:6px 0 4px">
+            <span class="badge ${purityBadgeCls}">${esc(purityLabel)}</span>
+          </div>
           <div class="shield-exit-meta">127.0.0.1:${s.local_port} · 48h 变更 ${s.cnt_48h} 次</div>
           <div class="shield-exit-meta">${esc(s.tz)}</div>
         </div>
+        <button class="btn xs soft" style="margin-top:8px" onclick="runSlotPurityCheck('${esc(s.id)}')">🧪 注册前 IP 纯净度 &amp; CF 排雷</button>
       </div>
 
       <!-- Right 8 cols: Command & One-Click Diagnose/Auto-Fix Hub -->
@@ -1543,6 +1550,25 @@ function renderGuideHTML() {
     </div>
 
     <div class="card">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title">🖥️ 坦诚对照：SBClaude v2.4 vs 独立虚拟机 (VM)</h3>
+          <div class="card-sub">在不装高危内核驱动的前提下把用户态隔离做到极限，同时如实标注硬件边界</div>
+        </div>
+      </div>
+      <table class="data-tbl">
+        <thead><tr><th>隔离维度</th><th>SBClaude v2.4（当前）</th><th>独立虚拟机 (VM)</th></tr></thead>
+        <tbody>
+          <tr><td>网络出口 / 防火墙补集死锁 / IPv6·UDP·QUIC·国内 DoH 拦截</td><td><span class="badge teal">与 VM 同级</span>（仅放行专属端口，异常即强杀）</td><td><span class="badge teal">独立虚拟网卡</span></td></tr>
+          <tr><td>桌面端 + 付费 CLI + 指纹浏览器全链路实时抓流监控</td><td><span class="badge teal">已覆盖全部 3 类进程</span>（异常秒杀拉闸）</td><td><span class="badge teal">整机隔离</span></td></tr>
+          <tr><td>Git 全局邮箱 / XDG / npm / 代理环境变量沙箱</td><td><span class="badge teal">每号独立 gitconfig 与缓存目录</span></td><td><span class="badge teal">独立系统用户</span></td></tr>
+          <tr><td>浏览器主线程 vs WebWorker 一致性 &amp; IP 纯净度预检</td><td><span class="badge teal">默认真机零穿帮 + 注册前 CF/机房排雷</span></td><td><span class="badge teal">独立系统环境</span></td></tr>
+          <tr><td>OS 底层硬件 ID（MachineGuid / MAC / 硬盘序列号 / 物理显卡）</td><td><span class="badge claude">共享物理宿主机</span>（单号无影响，多开过多有风险）</td><td><span class="badge teal">完全独立虚拟硬件</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
       <h3 class="card-title" style="margin-bottom:10px">❓ 高频问题（FAQ）</h3>
       <details class="faq-item" open>
         <summary>为什么必须从 SBClaude 概览台下载和更新 Claude 客户端？</summary>
@@ -1894,7 +1920,7 @@ async function openDataRootDir() {
   try { await api("/api/env/open_data_dir", { method: "POST", body: "{}" }); toast("已打开 SBClaude 数据根目录 📁"); }
   catch (e) { toast(e.message, true); }
 }
-let _fpModalState = { slotId: "", info: null, pendingResetMode: "" };
+let _fpModalState = { slotId: "", info: null, pendingResetMode: "", showSwapBox: false, busyPurity: false };
 
 async function openIsolatedBrowser(sid) {
   toast("正在校验专属出口、配置系统自适应指纹并打开 ip.net.coffee...");
@@ -1908,8 +1934,30 @@ async function openIsolatedBrowser(sid) {
   } catch (e) { toast(e.message, true); }
 }
 
+async function runSlotPurityCheck(sid, fromModal = false) {
+  const target = sid || _fpModalState.slotId || (activeSlot() && activeSlot().id);
+  if (!target) return;
+  if (fromModal) { _fpModalState.busyPurity = true; renderFingerprintModal(); }
+  toast("正在经专属代理检测 IP 机房/代理纯净度与 claude.ai Cloudflare 拦截状态...");
+  try {
+    const r = await api("/api/slot/purity_check", {
+      method: "POST",
+      body: JSON.stringify({ slot_id: target }),
+    });
+    toast(`${r.grade_label}（${r.measured_ip} · ${r.ms}ms）`, r.grade !== "clean");
+    if (fromModal) {
+      _fpModalState.busyPurity = false;
+      await reloadFingerprintModal();
+    }
+    refreshAll(true);
+  } catch (e) {
+    toast("纯净度排雷失败：" + e.message, true);
+    if (fromModal) { _fpModalState.busyPurity = false; renderFingerprintModal(); }
+  }
+}
+
 async function openFingerprintModal(sid) {
-  _fpModalState = { slotId: sid, info: null, pendingResetMode: "" };
+  _fpModalState = { slotId: sid, info: null, pendingResetMode: "", showSwapBox: false, busyPurity: false };
   const body = document.getElementById("fpProfileBody");
   if (body) body.innerHTML = `<div class="card-sub" style="padding:18px 0">正在读取本账号指纹档案...</div>`;
   openModal("fpModal");
@@ -1934,42 +1982,84 @@ function renderFingerprintModal() {
   const body = document.getElementById("fpProfileBody");
   if (!info || !body) return;
   const fp = info.fingerprint || {};
+  const geo = info.geo || {};
+  const lp = info.last_purity || null;
   const browsers = info.available_browsers || [];
+  const standby = info.standby_ips || [];
   const curPref = fp.browser_pref || "auto";
+  const curMode = fp.fp_mode || "stealth_native";
   const pending = _fpModalState.pendingResetMode;
 
-  document.getElementById("fpModalTitle").textContent = `🛡️ 指纹浏览器档案 · ${info.slot_name || info.slot_id}`;
-  document.getElementById("fpModalSub").textContent = `绑定出口 ${info.expected_exit_ip} · 启动仅打开 ip.net.coffee 验收，不自动打开 claude.ai`;
+  const pGrade = (lp && lp.grade) || geo.purity || "unknown";
+  const pLabel = (lp && lp.grade_label) || geo.purity_label || "尚未做机房/CF 排雷";
+  const pIsp = (lp && lp.geo && lp.geo.isp) || geo.isp || "";
+  const pSub = lp
+    ? `${lp.anthropic_detail || ""} · 检于 ${lp.checked_at || ""}`
+    : (pIsp ? `ISP：${pIsp} · 点击右侧在注册前自动检测机房/代理标记与 claude.ai CF 拦截` : "点击右侧一键排雷：自动检查机房/代理标记及 claude.ai 是否弹 CF 盾");
+
+  document.getElementById("fpModalTitle").textContent = `🛡️ 指纹浏览器与注册排雷 · ${info.slot_name || info.slot_id}`;
+  document.getElementById("fpModalSub").textContent = `绑定出口 ${info.expected_exit_ip} · 启动仅打开 ip.net.coffee 验收，不自动打开 claude.ai（浏览器流量已纳入实时防漏抓流）`;
 
   const browserOpts = [
     `<option value="auto" ${curPref === "auto" ? "selected" : ""}>自动推荐（优先 Chrome / Edge）</option>`,
     ...browsers.map(b => `<option value="${esc(b.id)}" ${curPref === b.id ? "selected" : ""}>${esc(b.label)}（独立沙箱，不串日常配置）</option>`),
   ].join("");
 
+  const poolOpts = standby.length
+    ? `<option value="">-- 从备用静态住宅 IP 池快速选择 (${standby.length} 条可用) --</option>` +
+      standby.map(it => `<option value="${esc(it.id)}">${esc(it.label)} (${esc(it.expected_exit_ip)} · ${esc(it.tz)})</option>`).join("")
+    : `<option value="">（备用池暂无可用 IP，请在下方直接粘贴新代理）</option>`;
+
   body.innerHTML = `
-    <div class="callout info" style="margin-bottom:12px">
-      <div><strong>系统自适应已启用（${esc(fp.os_label || fp.os_kind)}）：</strong>仅在当前真实系统体系内生成一致硬件参数，绝不做跨系统伪装；启动时自动通过 Blink 原生时区/语言/坐标覆盖对齐出口 IP，电脑保持北京时间也能安心使用。</div>
+    <div class="purity-bar ${pGrade === "clean" || pGrade === "warn" || pGrade === "risk" ? pGrade : ""}">
+      <div style="flex:1;min-width:220px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:13px">出口纯净度：${esc(pLabel)}</strong>
+          ${pIsp ? `<span class="badge">${esc(pIsp)}</span>` : ""}
+          ${(lp && lp.geo && lp.geo.hosting) || geo.hosting ? `<span class="badge rose">机房 Hosting</span>` : ""}
+          ${(lp && lp.geo && lp.geo.proxy) || geo.proxy ? `<span class="badge rose">Proxy 标记</span>` : ""}
+        </div>
+        <div class="card-sub" style="margin-top:3px">${esc(pSub)}</div>
+        ${lp && lp.warnings && lp.warnings.length ? `<div style="margin-top:4px;font-size:11.5px;color:#B91C1C">${lp.warnings.map(w => "• " + esc(w)).join("<br/>")}</div>` : ""}
+      </div>
+      <button type="button" class="btn sm ${pGrade === "clean" ? "teal" : "blue"}" onclick="runSlotPurityCheck('${esc(info.slot_id)}', true)" ${_fpModalState.busyPurity ? "disabled" : ""}>
+        ${_fpModalState.busyPurity ? "排雷检测中..." : "🧪 注册前排雷检测"}
+      </button>
+    </div>
+
+    <div class="field" style="margin-bottom:12px">
+      <label>指纹防护模式（推荐默认「真机零穿帮」，杜绝主线程与 WebWorker 参数矛盾）</label>
+      <div class="seg-2">
+        <button type="button" class="seg-btn ${curMode === "stealth_native" ? "active" : ""}" onclick="setFpMode('stealth_native')">
+          <strong>真机零穿帮（推荐默认）</strong>
+          <span>主线程=Worker 零矛盾 · 屏蔽电池/网络/设备枚举 + Blink 时区坐标对齐</span>
+        </button>
+        <button type="button" class="seg-btn ${curMode === "multi_spoof" ? "active" : ""}" onclick="setFpMode('multi_spoof')">
+          <strong>多号差异化（含 Worker 同步）</strong>
+          <span>叠加同系统显卡/屏幕/Canvas/Audio 差异并同步 Blob Worker</span>
+        </button>
+      </div>
     </div>
 
     <div class="fp-grid">
       <div class="fp-kv">
-        <div class="fp-k">宿主机自适应平台</div>
+        <div class="fp-k">宿主机自适应平台 / 当前模式</div>
         <div class="fp-v">${esc(fp.os_label || "")} <span class="mono" style="color:var(--muted)">(${esc(fp.platform || "")})</span></div>
       </div>
       <div class="fp-kv">
-        <div class="fp-k">持久化指纹种子 / 数据占用</div>
+        <div class="fp-k">持久化指纹种子 / 浏览器数据占用</div>
         <div class="fp-v mono">#${esc(fp.seed_hex || "")} · browser-data ${Number(info.browser_data_mb || 0).toFixed(1)} MB ${info.browser_running ? `<span class="badge teal">运行中</span>` : ""}</div>
       </div>
       <div class="fp-kv wide">
-        <div class="fp-k">独立 WebGL 渲染显卡（同系统真实显卡池）</div>
-        <div class="fp-v mono" style="font-size:11.5px">${esc(fp.webgl_renderer || "")}</div>
+        <div class="fp-k">${curMode === "stealth_native" ? "硬件指纹策略（真机一致，零穿帮）" : "独立 WebGL 渲染显卡（同系统真实显卡池）"}</div>
+        <div class="fp-v mono" style="font-size:11.5px">${curMode === "stealth_native" ? "沿用宿主机真实 WebGL / CPU / 屏幕参数（主线程与 WebWorker 100% 一致），仅隔离 IP/DNS/WebRTC/时区/语言/坐标/Cookie/设备枚举" : esc(fp.webgl_renderer || "")}</div>
       </div>
       <div class="fp-kv">
-        <div class="fp-k">逻辑分辨率 / DPR / CPU · 内存</div>
-        <div class="fp-v mono">${fp.screen_width}×${fp.screen_height} @${fp.device_pixel_ratio}x · ${fp.hardware_concurrency}核 / ${fp.device_memory}GB</div>
+        <div class="fp-k">窗口尺寸 · ${curMode === "stealth_native" ? "硬件策略" : "逻辑屏幕 / CPU·内存"}</div>
+        <div class="fp-v mono">${curMode === "stealth_native" ? `${fp.window_width}×${fp.window_height} · 原生真机` : `${fp.screen_width}×${fp.screen_height} @${fp.device_pixel_ratio}x · ${fp.hardware_concurrency}核/${fp.device_memory}GB`}</div>
       </div>
       <div class="fp-kv">
-        <div class="fp-k">出口对齐时区 · 语言 · 城市坐标</div>
+        <div class="fp-k">Blink 原生对齐时区 · 语言 · 坐标</div>
         <div class="fp-v mono" style="font-size:11.5px">${esc(fp.timezone || "")} · ${esc(fp.locale || "")} (${fp.latitude}, ${fp.longitude})</div>
       </div>
     </div>
@@ -1985,29 +2075,128 @@ function renderFingerprintModal() {
     </div>
 
     <div class="fp-reset-box">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-        <div>
-          <strong style="font-size:13px;color:var(--claude-deep)">🧹 注册失败一键清空重来</strong>
-          <div class="card-sub">精准关闭本槽位浏览器、清空全部 Cookie/缓存/LocalStorage 并重摇一套全新同系统指纹（绝不碰你的日常浏览器和其他账号）。如怀疑原 IP 已被拉黑，建议换新 IP 建新槽位后再试。</div>
-        </div>
+      <div>
+        <strong style="font-size:13px;color:var(--claude-deep)">🧹 注册失败一键清空重来</strong>
+        <div class="card-sub">精准关闭本槽位浏览器、清空全部 Cookie/缓存/LocalStorage 并重摇新指纹（绝不碰你的日常浏览器和其他账号）。</div>
       </div>
       <div class="action-bar" style="margin-top:10px">
         <button type="button" class="btn sm danger-soft" onclick="askFpResetConfirm('wipe')">🧹 一键清空数据并换新指纹</button>
         <button type="button" class="btn sm blue" onclick="askFpResetConfirm('relaunch')">🔄 清空换新并立即打开 ip.net.coffee</button>
+        ${!info.logged_in
+          ? `<button type="button" class="btn sm soft" onclick="toggleSwapIpPanel()">🌐 怀疑脏 IP？换新 IP 清零重试</button>`
+          : `<span class="badge teal" title="已登录老号锁定出口 IP，杜绝串号风险">🔒 已登录 · 出口 IP 已硬锁</span>`}
       </div>
       ${pending ? `<div class="fp-reset-confirm">
-        <div><strong>二次确认：</strong>将精准关闭本槽位指纹浏览器，彻底清空 <code>slots/${esc(info.slot_id)}/browser-data/</code> 并重新生成一套全新同系统指纹${pending === "relaunch" ? "，随后立即启动并打开 ip.net.coffee" : ""}。不会触碰你的日常 Chrome/Edge 或其他槽位。</div>
+        <div><strong>二次确认：</strong>将精准关闭本槽位指纹浏览器，彻底清空 <code>slots/${esc(info.slot_id)}/browser-data/</code> 并重新生成新指纹${pending === "relaunch" ? "，随后立即启动并打开 ip.net.coffee" : ""}。不会触碰你的日常 Chrome/Edge 或其他槽位。</div>
         <div class="action-bar">
           <button type="button" class="btn xs danger-soft" id="btnConfirmFpReset" onclick="executeFpReset(${pending === "relaunch" ? "true" : "false"})">确认${pending === "relaunch" ? "清空并重启" : "清空并换新指纹"}</button>
           <button type="button" class="btn xs ghost" onclick="cancelFpResetConfirm()">取消</button>
         </div>
       </div>` : ""}
     </div>
+
+    ${(!info.logged_in && _fpModalState.showSwapBox) ? `<div class="fp-swap-box">
+      <strong style="font-size:13px;display:block;margin-bottom:6px">🔄 未登录槽位 · 一键换新 IP + 清空浏览器重试</strong>
+      <div class="card-sub" style="margin-bottom:10px">仅对从未登录过的槽位开放（已登录老号一律锁死防串号）。换绑后自动清空旧 Cookie、对齐新时区坐标并重摇指纹。</div>
+      <div class="field">
+        <label>方式 1：直接从备用静态住宅 IP 池选取（选后可直接点击下方执行）</label>
+        <select id="fSwapPoolId">${poolOpts}</select>
+      </div>
+      <div class="form-grid-2">
+        <div class="field">
+          <label>方式 2：或粘贴新代理（IP:端口:用户:密码 或节点 YAML）</label>
+          <input id="fSwapUpstream" placeholder="1.2.3.5:10800:user:pass 或节点 YAML" />
+        </div>
+        <div class="field">
+          <label>接入模式</label>
+          <select id="fSwapMode">
+            <option value="mihomo">独立轻量 Mihomo</option>
+            <option value="bridge">内置零依赖桥接</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-grid-2">
+        <div class="field">
+          <label>新出口公网 IP（使用方式 2 时先点实测）</label>
+          <div class="input-with-btn">
+            <input id="fSwapExitIp" placeholder="点右侧自动实测填入" />
+            <button type="button" class="btn sm soft" id="btnSwapDetect" onclick="detectSwapExitIp()">实测新出口</button>
+          </div>
+        </div>
+        <div class="field">
+          <label>新出口时区（自动识别）</label>
+          <input id="fSwapTz" placeholder="America/Los_Angeles" />
+        </div>
+      </div>
+      <div class="action-bar">
+        <button type="button" class="btn sm primary" id="btnSwapGo" onclick="executeSwapIpRetry(true)">🔄 换新 IP + 清零并打开 ip.net.coffee</button>
+        <button type="button" class="btn sm soft" onclick="executeSwapIpRetry(false)">仅换新 IP 并清零</button>
+        <button type="button" class="btn sm ghost" onclick="toggleSwapIpPanel()">收起</button>
+      </div>
+    </div>` : ""}
   `;
 }
 
 function askFpResetConfirm(mode) { _fpModalState.pendingResetMode = mode; renderFingerprintModal(); }
 function cancelFpResetConfirm() { _fpModalState.pendingResetMode = ""; renderFingerprintModal(); }
+function toggleSwapIpPanel() { _fpModalState.showSwapBox = !_fpModalState.showSwapBox; renderFingerprintModal(); }
+
+async function setFpMode(mode) {
+  if (!_fpModalState.slotId) return;
+  try {
+    const r = await api("/api/slot/fingerprint/update", {
+      method: "POST",
+      body: JSON.stringify({ slot_id: _fpModalState.slotId, fp_mode: mode }),
+    });
+    toast(r.message || "已切换指纹模式 ✅");
+    await reloadFingerprintModal();
+    refreshAll(true);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function detectSwapExitIp() {
+  const btn = document.getElementById("btnSwapDetect");
+  const mode = (document.getElementById("fSwapMode") || {}).value || "mihomo";
+  const upstream_raw = ((document.getElementById("fSwapUpstream") || {}).value || "").trim();
+  if (!upstream_raw) return toast("请先粘贴新代理配置", true);
+  try {
+    if (btn) { btn.disabled = true; btn.textContent = "探测中..."; }
+    const r = await api("/api/slot/detect_ip", { method: "POST", body: JSON.stringify({ mode, upstream_raw }) });
+    document.getElementById("fSwapExitIp").value = r.ip || "";
+    if (r.geo && r.geo.timezone) document.getElementById("fSwapTz").value = r.geo.timezone;
+    const pLbl = (r.geo && r.geo.purity_label) ? ` · ${r.geo.purity_label}` : "";
+    toast(`新出口实测成功：${r.ip} (${(r.geo && r.geo.countryCode) || "OK"}${pLbl}) ✅`, Boolean(r.geo && r.geo.purity !== "clean"));
+  } catch (e) { toast("新出口探测失败：" + e.message, true); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = "实测新出口"; } }
+}
+
+async function executeSwapIpRetry(relaunch) {
+  const sid = _fpModalState.slotId;
+  if (!sid) return;
+  const pool_id = ((document.getElementById("fSwapPoolId") || {}).value || "").trim();
+  const payload = { slot_id: sid, relaunch: Boolean(relaunch) };
+  if (pool_id) {
+    payload.pool_id = pool_id;
+  } else {
+    payload.mode = (document.getElementById("fSwapMode") || {}).value || "mihomo";
+    payload.upstream_raw = ((document.getElementById("fSwapUpstream") || {}).value || "").trim();
+    payload.expected_exit_ip = ((document.getElementById("fSwapExitIp") || {}).value || "").trim();
+    payload.tz = ((document.getElementById("fSwapTz") || {}).value || "").trim();
+    if (!payload.upstream_raw || !payload.expected_exit_ip) {
+      return toast("请选择备用池 IP，或粘贴新代理并先点「实测新出口」", true);
+    }
+  }
+  const btn = document.getElementById("btnSwapGo");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await api("/api/slot/swap_ip_retry", { method: "POST", body: JSON.stringify(payload) });
+    _fpModalState.showSwapBox = false;
+    toast(r.message || "已换新 IP 并清零重试 ✅");
+    await reloadFingerprintModal();
+    await refreshAll(true);
+  } catch (e) { toast("换 IP 重试失败：" + e.message, true); }
+  finally { if (btn) btn.disabled = false; }
+}
 
 async function saveFpBrowserPref(pref) {
   if (!_fpModalState.slotId) return;

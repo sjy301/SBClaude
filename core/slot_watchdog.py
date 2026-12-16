@@ -235,7 +235,7 @@ def stop_slot_processes(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict
 
 
 def build_slot_process_env(slot: dict, slots_dir: str = config.SLOTS_DIR) -> dict[str, str]:
-    paths = config.slot_paths(slot["id"], slots_dir)
+    paths = slot_guard.ensure_slot_sandbox_env_files(slot["id"], slots_dir)
     env = os.environ.copy()
     env.update(slot_guard.required_slot_env(slot, slots_dir=slots_dir))
     # Prepend slots/<id>/bin to PATH so typing `claude` inside a protected terminal ALWAYS resolves to this slot's locked shim
@@ -520,6 +520,13 @@ def launch_slot_isolated_browser(
     already_running = bool(_list_slot_pids(sid, slots_dir).get("browser"))
     use_cdp = not already_running
 
+    if use_cdp:
+        try:
+            os.makedirs(os.path.dirname(paths["browser_cdp_path"]), exist_ok=True)
+            with open(paths["browser_cdp_path"], "w", encoding="utf-8") as cf:
+                json.dump({"cdp_port": int(cdp_port), "ts": time.time()}, cf)
+        except OSError:
+            pass
     seed_isolated_browser_prefs(slot, slots_dir=slots_dir, fp=fp)
     args = build_isolated_browser_args(
         slot,
@@ -661,6 +668,66 @@ def reset_slot_fingerprint_browser(
         result["fingerprint"] = launch_res.get("fingerprint") or new_fp
         result["message"] = f"已清空旧数据、换新指纹（{new_fp['seed_hex']}）并重新打开 {slot_browser_fp.DEFAULT_CHECK_URL} ✅"
     return result
+
+
+def swap_unlogged_slot_ip_and_retry(
+    store: config.SlotStore,
+    slot_id: str,
+    *,
+    mode: str,
+    expected_exit_ip: str,
+    upstream_raw: str = "",
+    tz: str = "",
+    lang: str = "",
+    expire_at: str = "",
+    route_style: str = "",
+    slots_dir: str = config.SLOTS_DIR,
+    slots_json: str = config.SLOTS_JSON,
+    relaunch: bool = False,
+) -> dict:
+    """Allow swapping to a fresh residential IP + wiping browser-data ONLY when the slot has NEVER logged in."""
+    sid = config.validate_slot_id(slot_id)
+    existing = store.get(sid)
+    if not existing:
+        raise ValueError(f"未找到槽位: {sid}")
+    if slot_guard.detect_slot_logged_in(sid, slots_dir).get("logged_in"):
+        raise RuntimeError("该槽位已存在登录态，为防止串号禁止换绑 IP；请新建独立槽位")
+
+    stop_slot_processes(sid, slots_dir)
+    old_ip = existing["expected_exit_ip"]
+    updated = store.replace_slot_route(
+        sid,
+        mode=mode,
+        expected_exit_ip=expected_exit_ip,
+        upstream_raw=upstream_raw,
+        tz=tz,
+        lang=lang,
+        expire_at=expire_at,
+        route_style=route_style,
+    )
+    slot_guard.heal_slot_settings_env(updated, slots_dir=slots_dir)
+    slot_guard.set_lock_state(sid, False, f"未登录槽位换新 IP 重试 ({old_ip} -> {updated['expected_exit_ip']})", slots_dir=slots_dir)
+    slot_guard.append_slot_log(
+        sid,
+        f"[SwapIP] 未登录槽位换绑新出口 IP: {old_ip} -> {updated['expected_exit_ip']}",
+        "OK",
+        slots_dir,
+    )
+    rst = reset_slot_fingerprint_browser(
+        updated,
+        slots_dir=slots_dir,
+        slots_json=slots_json,
+        geo=slot_guard.get_cached_geo(updated["expected_exit_ip"]),
+        relaunch=relaunch,
+    )
+    return {
+        "ok": True,
+        "slot": updated,
+        "old_ip": old_ip,
+        "new_ip": updated["expected_exit_ip"],
+        **{k: v for k, v in rst.items() if k != "ok"},
+        "message": f"已为未登录槽位换绑新 IP ({updated['expected_exit_ip']})、清空浏览器数据并换新指纹" + (f"，并重新打开 {slot_browser_fp.DEFAULT_CHECK_URL}" if relaunch else "") + " ✅",
+    }
 
 
 def launch_slot_cli_terminal(slot: dict, cwd: str, *, slots_json: str = config.SLOTS_JSON, slots_dir: str = config.SLOTS_DIR) -> dict:
@@ -925,14 +992,18 @@ def run_slot_watchdog(
                 if tick in (1, 2, 4) or tick % 20 == 0:
                     _restore_claude_uri_if_needed(orig_uri_reg, paths["root"], sid, slots_dir)
 
-                # macOS real-time active lsof leak guard: immediately kill + lock if any non-slot-port TCP or UDP socket appears
-                if platform_util.IS_MACOS and (tick % 10 == 0):
-                    import slot_audit
-                    live = slot_audit.query_slot_live_connections(sid, port, slots_dir)
-                    if live.get("running") and (live.get("unsafe_count", 0) > 0 or live.get("udp_count", 0) > 0):
-                        bad = [c.get("remote") for c in live.get("connections", []) if not c.get("safe")][:3]
-                        _emergency(f"macOS 实时抓流检测到非专属端口外连或 UDP ({bad})")
-                        break
+                # Cross-platform real-time active socket leak guard:
+                # - macOS: audits Desktop + CLI + Fingerprint Browser every ~15s
+                # - Windows: Desktop/CLI have kernel firewall dead-lock; actively audits Fingerprint Browser sockets too!
+                if tick % 10 == 0:
+                    check_needed = platform_util.IS_MACOS or bool(_list_slot_pids(sid, slots_dir).get("browser"))
+                    if check_needed:
+                        import slot_audit
+                        live = slot_audit.query_slot_live_connections(sid, port, slots_dir)
+                        if live.get("running") and (live.get("unsafe_count", 0) > 0 or live.get("udp_count", 0) > 0):
+                            bad = [f"{c.get('role')}:{c.get('remote')}" for c in live.get("connections", []) if not c.get("safe")][:3]
+                            _emergency(f"实时抓流检测到非专属端口外连或 UDP ({bad})")
+                            break
 
                 if slot_guard.is_local_port_open(port, timeout=1.0):
                     port_fail = 0

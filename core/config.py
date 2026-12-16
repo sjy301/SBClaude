@@ -236,12 +236,18 @@ def slot_paths(slot_id: str, slots_dir: str = SLOTS_DIR) -> dict[str, str]:
         "user_data_dir": os.path.join(root, "desktop-data"),
         "browser_data_dir": os.path.join(root, "browser-data"),
         "fingerprint_path": os.path.join(root, "browser_fingerprint.json"),
+        "browser_cdp_path": os.path.join(root, "browser_cdp.json"),
         "profile_dir": profile_dir,
         "settings_path": os.path.join(profile_dir, "settings.json"),
         "env_dir": env_dir,
         "appdata_dir": os.path.join(env_dir, "appdata"),
         "localappdata_dir": os.path.join(env_dir, "localappdata"),
         "temp_dir": os.path.join(env_dir, "temp"),
+        "gitconfig_path": os.path.join(env_dir, "gitconfig"),
+        "xdg_cache_dir": os.path.join(env_dir, "xdg-cache"),
+        "xdg_data_dir": os.path.join(env_dir, "xdg-data"),
+        "xdg_state_dir": os.path.join(env_dir, "xdg-state"),
+        "npm_cache_dir": os.path.join(env_dir, "npm-cache"),
         "lock_state_path": os.path.join(root, "lock_state.json"),
         "log_path": os.path.join(root, "shield.log"),
         "history_path": os.path.join(root, "exit_ip_history.json"),
@@ -350,6 +356,7 @@ class SlotStore:
         account_email: str = "",
         expire_at: str = "",
         route_style: str = "",
+        allow_exit_ip_change: bool = False,
     ) -> dict:
         sid = validate_slot_id(slot_id)
         clean_name = str(name or "").strip()
@@ -376,7 +383,7 @@ class SlotStore:
                 raise ValueError(f"本地端口 {port} 已被其他槽位占用")
             if any(x.get("expected_exit_ip") == exit_ip for x in others):
                 raise ValueError(f"出口 IP {exit_ip} 已分配给其他槽位，禁止多号共用同一出口")
-            if existing and existing.get("expected_exit_ip") != exit_ip:
+            if existing and existing.get("expected_exit_ip") != exit_ip and not allow_exit_ip_change:
                 raise ValueError("已创建槽位不允许直接改绑出口 IP（防串号），请新建槽位")
 
             upstream_enc = ""
@@ -447,6 +454,39 @@ class SlotStore:
         if mode == "bridge":
             return json.loads(plain)
         raise ValueError(f"不支持的槽位代理模式: {mode}")
+
+    def replace_slot_route(
+        self,
+        slot_id: str,
+        *,
+        mode: str,
+        expected_exit_ip: str,
+        upstream_raw: str = "",
+        tz: str = "",
+        lang: str = "",
+        expire_at: str = "",
+        route_style: str = "",
+    ) -> dict:
+        """Replace proxy route & exit IP on an UNLOGGED slot only (caller MUST enforce logged_in == False)."""
+        existing = self.get(slot_id)
+        if not existing:
+            raise ValueError(f"未找到槽位: {slot_id}")
+        return self.upsert(
+            slot_id=existing["id"],
+            name=existing["name"],
+            mode=mode,
+            local_port=int(existing["local_port"]),
+            expected_exit_ip=expected_exit_ip,
+            upstream_raw=upstream_raw,
+            tz=tz or str(existing.get("tz") or "America/Los_Angeles"),
+            lang=lang or str(existing.get("lang") or "en-US"),
+            desktop_source=str(existing.get("desktop_source") or DEFAULT_DESKTOP_SOURCE),
+            keep_existing_secret=False,
+            account_email=str(existing.get("account_email") or ""),
+            expire_at=expire_at,
+            route_style=route_style,
+            allow_exit_ip_change=True,
+        )
 
     def remove(self, slot_id: str) -> bool:
         """Remove slot entry from slots.json ONLY (never deletes slot directory on disk)."""

@@ -683,6 +683,28 @@ body {
   flex-direction: column;
   gap: 8px;
 }
+.fp-swap-box {
+  background: #F8FAFC;
+  border: 1px dashed var(--border-strong);
+  border-radius: 13px;
+  padding: 12px 14px;
+  margin-top: 12px;
+}
+.purity-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 13px;
+  border-radius: 13px;
+  border: 1px solid var(--border);
+  background: var(--surface-tint);
+  margin-bottom: 12px;
+}
+.purity-bar.clean { background: #F0FDFA; border-color: var(--teal-border); }
+.purity-bar.warn { background: #FFFDF5; border-color: var(--claude-border); }
+.purity-bar.risk { background: var(--rose-soft); border-color: var(--rose-border); }
 
 /* Modals & Light Code Viewer */
 .modal-backdrop {
