@@ -499,15 +499,19 @@ def build_stealth_init_js(fp: dict) -> str:
       }}, "addEventListener");
       try {{
         let userHandler = null;
+        let bound = false;
         Object.defineProperty(pc, "onicecandidate", {{
           get() {{ return userHandler; }},
           set(fn) {{
             userHandler = fn;
-            origAddEv("icecandidate", function (ev) {{
-              if (!userHandler) return;
-              if (ev && ev.candidate && isLeakyCandidate(ev.candidate.candidate)) return;
-              userHandler.call(this, ev);
-            }});
+            if (!bound) {{
+              bound = true;
+              origAddEv("icecandidate", function (ev) {{
+                if (typeof userHandler !== "function") return;
+                if (ev && ev.candidate && isLeakyCandidate(ev.candidate.candidate)) return;
+                userHandler.call(this, ev);
+              }});
+            }}
           }},
           configurable: true,
         }});
@@ -896,8 +900,18 @@ def _is_pid_alive(pid: int) -> bool:
         return False
     if platform_util.IS_WINDOWS:
         try:
-            r = platform_util.run_quiet(["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"], timeout=4)
-            return str(int(pid)) in (r.stdout or "")
+            import ctypes
+            from ctypes import wintypes
+            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not h:
+                return False
+            try:
+                code = wintypes.DWORD(0)
+                if ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return False
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
         except Exception:
             return False
     try:

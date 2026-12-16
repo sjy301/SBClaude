@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
@@ -22,6 +23,8 @@ import env_cleaner
 import platform_util
 import slot_mihomo
 from slot_proxy import SlotProxyServer
+
+_GEO_LOCK = threading.Lock()
 
 DEFAULT_PROBES = (
     "https://api.ipify.org/",
@@ -83,7 +86,7 @@ def set_lock_state(slot_id: str, locked: bool, reason: str = "", slots_dir: str 
         "locked_at": now if locked else str(prev.get("locked_at") or ""),
         "unlocked_at": str(prev.get("unlocked_at") or "") if locked else now,
     }
-    tmp = f"{paths['lock_state_path']}.tmp.{os.getpid()}"
+    tmp = f"{paths['lock_state_path']}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
     os.replace(tmp, paths["lock_state_path"])
@@ -213,7 +216,7 @@ def heal_slot_settings_env(slot: dict, slots_dir: str = config.SLOTS_DIR, blocke
         healed.append(f"permissions.deny(+{added})")
 
     if healed or not os.path.exists(paths["settings_path"]):
-        tmp = f"{paths['settings_path']}.tmp.{os.getpid()}"
+        tmp = f"{paths['settings_path']}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
         os.replace(tmp, paths["settings_path"])
@@ -337,9 +340,16 @@ def provision_slot_files(
         else:
             src_app = os.path.join(src, "Claude.app")
             dst_app = os.path.join(paths["desktop_dir"], "Claude.app")
-            if os.path.isdir(src_app):
-                shutil.copytree(src_app, dst_app, symlinks=True, dirs_exist_ok=True)
-                copied = True
+            if os.path.isdir(src_app) and not os.path.exists(dst_app):
+                stage_app = os.path.join(paths["desktop_dir"], f".Claude.app.tmp.{uuid.uuid4().hex[:6]}")
+                try:
+                    shutil.copytree(src_app, stage_app, symlinks=True)
+                    os.replace(stage_app, dst_app)
+                    copied = True
+                except Exception:
+                    shutil.rmtree(stage_app, ignore_errors=True)
+                    if not os.path.exists(dst_app):
+                        raise
 
     heal_slot_settings_env(slot, slots_dir=slots_dir)
     ensure_claude_code_blocker_file(paths["user_data_dir"])
@@ -488,6 +498,58 @@ def assess_ip_purity(entry: dict) -> dict:
     return out
 
 
+def _fetch_geo_via_ipwho(local_port: int, clean_ip: str, timeout: float = 8.0) -> dict | None:
+    """HTTPS fallback geo lookup via ipwho.is when ip-api.com is rate-limited (429) or unreachable."""
+    conn: http.client.HTTPSConnection | None = None
+    try:
+        conn = http.client.HTTPSConnection("127.0.0.1", int(local_port), timeout=timeout, context=ssl.create_default_context())
+        conn.set_tunnel("ipwho.is", 443)
+        conn.request("GET", f"/{clean_ip}", headers={"Host": "ipwho.is", "Accept": "application/json", "Connection": "close"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        data = json.loads(resp.read(8192).decode("utf-8", errors="replace"))
+        if not data.get("success"):
+            return None
+        cc = str(data.get("country_code") or "").upper()
+        if not cc:
+            return None
+        conn_info = data.get("connection") if isinstance(data.get("connection"), dict) else {}
+        tz_info = data.get("timezone") if isinstance(data.get("timezone"), dict) else {}
+        isp = str(conn_info.get("isp") or conn_info.get("org") or "")
+        org = str(conn_info.get("org") or "")
+        asn = str(conn_info.get("asn") or "")
+        region = str(data.get("region") or "")
+        city = str(data.get("city") or "")
+        tz = str(tz_info.get("id") or "")
+        blocked = cc in config.BLOCKED_COUNTRIES
+        return assess_ip_purity({
+            "ok": not blocked,
+            "blocked": blocked,
+            "ip": clean_ip,
+            "country": cc,
+            "countryCode": cc,
+            "region": region,
+            "city": city,
+            "timezone": tz,
+            "isp": isp,
+            "org": org,
+            "as": f"AS{asn}" if asn else "",
+            "lat": data.get("latitude"),
+            "lon": data.get("longitude"),
+            "summary": f"{cc} · {region}/{city} · {isp}".strip(" ·/"),
+            "ts": time.time(),
+        })
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def fetch_exit_ip_geo(
     local_port: int,
     ip: str,
@@ -502,16 +564,17 @@ def fetch_exit_ip_geo(
         return {"ok": False, "blocked": False, "error": "缺少出口 IP"}
     cache_file = config.GEO_CACHE_FILE if cache_file is None else cache_file
     now = time.time()
-    cache: dict = {}
-    if cache_file and os.path.isfile(cache_file):
-        try:
-            with open(cache_file, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, dict):
-                cache = loaded
-        except Exception:
-            pass
-    cached = cache.get(clean_ip)
+    with _GEO_LOCK:
+        cache: dict = {}
+        if cache_file and os.path.isfile(cache_file):
+            try:
+                with open(cache_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    cache = loaded
+            except Exception:
+                pass
+        cached = cache.get(clean_ip)
     if (
         not force_refresh
         and isinstance(cached, dict)
@@ -526,66 +589,87 @@ def fetch_exit_ip_geo(
     host = parsed.hostname or "ip-api.com"
     port = parsed.port or 80
     conn: http.client.HTTPConnection | None = None
+    entry: dict | None = None
+    primary_err = ""
     try:
         conn = http.client.HTTPConnection("127.0.0.1", int(local_port), timeout=timeout)
         conn.request("GET", url, headers={"Host": host if port == 80 else f"{host}:{port}", "Connection": "close"})
         resp = conn.getresponse()
         if resp.status != 200:
-            return {"ok": False, "blocked": False, "error": f"HTTP {resp.status}"}
-        data = json.loads(resp.read(4096).decode("utf-8", errors="replace"))
-        if data.get("status") != "success":
-            return {"ok": False, "blocked": False, "error": f"地理查询失败: {data}"}
-        cc = str(data.get("countryCode") or "").upper()
-        region = str(data.get("regionName") or "")
-        city = str(data.get("city") or "")
-        tz = str(data.get("timezone") or "")
-        isp = str(data.get("isp") or "")
-        org = str(data.get("org") or "")
-        asn = str(data.get("as") or "")
-        lat = data.get("lat")
-        lon = data.get("lon")
-        is_proxy = bool(data.get("proxy", False))
-        hosting = bool(data.get("hosting", False))
-        mobile = bool(data.get("mobile", False))
-        blocked = cc in config.BLOCKED_COUNTRIES
-        entry = assess_ip_purity({
-            "ok": not blocked,
-            "blocked": blocked,
-            "ip": clean_ip,
-            "country": cc,
-            "countryCode": cc,
-            "region": region,
-            "city": city,
-            "timezone": tz,
-            "isp": isp,
-            "org": org,
-            "as": asn,
-            "lat": lat,
-            "lon": lon,
-            "proxy": is_proxy,
-            "hosting": hosting,
-            "mobile": mobile,
-            "summary": f"{cc} · {region}/{city} · {isp}".strip(" ·/"),
-            "ts": now,
-        })
-        if cache_file and not geo_url_override:
-            cache[clean_ip] = entry
-            try:
-                tmp = f"{cache_file}.tmp.{os.getpid()}"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(cache, f, ensure_ascii=False, indent=2)
-                os.replace(tmp, cache_file)
-            except OSError:
-                pass
-        return entry
+            primary_err = f"HTTP {resp.status}"
+        else:
+            data = json.loads(resp.read(4096).decode("utf-8", errors="replace"))
+            if data.get("status") != "success":
+                primary_err = f"地理查询失败: {data}"
+            else:
+                cc = str(data.get("countryCode") or "").upper()
+                region = str(data.get("regionName") or "")
+                city = str(data.get("city") or "")
+                tz = str(data.get("timezone") or "")
+                isp = str(data.get("isp") or "")
+                org = str(data.get("org") or "")
+                asn = str(data.get("as") or "")
+                lat = data.get("lat")
+                lon = data.get("lon")
+                is_proxy = bool(data.get("proxy", False))
+                hosting = bool(data.get("hosting", False))
+                mobile = bool(data.get("mobile", False))
+                blocked = cc in config.BLOCKED_COUNTRIES
+                entry = assess_ip_purity({
+                    "ok": not blocked,
+                    "blocked": blocked,
+                    "ip": clean_ip,
+                    "country": cc,
+                    "countryCode": cc,
+                    "region": region,
+                    "city": city,
+                    "timezone": tz,
+                    "isp": isp,
+                    "org": org,
+                    "as": asn,
+                    "lat": lat,
+                    "lon": lon,
+                    "proxy": is_proxy,
+                    "hosting": hosting,
+                    "mobile": mobile,
+                    "summary": f"{cc} · {region}/{city} · {isp}".strip(" ·/"),
+                    "ts": now,
+                })
     except Exception as exc:
-        return {"ok": False, "blocked": False, "error": str(exc)}
+        primary_err = str(exc)
     finally:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
+
+    if entry is None and not geo_url_override:
+        entry = _fetch_geo_via_ipwho(local_port, clean_ip, timeout=timeout)
+
+    if entry is None:
+        return {"ok": False, "blocked": False, "error": primary_err or "地理查询失败"}
+
+    if cache_file and not geo_url_override:
+        with _GEO_LOCK:
+            latest_cache: dict = {}
+            if os.path.isfile(cache_file):
+                try:
+                    with open(cache_file, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        latest_cache = loaded
+                except Exception:
+                    pass
+            latest_cache[clean_ip] = entry
+            try:
+                tmp = f"{cache_file}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(latest_cache, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, cache_file)
+            except OSError:
+                pass
+    return entry
 
 
 def get_cached_geo(ip: str, cache_file: str | None = None) -> dict | None:
@@ -625,6 +709,71 @@ def detect_upstream_exit_ip(
         th.join(timeout=2.0)
 
 
+def evaluate_sub_direct_gate(probe_res: dict) -> dict:
+    """Evaluate whether a direct airport subscription node can be released and locked to its exit IP."""
+    ok = bool(probe_res.get("ok"))
+    ip = str(probe_res.get("ip") or "").strip()
+    geo = probe_res.get("geo") if isinstance(probe_res.get("geo"), dict) else {}
+    blocked = bool(geo.get("blocked"))
+    purity = str(geo.get("purity") or "unknown")
+    anthropic_ok = probe_res.get("anthropic_ok")
+    anthropic_detail = str(probe_res.get("anthropic_detail") or "")
+    warnings: list[str] = []
+
+    if not ok or not ip:
+        return {
+            "allow_release": False,
+            "blocked_region": False,
+            "verdict": "blocked",
+            "require_risk_confirm": True,
+            "warnings": [str(probe_res.get("error") or "节点无法连通或双源出口不一致")],
+            "summary": f"检测未通过：{probe_res.get('error') or '节点不通或存在分流泄露'}，禁止放行",
+        }
+
+    cc = str(geo.get("countryCode") or geo.get("country") or "").upper()
+    if blocked:
+        return {
+            "allow_release": False,
+            "blocked_region": True,
+            "verdict": "blocked",
+            "require_risk_confirm": True,
+            "warnings": [f"该节点出口位于 Anthropic 受限地区 ({cc or '受限区'})，Fail-Closed 硬性禁止放行"],
+            "summary": f"硬拦截：出口 {ip} 位于受限地区 ({cc})，严禁用于 Claude",
+        }
+    if not geo.get("ok") or not cc:
+        err_note = str(geo.get("error") or "归属地服务限流或超时")
+        return {
+            "allow_release": False,
+            "blocked_region": False,
+            "verdict": "blocked",
+            "require_risk_confirm": True,
+            "warnings": [f"未能验证出口 {ip} 的归属国家/地区（{err_note}），为防受限区漏放，Fail-Closed 禁止放行，请重试检测或更换节点"],
+            "summary": f"归属地核验失败（{err_note}），Fail-Closed 禁止盲目放行",
+        }
+
+    for reason in (geo.get("purity_reasons") or []):
+        warnings.append(str(reason))
+    if anthropic_ok is False:
+        warnings.append(f"Anthropic/Claude 网关检测异常：{anthropic_detail or '可能触发 Cloudflare 质询或拒绝'}")
+    warnings.append("机场订阅节点通常为多人共享 IP 且运营商可能不定期更换出口；保存后将硬锁定此出口 IP，一旦节点换 IP 会自动拉闸防串号")
+
+    verdict = "warn" if (purity in ("warn", "risk") or anthropic_ok is False) else "pass"
+    region_txt = f"{cc}{(' · ' + geo['city']) if geo.get('city') else ''}" if cc else "支持地区"
+    summary = (
+        f"出口 {ip} ({region_txt}) 可连通，已检出机房/共享/CF 风险，需手动勾选确认后才放行并锁定此 IP"
+        if verdict == "warn"
+        else f"出口 {ip} ({region_txt}) 检测通过且非受限区，勾选确认风险即可放行并锁定此 IP"
+    )
+    return {
+        "allow_release": True,
+        "blocked_region": False,
+        "verdict": verdict,
+        "require_risk_confirm": True,
+        "warnings": warnings,
+        "summary": summary,
+    }
+
+
 def detect_mihomo_exit_ip(
     proxies_yaml: str,
     *,
@@ -632,6 +781,7 @@ def detect_mihomo_exit_ip(
     timeout: float = 14.0,
     ssl_context: ssl.SSLContext | None = None,
     allow_non_public: bool = False,
+    check_anthropic: bool = False,
 ) -> dict:
     port = slot_mihomo.pick_ephemeral_port()
     with tempfile.TemporaryDirectory(prefix="sbclaude-mh-probe-", ignore_cleanup_errors=True) as tmpdir:
@@ -641,6 +791,11 @@ def detect_mihomo_exit_ip(
             res = probe_exit_ip_via_local_port(port, probe_urls=probe_urls, timeout=timeout, ssl_context=ssl_context, allow_non_public=allow_non_public)
             if res.get("ok") and res.get("ip") and probe_urls == DEFAULT_PROBES:
                 res["geo"] = fetch_exit_ip_geo(port, res["ip"])
+            if check_anthropic and res.get("ok"):
+                import slot_audit as _sa
+                a_ok, a_detail = _sa.probe_anthropic_endpoints_via_local_port(port, timeout=min(timeout, 9.0))
+                res["anthropic_ok"] = bool(a_ok)
+                res["anthropic_detail"] = a_detail
             return res
         finally:
             runner.stop()
@@ -860,11 +1015,13 @@ def run_six_dim_gate(
         if ip_match and got_ip:
             cnt_48h = record_exit_history(sid, got_ip, slots_dir)
             if probe_urls == DEFAULT_PROBES:
-                geo_info = fetch_exit_ip_geo(port, got_ip)
-                if geo_info.get("blocked"):
+                fresh_geo = fetch_exit_ip_geo(port, got_ip)
+                if fresh_geo.get("ok") or fresh_geo.get("blocked") or not geo_info:
+                    geo_info = fresh_geo
+                if geo_info and geo_info.get("blocked"):
                     geo_blocked = True
                     geo_note = f"高危受限归属国: {geo_info.get('country')}"
-                elif geo_info.get("summary"):
+                elif geo_info and geo_info.get("summary"):
                     geo_note = geo_info["summary"]
         d4_ok = ip_match and (not geo_blocked)
         d4 = {

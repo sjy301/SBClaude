@@ -61,8 +61,9 @@ pass out quick on lo0 proto tcp to 127.0.0.1 port ${ALLOWED_PORT}
 # 2) Block direct unproxied connections to Anthropic dedicated IPv4 & IPv6 CIDRs (proxy server traffic is unaffected)
 block out quick inet to { 160.79.104.0/21, 153.61.224.0/22 }
 block out quick inet6 to 2607:6bc0::/48
-# 3) Block QUIC UDP/443 and common WebRTC STUN/TURN UDP ports
-block out quick proto udp to any port { 443, 3478, 3479, 5349, 19302, 19305 }
+# 3) Block common WebRTC STUN/TURN UDP ports (Anthropic UDP/443 is already blocked by rules #2 above;
+#    avoid blocking host-wide UDP/443 so Hysteria2/TUIC proxies and video calls stay unaffected)
+block out quick proto udp to any port { 3478, 3479, 5349, 19302, 19305 }
 EOF
 
 pfctl -a "$ANCHOR" -f "$ANCHOR_FILE"

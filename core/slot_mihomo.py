@@ -78,14 +78,20 @@ def normalize_and_extract_proxy_names(raw_yaml: str) -> tuple[str, list[str]]:
     if len(raw_yaml) > 32768 or "\x00" in raw_yaml:
         raise ValueError("节点配置过大或包含非法字符")
 
-    text = raw_yaml.replace("\r\n", "\n").replace("\r", "\n").strip()
+    norm_nl = raw_yaml.replace("\r\n", "\n").replace("\r", "\n")
+    raw_lines = norm_nl.split("\n")
+    while raw_lines and not raw_lines[0].strip():
+        raw_lines.pop(0)
+    while raw_lines and not raw_lines[-1].strip():
+        raw_lines.pop()
+    text = "\n".join(raw_lines)
     for pat in FORBIDDEN_YAML_PATTERNS:
         if pat.search(text):
             raise ValueError("节点配置包含禁止项（不允许包含 tun / external-controller / listeners / mixed-port）")
 
     # Auto-convert single-line shorthand `IP:PORT:USER:PASS` or `http://` / `socks5://`
     if "\n" not in text and not text.lstrip().startswith("-") and not re.match(r"^\s*proxies\s*:", text, re.IGNORECASE):
-        parsed = config.parse_upstream_proxy(text)
+        parsed = config.parse_upstream_proxy(text.strip())
 
         def _yq(val: str) -> str:
             return '"' + val.replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -130,7 +136,7 @@ def normalize_and_extract_proxy_names(raw_yaml: str) -> tuple[str, list[str]]:
             continue
         stripped = ln[base_indent:] if len(ln) >= base_indent and ln[:base_indent].strip() == "" else ln.lstrip(" ")
         reindented.append("  " + stripped)
-        m_dp = re.search(r"\bdialer-proxy\s*:\s*(?:\"([^\"]+)\"|'([^']+)'|([^,}\s#]+))", stripped)
+        m_dp = re.search(r"\bdialer-proxy\s*:\s*(?:\"([^\"]+)\"|'([^']+)'|([^,}\n#]+))", stripped)
         if m_dp:
             hop = (m_dp.group(1) or m_dp.group(2) or m_dp.group(3) or "").strip()
             if hop:
@@ -142,7 +148,7 @@ def normalize_and_extract_proxy_names(raw_yaml: str) -> tuple[str, list[str]]:
                 if nm and nm not in names:
                     names.append(nm)
                 continue
-        m_line = re.match(r"^(?:-\s+)?name\s*:\s*(?:\"([^\"]+)\"|'([^']+)'|([^#\n]+?))\s*(?:#.*)?$", stripped)
+        m_line = re.match(r"^\s{0,4}(?:-\s+)?name\s*:\s*(?:\"([^\"]+)\"|'([^']+)'|([^#\n]+?))\s*(?:#.*)?$", stripped)
         if m_line:
             nm = (m_line.group(1) or m_line.group(2) or m_line.group(3) or "").strip()
             if nm and nm not in names:

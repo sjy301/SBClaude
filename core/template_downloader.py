@@ -312,6 +312,7 @@ def download_official_template(
 
     work_tmp = tempfile.TemporaryDirectory(prefix="sbclaude-tpl-", ignore_cleanup_errors=True)
     mh = br = th = None
+    stage_extract = ""
     try:
         _emit("proxy", "正在启动临时独立代理并校验出口...", 3)
         local_port, mh, br, th = _start_ephemeral_download_proxy(mode, upstream_raw, external_port, work_tmp.name, allow_loopback_targets)
@@ -404,6 +405,8 @@ def download_official_template(
         _emit("done", f"官方桌面端模板 v{ver} 已就绪", 100, ver, ok=True)
         return {"ok": True, "version": ver, "template_dir": template_dir, "exit_ip": exit_ip, "archived_previous": archived_prev}
     except Exception as exc:
+        if stage_extract and os.path.isdir(stage_extract):
+            shutil.rmtree(stage_extract, ignore_errors=True)
         _emit("error", str(exc), 100, ok=False)
         raise
     finally:
@@ -568,6 +571,8 @@ def download_official_cli_template(
         _emit("done", f"官方 Claude Code CLI v{ver} 已就绪", 100, ver, ok=True)
         return {"ok": True, "version": ver, "cli_dir": cli_dir, "exit_ip": exit_ip, "archived_previous": archived_prev}
     except Exception as exc:
+        if "stage_dir" in locals() and stage_dir and os.path.isdir(stage_dir):
+            shutil.rmtree(stage_dir, ignore_errors=True)
         _emit("error", str(exc), 100, ok=False)
         raise
     finally:

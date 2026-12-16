@@ -33,8 +33,11 @@ const STATE = {
   fwAutoPrompted: new Set(),
   autoPrepareSlotId: null,
   autoPrepareRunning: false,
+  checkingSlotId: null,
   probingAllPool: false,
   standbyProbeMap: {},
+  subDirectProbe: null,
+  sceneBgEnabled: (function () { try { return localStorage.getItem("sbclaude_scene_bg") !== "0"; } catch (_e) { return true; } })(),
 };
 
 const COUNTRY_LANG_MAP = {
@@ -46,9 +49,28 @@ const COUNTRY_LANG_MAP = {
 const ROUTE_STYLE_LABELS = {
   self_hosted: "自建直连加密节点",
   chain_relay: "住宅 IP + 订阅中转链",
+  sub_direct: "机场节点直连（锁IP）",
   bridge: "内置零依赖转发器",
   external: "外部本地端口",
 };
+
+const GEAR_ICON_SVG = `<svg class="ic ic-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
+
+function applySceneBgState() {
+  document.body.classList.toggle("scene-off", !STATE.sceneBgEnabled);
+  const btn = document.getElementById("btnSceneBgToggle");
+  if (btn) {
+    btn.classList.toggle("active-bg", STATE.sceneBgEnabled);
+    btn.title = STATE.sceneBgEnabled ? "动态插画背景：开（点击切换纯色）" : "动态插画背景：关（点击恢复插画）";
+  }
+}
+
+function toggleSceneBg() {
+  STATE.sceneBgEnabled = !STATE.sceneBgEnabled;
+  try { localStorage.setItem("sbclaude_scene_bg", STATE.sceneBgEnabled ? "1" : "0"); } catch (_e) {}
+  applySceneBgState();
+  toast(STATE.sceneBgEnabled ? "已开启动态插画场景背景 ✨" : "已切换为极简纯色背景");
+}
 
 const BUILTIN_RULES_PREVIEW = [
   { group: "REJECT", kind: "更新防篡改", rule: "DOMAIN-SUFFIX, downloads.claude.ai -> REJECT", desc: "阻断桌面端静默拉取未加墙新版本" },
@@ -67,6 +89,15 @@ function esc(s) {
 
 function escJs(s) {
   return esc(String(s == null ? "" : s).replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\r/g, "\\r").replace(/\n/g, "\\n"));
+}
+
+function trimYamlPreserveIndent(val) {
+  const raw = String(val == null ? "" : val).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (!raw.includes("\n")) return raw.trim();
+  const lines = raw.split("\n");
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  return lines.join("\n");
 }
 
 function flagSvg(cc, lg = false) {
@@ -203,6 +234,7 @@ function selectSlot(sid) {
   STATE.routeHits = null;
   STATE.diagnosis = null;
   STATE.liveConns = null;
+  STATE.envScan = null;
   renderCurrentView();
   fetchViewSupplements();
 }
@@ -221,7 +253,8 @@ async function refreshAll(silent = false) {
     STATE.prevCliDlRunning = Boolean(cliDlSt.running);
 
     updateTopChrome();
-    if (!silent || !isTypingInView()) {
+    const skipSilentRender = silent && (isTypingInView() || STATE.view === "guide" || STATE.view === "cleanup");
+    if (!skipSilentRender) {
       renderCurrentView();
     }
     await fetchViewSupplements(silent);
@@ -250,12 +283,14 @@ async function refreshAll(silent = false) {
 
 async function fetchViewSupplements(silent = false) {
   const s = activeSlot();
+  const reqSid = s ? s.id : null;
   try {
     if (STATE.view === "overview" && s) {
       const [rh, dg] = await Promise.all([
-        api("/api/slot/route_hits?slot_id=" + encodeURIComponent(s.id)),
-        api("/api/slot/diagnose?slot_id=" + encodeURIComponent(s.id)),
+        api("/api/slot/route_hits?slot_id=" + encodeURIComponent(reqSid)),
+        api("/api/slot/diagnose?slot_id=" + encodeURIComponent(reqSid)),
       ]);
+      if (STATE.selectedSlotId !== reqSid) return;
       STATE.routeHits = rh;
       STATE.diagnosis = dg;
       if (!silent || !isTypingInView()) renderCurrentView();
@@ -267,22 +302,27 @@ async function fetchViewSupplements(silent = false) {
     } else if (STATE.view === "network" && s) {
       if (STATE.netSubTab === "takeover") {
         const [cn, rh] = await Promise.all([
-          api("/api/slot/connections?slot_id=" + encodeURIComponent(s.id)),
-          api("/api/slot/route_hits?slot_id=" + encodeURIComponent(s.id)),
+          api("/api/slot/connections?slot_id=" + encodeURIComponent(reqSid)),
+          api("/api/slot/route_hits?slot_id=" + encodeURIComponent(reqSid)),
         ]);
+        if (STATE.selectedSlotId !== reqSid) return;
         STATE.liveConns = cn;
         STATE.routeHits = rh;
         if (!silent || !isTypingInView()) renderCurrentView();
       } else if (STATE.netSubTab === "host") {
-        STATE.envScan = await api("/api/env/scan?slot_id=" + encodeURIComponent(s.id));
+        const es = await api("/api/env/scan?slot_id=" + encodeURIComponent(reqSid));
+        if (STATE.selectedSlotId !== reqSid) return;
+        STATE.envScan = es;
         if (!silent || !isTypingInView()) renderCurrentView();
       }
     } else if (STATE.view === "cleanup") {
-      const sidQ = s ? ("?slot_id=" + encodeURIComponent(s.id)) : "";
+      if (silent) return;
+      const sidQ = reqSid ? ("?slot_id=" + encodeURIComponent(reqSid)) : "";
       const [es, dk] = await Promise.all([api("/api/env/scan" + sidQ), api("/api/disk/overview")]);
+      if (reqSid && STATE.selectedSlotId !== reqSid) return;
       STATE.envScan = es;
       STATE.diskData = dk;
-      if (!silent || !isTypingInView()) renderCurrentView();
+      renderCurrentView();
     }
   } catch (_e) {}
 }
@@ -301,7 +341,7 @@ function updateTopChrome() {
   document.getElementById("nbCleanup").textContent = resItems.length ? String(resItems.length) : "";
   const verEl = document.getElementById("brandVerBadge");
   if (verEl) {
-    verEl.textContent = (d.edition === "app" ? "App " : "Lite ") + "v" + String(d.version || "2.5").split(".").slice(0, 2).join(".");
+    verEl.textContent = (d.edition === "app" ? "App " : "Lite ") + "v" + String(d.version || "2.6").split(".").slice(0, 2).join(".");
   }
 
   const dot = document.getElementById("globalStatusDot");
@@ -339,6 +379,9 @@ function renderCurrentView() {
     mount.innerHTML = `<div class="empty-state"><p>正在连接 SBClaude 本地保护内核...</p></div>`;
     return;
   }
+  const prevLog = document.getElementById("shieldLogBox");
+  const savedLogScroll = prevLog ? prevLog.scrollTop : 0;
+  const savedHitScrolls = Array.from(mount.querySelectorAll(".hit-list")).map(el => el.scrollTop);
   switch (STATE.view) {
     case "overview": mount.innerHTML = renderOverviewHTML(); break;
     case "accounts": mount.innerHTML = renderAccountsHTML(); break;
@@ -347,6 +390,13 @@ function renderCurrentView() {
     case "cleanup":  mount.innerHTML = renderCleanupHTML(); break;
     case "guide":    mount.innerHTML = renderGuideHTML(); break;
     default:         mount.innerHTML = renderOverviewHTML();
+  }
+  const newLog = document.getElementById("shieldLogBox");
+  if (newLog && savedLogScroll > 0) newLog.scrollTop = savedLogScroll;
+  if (savedHitScrolls.length) {
+    Array.from(mount.querySelectorAll(".hit-list")).forEach((el, idx) => {
+      if (savedHitScrolls[idx] > 0) el.scrollTop = savedHitScrolls[idx];
+    });
   }
 }
 
@@ -357,7 +407,7 @@ function renderSlotSelectorBar() {
   return `<div class="slot-bar">
     ${slots.map(s => {
       const dotCls = s.lock_state.locked ? "err" : (s.runtime.any_running ? "safe" : "warn");
-      return `<button class="slot-pill ${s.id === STATE.selectedSlotId ? "active" : ""}" onclick="selectSlot('${esc(s.id)}')">
+      return `<button class="slot-pill ${s.id === STATE.selectedSlotId ? "active" : ""}" onclick="selectSlot('${escJs(s.id)}')">
         <span class="s-dot ${dotCls}"></span>
         <span>${esc(s.name)}</span>
         <span class="mono" style="opacity:.65;font-size:11px">:${s.local_port}</span>
@@ -369,29 +419,90 @@ function renderSlotSelectorBar() {
 }
 
 function renderShieldRadarSVG(stateKind) {
-  const strokeMain = stateKind === "safe" ? "#0D9488" : (stateKind === "locked" ? "#DC2626" : "#2563EB");
-  const gradA = stateKind === "safe" ? "#14B8A6" : (stateKind === "locked" ? "#EF4444" : "#3B82F6");
-  const gradB = stateKind === "safe" ? "#0F766E" : (stateKind === "locked" ? "#B91C1C" : "#1D4ED8");
+  const palette = {
+    safe:     { ring: "#10B981", tile: "#0B1F1A", rim: "#10B981", ground: "#34D399" },
+    checking: { ring: "#2563EB", tile: "#0B192E", rim: "#38BDF8", ground: "#38BDF8" },
+    fail:     { ring: "#EF4444", tile: "#260E12", rim: "#EF4444", ground: "#F87171" },
+    locked:   { ring: "#DC2626", tile: "#260E12", rim: "#EF4444", ground: "#F87171" },
+    standby:  { ring: "#F59E0B", tile: "#141414", rim: "#F59E0B", ground: "#FCD34D" },
+  }[stateKind] || { ring: "#F59E0B", tile: "#141414", rim: "#E5E7EB", ground: "#FFFFFF" };
+
+  const isAlert = stateKind === "fail" || stateKind === "locked";
+  const eyesSvg = isAlert
+    ? `<g fill="${palette.tile}">
+         <rect x="44" y="42" width="3" height="3"/><rect x="50" y="42" width="3" height="3"/><rect x="47" y="45" width="3" height="3"/><rect x="44" y="48" width="3" height="3"/><rect x="50" y="48" width="3" height="3"/>
+         <rect x="67" y="42" width="3" height="3"/><rect x="73" y="42" width="3" height="3"/><rect x="70" y="45" width="3" height="3"/><rect x="67" y="48" width="3" height="3"/><rect x="73" y="48" width="3" height="3"/>
+       </g>`
+    : `<g class="px-clawd-eyes" fill="${palette.tile}">
+         <rect x="46" y="44" width="6" height="6"/>
+         <rect x="68" y="44" width="6" height="6"/>
+       </g>`;
+
+  const scanBeamSvg = stateKind === "checking"
+    ? `<g class="px-scan-beam">
+         <rect x="20" y="57" width="80" height="4" fill="#38BDF8" fill-opacity="0.72"/>
+         <rect x="20" y="53" width="80" height="12" fill="#38BDF8" fill-opacity="0.18"/>
+       </g>`
+    : "";
+
+  let cornerBadge = "";
+  if (stateKind === "safe") {
+    cornerBadge = `<g class="px-badge-pop" transform="translate(80 76)">
+      <rect x="0" y="0" width="22" height="22" rx="5" fill="#10B981" stroke="#FFFFFF" stroke-width="2"/>
+      <rect x="5" y="11" width="3" height="3" fill="#FFFFFF"/>
+      <rect x="8" y="14" width="3" height="3" fill="#FFFFFF"/>
+      <rect x="11" y="11" width="3" height="3" fill="#FFFFFF"/>
+      <rect x="14" y="8" width="3" height="3" fill="#FFFFFF"/>
+    </g>`;
+  } else if (stateKind === "checking") {
+    cornerBadge = `<g class="px-badge-pop" transform="translate(80 76)">
+      <rect x="0" y="0" width="22" height="22" rx="5" fill="#2563EB" stroke="#FFFFFF" stroke-width="2"/>
+      <rect x="5" y="9" width="3" height="4" fill="#FFFFFF"/>
+      <rect x="10" y="9" width="3" height="4" fill="#93C5FD"/>
+      <rect x="15" y="9" width="3" height="4" fill="#FFFFFF"/>
+    </g>`;
+  } else if (stateKind === "locked") {
+    cornerBadge = `<g class="px-badge-pop" transform="translate(80 76)">
+      <rect x="0" y="0" width="22" height="22" rx="5" fill="#DC2626" stroke="#FFFFFF" stroke-width="2"/>
+      <rect x="7" y="5" width="8" height="2" fill="#FFFFFF"/>
+      <rect x="6" y="7" width="2" height="4" fill="#FFFFFF"/>
+      <rect x="14" y="7" width="2" height="4" fill="#FFFFFF"/>
+      <rect x="5" y="10" width="12" height="8" fill="#FFFFFF"/>
+      <rect x="10" y="13" width="2" height="3" fill="#DC2626"/>
+    </g>`;
+  } else if (stateKind === "fail") {
+    cornerBadge = `<g class="px-badge-pop" transform="translate(80 76)">
+      <rect x="0" y="0" width="22" height="22" rx="5" fill="#EF4444" stroke="#FFFFFF" stroke-width="2"/>
+      <rect x="9.5" y="4.5" width="3" height="8" fill="#FFFFFF"/>
+      <rect x="9.5" y="14.5" width="3" height="3" fill="#FFFFFF"/>
+    </g>`;
+  }
+
   return `<div class="shield-radar ${stateKind}">
     <div class="radar-ring"></div>
     <div class="radar-ring r2"></div>
-    <svg class="shield-core-svg" viewBox="0 0 120 120" aria-hidden="true">
-      <defs>
-        <linearGradient id="hGrad_${stateKind}" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stop-color="${gradA}"/>
-          <stop offset="100%" stop-color="${gradB}"/>
-        </linearGradient>
-      </defs>
-      <circle cx="60" cy="60" r="54" fill="none" stroke="${strokeMain}" stroke-opacity="0.24" stroke-width="1.5" stroke-dasharray="6 6" class="shield-orbit-ring"/>
-      <circle cx="60" cy="60" r="45" fill="none" stroke="${strokeMain}" stroke-opacity="0.14" stroke-width="1"/>
-      <path d="M60 18 L92 31 V59 C92 79 78.5 93.8 60 101 C41.5 93.8 28 79 28 59 V31 Z" fill="url(#hGrad_${stateKind})"/>
-      <g stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round" class="shield-star-burst">
-        <line x1="60" y1="38" x2="60" y2="78"/>
-        <line x1="40" y1="58" x2="80" y2="58"/>
-        <line x1="46" y1="44" x2="74" y2="72"/>
-        <line x1="74" y1="44" x2="46" y2="72"/>
+    <svg class="shield-core-svg" viewBox="0 0 120 120" shape-rendering="crispEdges" aria-hidden="true">
+      <circle cx="60" cy="60" r="54" fill="none" stroke="${palette.ring}" stroke-opacity="0.42" stroke-width="2" stroke-dasharray="${stateKind === "checking" ? "10 5" : "5 5"}" class="shield-orbit-ring"/>
+      <rect class="px-tile-rect" x="16" y="16" width="88" height="88" rx="14" fill="${palette.tile}" stroke="${palette.rim}" stroke-width="3"/>
+      <!-- Crisp monochrome B&W pixel Clawd mascot -->
+      <g class="px-clawd-stage">
+        <rect x="40" y="38" width="40" height="30" fill="#FFFFFF"/>
+        <rect x="30" y="48" width="10" height="10" fill="#FFFFFF"/>
+        <rect x="80" y="48" width="10" height="10" fill="#FFFFFF"/>
+        <g class="px-leg-a" fill="#FFFFFF">
+          <rect x="40" y="68" width="5" height="10"/>
+          <rect x="65" y="68" width="5" height="10"/>
+        </g>
+        <g class="px-leg-b" fill="#FFFFFF">
+          <rect x="50" y="68" width="5" height="10"/>
+          <rect x="75" y="68" width="5" height="10"/>
+        </g>
+        ${eyesSvg}
       </g>
-      <circle cx="60" cy="58" r="4.5" fill="#FFFFFF"/>
+      ${scanBeamSvg}
+      <!-- State-colored pixel horizon line -->
+      <rect x="28" y="84" width="64" height="2.5" fill="${palette.ground}" fill-opacity="0.62"/>
+      ${cornerBadge}
     </svg>
   </div>`;
 }
@@ -437,8 +548,8 @@ function renderOverviewHTML() {
   if (!s) {
     return `<div class="empty-state">
       <div style="display:flex;justify-content:center">${renderShieldRadarSVG("standby")}</div>
-      <h2>欢迎使用 SBClaude v2.5 本地安全网络工作台</h2>
-      <p>为每个 Claude 桌面版与付费 CLI 提供独立沙箱、独立本地代理与内核级数学补集防火墙死锁。支持「自建直连节点」与「住宅 IP + 订阅中转链」，100% 离线安全运行。</p>
+      <h2>欢迎使用 SBClaude v2.6 本地安全网络工作台</h2>
+      <p>为每个 Claude 桌面版与付费 CLI 提供独立沙箱、独立本地代理与内核级数学补集防火墙死锁。支持「自建直连」「住宅 IP + 订阅中转」「机场单节点直连锁 IP」，100% 离线安全运行。</p>
       <div class="action-bar" style="justify-content:center">
         <button class="btn primary" onclick="openSlotModal(null)">+ 新建首个隔离账号</button>
         <button class="btn soft" onclick="switchView('guide')">📖 新手使用必读</button>
@@ -446,8 +557,40 @@ function renderOverviewHTML() {
     </div>`;
   }
 
-  const stateKind = s.lock_state.locked ? "locked" : (s.runtime.any_running ? "safe" : "standby");
-  const stateLabel = stateKind === "safe" ? "守护运行中" : (stateKind === "locked" ? "已拉闸锁定" : "待命就绪");
+  const diag = (STATE.diagnosis && STATE.diagnosis.slot_id === s.id) ? STATE.diagnosis : null;
+  const isCheckingNow = STATE.checkingSlotId === s.id || STATE.fixingNow || (STATE.autoPrepareRunning && STATE.selectedSlotId === s.id);
+  const purityRisk = Boolean(s.last_purity && s.last_purity.grade === "risk");
+  const gateFailed = Boolean(s.last_gate && s.last_gate.ok === false);
+  const gatePassed = Boolean(s.last_gate && s.last_gate.ok === true);
+
+  let stateKind = "standby";
+  let stateLabel = "待检测 · 点击 6 维复检";
+  if (isCheckingNow) {
+    stateKind = "checking";
+    stateLabel = "检测中 · 扫描链路与防护...";
+  } else if (s.lock_state.locked) {
+    stateKind = "locked";
+    stateLabel = "检测失败 · 已拉闸锁定";
+  } else if (s.runtime.any_running) {
+    if (purityRisk) {
+      stateKind = "fail";
+      stateLabel = "检测高危 · 请核查出口纯净度";
+    } else {
+      stateKind = "safe";
+      stateLabel = "检测正常 · 守护运行中";
+    }
+  } else if (gateFailed || purityRisk) {
+    stateKind = "fail";
+    stateLabel = gateFailed ? "检测失败 · 门禁未通过" : "检测高危 · 出口疑似受限/风险";
+  } else if (!s.exe_ready || !s.firewall.ok) {
+    stateKind = "standby";
+    stateLabel = "待配齐 · 一键自动准备";
+  } else if (gatePassed) {
+    stateKind = "safe";
+    stateLabel = "检测正常 · 可安全启动";
+  }
+  const stateDotCls = stateKind === "safe" ? "safe" : (stateKind === "checking" ? "checking" : ((stateKind === "fail" || stateKind === "locked") ? "err" : "warn"));
+
   const acct = s.account || {};
   const geo = s.geo || {};
   const countryCode = geo.countryCode || "";
@@ -457,7 +600,6 @@ function renderOverviewHTML() {
   const purityBadgeCls = purity === "clean" ? "teal" : (purity === "risk" ? "rose" : (purity === "warn" ? "claude" : ""));
   const dims = buildSixDims(s);
   const activeDim = dims.find(x => (x.key || x.title) === STATE.selectedDimKey) || dims[0];
-  const diag = STATE.diagnosis;
   const tpl = d.template || {};
   const cliTpl = d.cli_template || {};
   const dl = d.download_state || {};
@@ -492,11 +634,11 @@ function renderOverviewHTML() {
       <div class="span-4 shield-pillar ${stateKind}">
         ${renderShieldRadarSVG(stateKind)}
         <div class="shield-state-badge ${stateKind}">
-          <span class="s-dot ${stateKind === "safe" ? "safe" : (stateKind === "locked" ? "err" : "warn")}"></span>
+          <span class="s-dot ${stateDotCls}"></span>
           <span>${stateLabel}</span>
         </div>
 
-        <div class="shield-exit-card" onclick="copyText('${esc(s.expected_exit_ip)}','已复制绑定出口 IP')" title="点击复制出口公网 IP">
+        <div class="shield-exit-card" onclick="copyText('${escJs(s.expected_exit_ip)}','已复制绑定出口 IP')" title="点击复制出口公网 IP">
           <div class="shield-exit-top">
             ${flagSvg(countryCode, true)}
             <span>${esc(cityLabel)}</span>
@@ -542,7 +684,7 @@ function renderOverviewHTML() {
           <button class="btn soft" onclick="launchCliPrompt('${esc(s.id)}')" ${s.lock_state.locked ? "disabled" : ""}>&gt;_ 启动 CLI</button>
           <span class="split-group">
             <button class="btn soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')" title="打开本账号系统自适应指纹浏览器，并加载 ip.net.coffee 验收网络与指纹（不自动打开 claude.ai）">🛡️ 指纹浏览器</button>
-            <button class="btn soft split-mid" onclick="openFingerprintModal('${esc(s.id)}')" title="查看/切换指纹档案与内核，或注册失败一键清空重来">⚙️</button>
+            <button class="btn soft split-mid" onclick="openFingerprintModal('${esc(s.id)}')" title="查看/切换指纹档案与内核，或注册失败一键清空重来">${GEAR_ICON_SVG}</button>
             <button class="btn soft split-right" onclick="openAdsPower('${esc(s.id)}')">AdsPower</button>
           </span>
           <button class="btn soft" onclick="checkSlot('${esc(s.id)}', false)">6 维门禁复检</button>
@@ -682,7 +824,10 @@ function renderOverviewHTML() {
 
 function buildRouteHitsInnerHTML() {
   const s = activeSlot();
-  const rh = STATE.routeHits || { claude_hits: [], all_hits: [], blocked_hits: [], counts: { total: 0, claude: 0, blocked: 0, active_conns: 0 } };
+  const rhRaw = STATE.routeHits;
+  const rh = (rhRaw && (!s || !rhRaw.slot_id || rhRaw.slot_id === s.id))
+    ? rhRaw
+    : { claude_hits: [], all_hits: [], blocked_hits: [], counts: { total: 0, claude: 0, blocked: 0, active_conns: 0 } };
   const claudeHits = rh.claude_hits || [];
   let list = rh.all_hits || [];
   if (STATE.hitFilter === "claude") list = claudeHits;
@@ -821,7 +966,7 @@ function renderSingleAccountCard(s) {
         </div>
       </div>
 
-      <span class="ip-capsule ${s.firewall.ok ? "" : "warn"}" onclick="copyText('${esc(s.expected_exit_ip)}','已复制出口 IP')" title="点击复制出口 IP">
+      <span class="ip-capsule ${s.firewall.ok ? "" : "warn"}" onclick="copyText('${escJs(s.expected_exit_ip)}','已复制出口 IP')" title="点击复制出口 IP">
         ${flagSvg(cc)}
         <span>${esc(s.expected_exit_ip)}</span>
       </span>
@@ -871,7 +1016,7 @@ function renderSingleAccountCard(s) {
       <button class="btn sm soft" onclick="launchCliPrompt('${esc(s.id)}')" ${s.lock_state.locked ? "disabled" : ""}>&lt;&gt; 命令行</button>
       <span class="split-group">
         <button class="btn sm soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')" title="打开本账号系统自适应指纹浏览器，自动打开 ip.net.coffee 验收">🛡️ 指纹浏览器</button>
-        <button class="btn sm soft split-mid" onclick="openFingerprintModal('${esc(s.id)}')" title="指纹档案配置与失败一键清空重来">⚙️</button>
+        <button class="btn sm soft split-mid" onclick="openFingerprintModal('${esc(s.id)}')" title="指纹档案配置与失败一键清空重来">${GEAR_ICON_SVG}</button>
         <button class="btn sm soft split-right" onclick="openAdsPower('${esc(s.id)}')">AdsPower</button>
       </span>
       ${!s.firewall.ok ? `<button class="btn sm blue" onclick="applyFirewall('${esc(s.id)}')">🧱 施加死锁</button>` : ""}
@@ -1018,7 +1163,7 @@ function renderRoutesSubsTab(subs) {
 
   return `
     <div class="callout info">
-      <div><strong>关于中转订阅：</strong>用于导入前置加密中转节点、并发 TCP 测速并一键作为静态住宅 IP 的前置跳板（<code>dialer-proxy</code>）。<strong>如果你自建直连加密节点，完全不需要导入任何订阅。</strong></div>
+      <div><strong>关于订阅节点：</strong>既可作为静态住宅 IP 的前置中转跳板（<code>dialer-proxy</code>），也可在<strong>没有住宅 IP 时直接点「直连建号 ➔」</strong>（系统会强制检测地区、纯净度与 CF 拦截，经你确认后硬锁定该节点出口 IP）。自建直连节点用户无需导入订阅。</div>
     </div>
 
     <div class="grid-3" style="margin-bottom:18px">
@@ -1053,8 +1198,8 @@ function renderRoutesSubsTab(subs) {
     ${activeSub ? `<div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">前置中转节点列表 · ${esc(activeSub.name)}（${visibleNodes.length}/${allNodes.length}）</h3>
-          <div class="card-sub">点击任意低延迟节点，直接设为前置跳板配对静态住宅 IP 新建账号</div>
+          <h3 class="card-title">订阅节点列表 · ${esc(activeSub.name)}（${visibleNodes.length}/${allNodes.length}）</h3>
+          <div class="card-sub">可选作「住宅 IP 前置跳板」，或点击「直连建号」免住宅 IP 检测锁出口使用</div>
         </div>
         <div class="action-bar">
           <input id="subNodeSearchInput" style="padding:6px 10px;border:1px solid var(--border-strong);border-radius:9px;font-size:12px;width:168px" placeholder="搜索节点名/协议..." value="${esc(STATE.nodeQuery)}" oninput="onSubNodeQueryInput(this.value)" />
@@ -1064,7 +1209,7 @@ function renderRoutesSubsTab(subs) {
 
       <div class="action-bar" style="margin-bottom:12px">
         <button class="btn xs ${STATE.nodeRegion === "ALL" ? "primary" : "soft"}" onclick="STATE.nodeRegion='ALL';renderCurrentView()">全部 (${allNodes.length})</button>
-        ${Object.keys(regionCounts).map(rk => `<button class="btn xs ${STATE.nodeRegion === rk ? "primary" : "soft"}" onclick="STATE.nodeRegion='${esc(rk)}';renderCurrentView()">${esc(rk)} (${regionCounts[rk]})</button>`).join("")}
+        ${Object.keys(regionCounts).map(rk => `<button class="btn xs ${STATE.nodeRegion === rk ? "primary" : "soft"}" onclick="STATE.nodeRegion='${escJs(rk)}';renderCurrentView()">${esc(rk)} (${regionCounts[rk]})</button>`).join("")}
       </div>
 
       <div class="grid-3" id="subNodeGrid">${buildSubNodeTilesHTML(activeSub, visibleNodes)}</div>
@@ -1078,14 +1223,17 @@ function buildSubNodeTilesHTML(activeSub, visibleNodes) {
     const ms = n.latency_ms;
     const latCls = ms == null ? "idle" : (ms < 0 ? "bad" : (ms <= 140 ? "fast" : "mid"));
     const latTxt = ms == null ? "未测" : (ms < 0 ? "超时" : `${ms}ms`);
-    return `<div class="node-tile" onclick="useRelayForNewSlot('${escJs(activeSub.id)}', '${escJs(n.name)}')" title="点击设为链式前置中转节点">
+    return `<div class="node-tile">
       <div class="node-top">
         <span class="node-name">${flagSvg(n.region_code)} <span>${esc(n.name)}</span></span>
         <span class="lat-pill ${latCls}">${latTxt}</span>
       </div>
-      <div style="display:flex;justify-content:space-between;align-items:center">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
         <span class="badge" style="font-size:10px">${esc((n.type || "").toUpperCase())} :${n.port}</span>
-        <span style="font-size:11px;color:var(--blue);font-weight:700">选作前置 ➔</span>
+        <div class="node-actions-row">
+          <button type="button" class="node-act-link direct" onclick="useDirectSubNodeForNewSlot('${escJs(activeSub.id)}', '${escJs(n.name)}')" title="免住宅 IP，检测风险确认后直接锁定该节点出口 IP 建号">直连建号 ➔</button>
+          <button type="button" class="node-act-link" onclick="useRelayForNewSlot('${escJs(activeSub.id)}', '${escJs(n.name)}')" title="设为链式前置中转节点配对住宅 IP">选作前置 ➔</button>
+        </div>
       </div>
     </div>`;
   }).join("");
@@ -1363,7 +1511,7 @@ function renderNetHostTab(s) {
         </div>
         <div class="setting-list">
           <div class="setting-row"><span class="card-sub">本机活跃网卡路由 IP</span><strong class="mono">${esc(d.host_route_ip || "检测中")}</strong></div>
-          <div class="setting-row"><span class="card-sub">本地保护台监听地址</span><strong class="mono">127.0.0.1:18865</strong></div>
+          <div class="setting-row"><span class="card-sub">本地保护台监听地址</span><strong class="mono">${esc(String(d.panel_url || "http://127.0.0.1:18865/").replace(/^https?:\/\//, "").replace(/\/$/, ""))}</strong></div>
           <div class="setting-row"><span class="card-sub">内置 Mihomo 引擎</span><span class="badge ${d.mihomo_ready ? "teal" : "claude"}">${d.mihomo_ready ? "✓ 已就绪" : "内置转发模式"}</span></div>
         </div>
       </div>
@@ -1379,8 +1527,8 @@ function renderNetHostTab(s) {
           ${tzCmp.summary ? `<br/>${esc(tzCmp.summary)}` : ""}
         </div>
         <div class="action-bar">
-          <button class="btn sm primary" onclick="syncOsTimezone('${esc(targetTz)}')">🕒 一键同步为 ${esc(targetTz)}</button>
-          ${es.original_os_tz ? `<button class="btn sm soft" onclick="restoreOsTimezone('${esc(es.original_os_tz)}')">↩️ 恢复原时区 (${esc(es.original_os_tz)})</button>` : ""}
+          <button class="btn sm primary" onclick="syncOsTimezone('${escJs(targetTz)}')">🕒 一键同步为 ${esc(targetTz)}</button>
+          ${es.original_os_tz ? `<button class="btn sm soft" onclick="restoreOsTimezone('${escJs(es.original_os_tz)}')">↩️ 恢复原时区 (${esc(es.original_os_tz)})</button>` : ""}
         </div>
       </div>
     </div>
@@ -1609,12 +1757,13 @@ function renderGuideHTML() {
 
     <div class="grid-2">
       <div class="card">
-        <h3 class="card-title" style="margin-bottom:10px">🧭 两种线路模式怎么选？</h3>
+        <h3 class="card-title" style="margin-bottom:10px">🧭 四种线路模式怎么选？</h3>
         <table class="data-tbl">
           <thead><tr><th>方案</th><th>适用人群</th><th>特点</th></tr></thead>
           <tbody>
             <tr><td><strong>自建直连加密节点</strong></td><td>已有自建 VLESS-Reality / Hysteria2 / Trojan 住宅落地</td><td><strong>无需机场订阅</strong>，单跳低延迟，直接粘贴 YAML 即可</td></tr>
             <tr><td><strong>住宅 IP + 订阅中转链</strong></td><td>手头有 Socks5/HTTP 住宅 IP，但国内直连丢包或受限</td><td>在线路池导入中转订阅测速，自动拼装 <code>dialer-proxy</code> 链</td></tr>
+            <tr><td><strong>机场节点直连（免住宅 IP）</strong></td><td>暂无静态住宅 IP，仅有机场订阅（如家宽/独享/优质专线节点）</td><td><strong>强制检测地区、纯净度与 CF 拦截</strong>，确认放行后硬锁单节点与出口 IP</td></tr>
             <tr><td><strong>内置零依赖桥接</strong></td><td>海外网络环境或未安装 Mihomo 内核</td><td>纯 Python 零依赖转发，自带 <code>downloads.claude.ai</code> 拦截</td></tr>
           </tbody>
         </table>
@@ -1623,7 +1772,7 @@ function renderGuideHTML() {
       <div class="card">
         <h3 class="card-title" style="margin-bottom:10px">🛡️ 内置系统自适应指纹浏览器 vs AdsPower</h3>
         <table class="data-tbl">
-          <thead><tr><th>防护项</th><th>SBClaude 内置指纹浏览器 (v2.3)</th><th>AdsPower 等专业指纹浏览器</th></tr></thead>
+          <thead><tr><th>防护项</th><th>SBClaude 内置 (v2.6)</th><th>AdsPower 等专业浏览器</th></tr></thead>
           <tbody>
             <tr><td>代理 / 远程 DNS / WebRTC / QUIC 隔离</td><td><span class="badge teal">完整支持（启动自动验 ip.net.coffee）</span></td><td><span class="badge teal">完整支持</span></td></tr>
             <tr><td>独立 Cookie 与注册失败一键清零重来</td><td><span class="badge teal">独立 browser-data + 一键清空换新指纹</span></td><td><span class="badge teal">每环境独立</span></td></tr>
@@ -1638,12 +1787,12 @@ function renderGuideHTML() {
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">🖥️ 坦诚对照：SBClaude v2.4 vs 独立虚拟机 (VM)</h3>
+          <h3 class="card-title">🖥️ 坦诚对照：SBClaude v2.6 vs 独立虚拟机 (VM)</h3>
           <div class="card-sub">在不装高危内核驱动的前提下把用户态隔离做到极限，同时如实标注硬件边界</div>
         </div>
       </div>
       <table class="data-tbl">
-        <thead><tr><th>隔离维度</th><th>SBClaude v2.4（当前）</th><th>独立虚拟机 (VM)</th></tr></thead>
+        <thead><tr><th>隔离维度</th><th>SBClaude v2.6（当前）</th><th>独立虚拟机 (VM)</th></tr></thead>
         <tbody>
           <tr><td>网络出口 / 防火墙补集死锁 / IPv6·UDP·QUIC·国内 DoH 拦截</td><td><span class="badge teal">与 VM 同级</span>（仅放行专属端口，异常即强杀）</td><td><span class="badge teal">独立虚拟网卡</span></td></tr>
           <tr><td>桌面端 + 付费 CLI + 指纹浏览器全链路实时抓流监控</td><td><span class="badge teal">已覆盖全部 3 类进程</span>（异常秒杀拉闸）</td><td><span class="badge teal">整机隔离</span></td></tr>
@@ -1674,17 +1823,23 @@ function renderGuideHTML() {
 
 /* ---------- Diagnose & One-Click Auto-Fix Actions ---------- */
 async function runDiagnoseNow(sid) {
+  STATE.checkingSlotId = sid;
+  renderCurrentView();
   try {
     STATE.diagnosis = await api("/api/slot/diagnose?slot_id=" + encodeURIComponent(sid));
-    renderCurrentView();
-    toast(STATE.diagnosis.healthy ? "检测完成：全部 6 项健康绿灯 ✅" : `检测完成：发现 ${STATE.diagnosis.issue_count} 项可处理问题`);
+    toast(STATE.diagnosis.healthy ? "检测完成：全部 6 项健康绿灯 ✅" : `检测完成：发现 ${STATE.diagnosis.issue_count} 项可处理问题`, !STATE.diagnosis.healthy);
   } catch (e) { toast("检测失败：" + e.message, true); }
+  finally {
+    if (STATE.checkingSlotId === sid) STATE.checkingSlotId = null;
+    renderCurrentView();
+  }
 }
 
 async function runSlotAutoFix(sid) {
   if (STATE.fixingNow) return;
-  const s = activeSlot();
-  const diag = STATE.diagnosis || await api("/api/slot/diagnose?slot_id=" + encodeURIComponent(sid)).catch(() => null);
+  const diag = (STATE.diagnosis && STATE.diagnosis.slot_id === sid)
+    ? STATE.diagnosis
+    : await api("/api/slot/diagnose?slot_id=" + encodeURIComponent(sid)).catch(() => null);
   const needFw = Boolean(diag && (diag.checks || []).some(c => c.key === "firewall" && !c.ok && c.auto_fixable));
   const needTz = Boolean(diag && (diag.checks || []).some(c => c.key === "timezone" && !c.ok));
   let doFw = false;
@@ -1712,13 +1867,34 @@ async function runSlotAutoFix(sid) {
 }
 
 /* ---------- Modals & Actions (Preserved 100% Parity) ---------- */
-function selectRouteStyle(style) {
+function resetSubDirectGateUI() {
+  STATE.subDirectProbe = null;
+  const box = document.getElementById("subDirectGateBox");
+  const wrap = document.getElementById("subDirectConfirmWrap");
+  const chk = document.getElementById("chkSubDirectConfirm");
+  if (box) box.innerHTML = "";
+  if (wrap) wrap.style.display = "none";
+  if (chk) chk.checked = false;
+}
+
+function selectRouteStyle(style, opts = {}) {
   STATE.routeStyle = style;
   document.querySelectorAll("#routeStyleSeg .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.style === style));
   document.getElementById("panelSelfHosted").style.display = style === "self_hosted" ? "block" : "none";
   document.getElementById("panelChainRelay").style.display = style === "chain_relay" ? "block" : "none";
+  document.getElementById("panelSubDirect").style.display = style === "sub_direct" ? "block" : "none";
   document.getElementById("panelOtherMode").style.display = style === "other" ? "block" : "none";
-  if (style === "chain_relay") ensureSubsLoadedForModal();
+  const ipInput = document.getElementById("fSlotExitIp");
+  if (ipInput && !STATE.editingSlotId) {
+    ipInput.readOnly = (style === "sub_direct");
+    if (style === "sub_direct") {
+      ipInput.placeholder = "点上方检测自动锁定";
+      resetSubDirectGateUI();
+    } else {
+      ipInput.placeholder = "点击右侧自动实测填入";
+    }
+  }
+  if (!opts.skipSubLoad && (style === "chain_relay" || style === "sub_direct")) ensureSubsLoadedForModal();
 }
 
 function toggleOtherSubMode() {
@@ -1726,43 +1902,169 @@ function toggleOtherSubMode() {
   document.getElementById("otherBridgeField").style.display = v === "bridge" ? "block" : "none";
 }
 
-async function ensureSubsLoadedForModal(preSubId = "", preRelayName = "") {
+let _subModalLoadSeq = 0;
+
+async function ensureSubsLoadedForModal(preSubId = "", preRelayName = "", targetStyle = "") {
+  const seq = ++_subModalLoadSeq;
   try { const r = await api("/api/subs/list"); STATE.subsData = r.subscriptions || []; } catch (_e) {}
-  const selSub = document.getElementById("fChainSub");
-  if (!STATE.subsData.length) {
-    selSub.innerHTML = `<option value="">（尚未导入中转订阅，请先到「线路池 → 中转订阅」导入）</option>`;
-    document.getElementById("fChainRelay").innerHTML = `<option value="">-- 无可用前置节点 --</option>`;
-    return;
-  }
-  selSub.innerHTML = STATE.subsData.map(sb => `<option value="${esc(sb.id)}">${esc(sb.name)} (${sb.node_count} 节点)</option>`).join("");
-  if (preSubId) selSub.value = preSubId;
-  populateChainRelays(preRelayName);
+  if (seq !== _subModalLoadSeq) return;
+  const sty = targetStyle || STATE.routeStyle;
+  const isEditing = Boolean(STATE.editingSlotId);
+  const pairs = [
+    ["fChainSub", "fChainRelay"],
+    ["fDirectSub", "fDirectNode"],
+  ];
+  pairs.forEach(([subElId, nodeElId]) => {
+    const selSub = document.getElementById(subElId);
+    const selNode = document.getElementById(nodeElId);
+    if (!selSub || !selNode) return;
+    if (!STATE.subsData.length) {
+      selSub.innerHTML = isEditing
+        ? `<option value="">（保持当前已加密节点不变）</option>`
+        : `<option value="">（尚未导入订阅，请先到「线路池 → 中转订阅与节点」导入）</option>`;
+      selNode.innerHTML = isEditing
+        ? `<option value="">（保持当前已加密节点不变）</option>`
+        : `<option value="">-- 无可用节点 --</option>`;
+      return;
+    }
+    const keepOpt = isEditing ? `<option value="">（保持当前已加密节点不变）</option>` : "";
+    selSub.innerHTML = keepOpt + STATE.subsData.map(sb => `<option value="${esc(sb.id)}">${esc(sb.name)} (${sb.node_count} 节点)</option>`).join("");
+    if (preSubId) selSub.value = preSubId;
+    else if (isEditing) selSub.value = "";
+  });
+  populateChainRelays(sty === "chain_relay" ? preRelayName : "");
+  populateDirectNodes(sty === "sub_direct" ? preRelayName : "");
 }
 
 function populateChainRelays(preRelayName = "") {
-  const subId = document.getElementById("fChainSub").value;
-  const sub = STATE.subsData.find(x => x.id === subId);
+  const selSub = document.getElementById("fChainSub");
   const selR = document.getElementById("fChainRelay");
+  if (!selSub || !selR) return;
+  if (!selSub.value && STATE.editingSlotId) {
+    selR.innerHTML = `<option value="">（保持当前已加密节点不变）</option>`;
+    return;
+  }
+  const sub = STATE.subsData.find(x => x.id === selSub.value);
   if (!sub || !(sub.nodes_meta || []).length) { selR.innerHTML = `<option value="">-- 该订阅无节点 --</option>`; return; }
   selR.innerHTML = sub.nodes_meta.map(n => `<option value="${esc(n.name)}">${esc(n.name)} (${esc(n.type.toUpperCase())}${n.latency_ms > 0 ? ` [${n.latency_ms}ms]` : ""})</option>`).join("");
   if (preRelayName) selR.value = preRelayName;
 }
 
+function populateDirectNodes(preNodeName = "") {
+  const selSub = document.getElementById("fDirectSub");
+  const selN = document.getElementById("fDirectNode");
+  if (!selSub || !selN) return;
+  if (!selSub.value && STATE.editingSlotId) {
+    selN.innerHTML = `<option value="">（保持当前已加密节点不变）</option>`;
+    resetSubDirectGateUI();
+    return;
+  }
+  const sub = STATE.subsData.find(x => x.id === selSub.value);
+  if (!sub || !(sub.nodes_meta || []).length) { selN.innerHTML = `<option value="">-- 该订阅无节点 --</option>`; resetSubDirectGateUI(); return; }
+  selN.innerHTML = sub.nodes_meta.map(n => `<option value="${esc(n.name)}">${esc(n.name)} (${esc(n.type.toUpperCase())}${n.latency_ms > 0 ? ` [${n.latency_ms}ms]` : ""})</option>`).join("");
+  if (preNodeName) selN.value = preNodeName;
+  onDirectNodeChange();
+}
+
+function onDirectNodeChange() {
+  resetSubDirectGateUI();
+  if (!STATE.editingSlotId && STATE.routeStyle === "sub_direct") {
+    const ipEl = document.getElementById("fSlotExitIp");
+    if (ipEl) ipEl.value = "";
+  }
+}
+
+function renderSubDirectGateBox(res) {
+  const box = document.getElementById("subDirectGateBox");
+  const wrap = document.getElementById("subDirectConfirmWrap");
+  const txt = document.getElementById("subDirectConfirmText");
+  const chk = document.getElementById("chkSubDirectConfirm");
+  if (!box) return;
+  if (!res) { box.innerHTML = ""; if (wrap) wrap.style.display = "none"; return; }
+  const gate = res.sub_direct_gate || {};
+  const g = res.geo || {};
+  const cc = String(g.countryCode || g.country || "").toUpperCase();
+  const cls = !gate.allow_release ? "err" : (gate.verdict === "warn" ? "warn" : "ok");
+  const cfBadge = res.anthropic_ok === true
+    ? `<span class="badge teal">Anthropic 网关正常</span>`
+    : (res.anthropic_ok === false ? `<span class="badge rose">CF 拦截/异常</span>` : `<span class="badge">CF 未测</span>`);
+  const purBadge = `<span class="badge ${g.purity === "clean" ? "teal" : (g.purity === "risk" ? "rose" : "claude")}">${esc(g.purity_label || "机房/共享节点")}</span>`;
+  box.innerHTML = `<div class="callout ${cls}" style="margin-bottom:10px;flex-direction:column;gap:6px">
+    <div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:8px;flex-wrap:wrap">
+      <strong>${!gate.allow_release ? "⛔ 禁止放行（Fail-Closed 硬拦截）" : "✅ 检测完成 · 可确认后锁定出口 IP"}</strong>
+      <div class="action-bar">${flagSvg(cc)} <span class="badge mono">${esc(res.ip || "-")}</span> ${purBadge} ${cfBadge}</div>
+    </div>
+    <div style="font-size:12px"><strong>地区与运营商：</strong>${esc(cc || "未知")}${g.city ? " · " + esc(g.city) : ""}${g.isp ? " · " + esc(g.isp) : ""}（${Number(res.ms || 0)}ms）</div>
+    ${(gate.warnings || []).length ? `<ul style="margin:2px 0 0 16px;padding:0;font-size:11.5px;line-height:1.55">${gate.warnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
+  </div>`;
+  if (wrap) {
+    wrap.style.display = gate.allow_release ? "flex" : "none";
+    if (chk) chk.checked = false;
+    if (txt && res.ip) {
+      txt.textContent = `我已知晓该机场节点可能为共享/机房 IP（存在风控或运营方换 IP 风险），确认放行并硬锁定出口 IP：${res.ip}`;
+    }
+  }
+}
+
+async function detectSubDirectNode() {
+  const btn = document.getElementById("btnCheckDirectNode");
+  const subId = (document.getElementById("fDirectSub") || {}).value || "";
+  const nodeName = (document.getElementById("fDirectNode") || {}).value || "";
+  if (!subId || !nodeName) { toast("请先选择已导入的订阅与具体节点", true); return null; }
+  if (btn) { btn.disabled = true; btn.textContent = "全链路检测中..."; }
+  resetSubDirectGateUI();
+  try {
+    const r = await api("/api/slot/detect_ip", {
+      method: "POST",
+      body: JSON.stringify({ route_style: "sub_direct", sub_id: subId, relay_name: nodeName, check_anthropic: true }),
+    });
+    STATE.subDirectProbe = { subId, nodeName, res: r };
+    renderSubDirectGateBox(r);
+    const gate = r.sub_direct_gate || {};
+    const ipEl = document.getElementById("fSlotExitIp");
+    if (gate.allow_release && r.ip) {
+      if (!STATE.editingSlotId && ipEl) ipEl.value = r.ip;
+      if (r.geo && r.geo.timezone) document.getElementById("fSlotTz").value = r.geo.timezone;
+      const cc = String((r.geo && (r.geo.countryCode || r.geo.country)) || "").toUpperCase();
+      if (cc && COUNTRY_LANG_MAP[cc]) document.getElementById("fSlotLang").value = COUNTRY_LANG_MAP[cc];
+      if (STATE.editingSlotId && ipEl && ipEl.value && ipEl.value.trim() !== r.ip) {
+        toast(`⚠️ 该节点实测出口为 ${r.ip}，与当前槽位已锁定的 ${ipEl.value.trim()} 不一致，无法切换`, true);
+      } else {
+        toast(`节点出口 ${r.ip} (${cc || "OK"}) 已检出，请勾选下方确认框后保存锁死 ✅`);
+      }
+    } else {
+      if (!STATE.editingSlotId && ipEl) ipEl.value = "";
+      toast(gate.summary || "该节点未通过安全检测，禁止放行", true);
+    }
+    return r;
+  } catch (e) {
+    renderSubDirectGateBox({ ok: false, error: e.message, sub_direct_gate: { allow_release: false, verdict: "blocked", warnings: [e.message] } });
+    toast("机场节点检测失败：" + e.message, true);
+    return null;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "🔍 检测节点风险并锁定出口 IP"; }
+  }
+}
+
 function openSlotModal(editSlotId = null, opts = {}) {
   STATE.editingSlotId = editSlotId;
   STATE.bindingPoolId = opts.poolId || null;
+  resetSubDirectGateUI();
   const slots = (STATE.data && STATE.data.slots) || [];
   const nextPort = (STATE.data && STATE.data.next_free_port) || 18101;
   const ex = editSlotId ? slots.find(x => x.id === editSlotId) : null;
+  let nextNum = 1;
+  while (slots.some(x => x.id === `slot-${nextNum}`)) nextNum++;
 
-  document.getElementById("slotModalTitle").textContent = ex ? `编辑账号槽位 · ${ex.name}` : (opts.poolItem ? "从备用静态住宅 IP 创建账号槽位" : "新建隔离账号槽位");
-  document.getElementById("fSlotId").value = ex ? ex.id : `slot-${slots.length + 1}`;
+  document.getElementById("slotModalTitle").textContent = ex ? `编辑账号槽位 · ${ex.name}` : (opts.poolItem ? "从备用静态住宅 IP 创建账号槽位" : (opts.directSub ? "机场节点直连建号（检测锁出口 IP）" : "新建隔离账号槽位"));
+  document.getElementById("fSlotId").value = ex ? ex.id : `slot-${nextNum}`;
   document.getElementById("fSlotId").disabled = Boolean(ex);
-  document.getElementById("fSlotName").value = ex ? ex.name : (opts.poolItem ? opts.poolItem.label : `账号 ${slots.length + 1}`);
+  document.getElementById("fSlotName").value = ex ? ex.name : (opts.poolItem ? opts.poolItem.label : (opts.preRelayName && opts.directSub ? `${opts.preRelayName.slice(0, 18)}` : `账号 ${nextNum}`));
   document.getElementById("fSlotEmail").value = ex ? (ex.account_email || (ex.account && ex.account.email) || "") : "";
   document.getElementById("fSlotPort").value = ex ? ex.local_port : nextPort;
   document.getElementById("fSlotExitIp").value = ex ? ex.expected_exit_ip : (opts.poolItem ? opts.poolItem.expected_exit_ip : "");
   document.getElementById("fSlotExitIp").disabled = Boolean(ex);
+  document.getElementById("fSlotExitIp").readOnly = false;
   document.getElementById("fSlotExpire").value = ex ? (ex.expire_at || "") : (opts.poolItem ? (opts.poolItem.expire_at || "") : "");
   document.getElementById("fSlotTz").value = ex ? (ex.tz || "America/Los_Angeles") : (opts.poolItem ? (opts.poolItem.tz || "America/Los_Angeles") : "America/Los_Angeles");
   document.getElementById("fSlotLang").value = ex ? (ex.lang || "en-US") : "en-US";
@@ -1779,11 +2081,11 @@ function openSlotModal(editSlotId = null, opts = {}) {
   } else {
     poolNotice.style.display = "none";
     routeWrap.style.display = "block";
-    const initStyle = opts.preSubId ? "chain_relay"
-      : (ex ? (ex.mode === "bridge" || ex.mode === "external" ? "other" : (ex.route_style === "chain_relay" ? "chain_relay" : "self_hosted")) : "self_hosted");
-    selectRouteStyle(initStyle);
+    const initStyle = opts.preSubId ? (opts.directSub ? "sub_direct" : "chain_relay")
+      : (ex ? (ex.mode === "bridge" || ex.mode === "external" ? "other" : (["chain_relay", "sub_direct"].includes(ex.route_style) ? ex.route_style : "self_hosted")) : "self_hosted");
+    selectRouteStyle(initStyle, { skipSubLoad: Boolean(opts.preSubId) });
     if (initStyle === "other" && ex) { document.getElementById("fOtherSubMode").value = ex.mode; toggleOtherSubMode(); }
-    if (opts.preSubId) ensureSubsLoadedForModal(opts.preSubId, opts.preRelayName || "");
+    if (opts.preSubId) ensureSubsLoadedForModal(opts.preSubId, opts.preRelayName || "", initStyle);
   }
   openModal("slotModal");
 }
@@ -1803,14 +2105,26 @@ function buildSlotPayloadFromModal() {
   if (STATE.bindingPoolId) { payload.pool_id = STATE.bindingPoolId; return payload; }
   if (STATE.routeStyle === "self_hosted") {
     payload.mode = "mihomo"; payload.route_style = "self_hosted";
-    payload.upstream_raw = document.getElementById("fSelfUpstream").value.trim();
+    payload.upstream_raw = trimYamlPreserveIndent(document.getElementById("fSelfUpstream").value);
   } else if (STATE.routeStyle === "chain_relay") {
     payload.mode = "mihomo"; payload.route_style = "chain_relay";
     const subId = document.getElementById("fChainSub").value;
     const relayName = document.getElementById("fChainRelay").value;
-    const resRaw = document.getElementById("fChainRes").value.trim();
+    const resRaw = trimYamlPreserveIndent(document.getElementById("fChainRes").value);
     if (subId && relayName && resRaw) { payload.sub_id = subId; payload.relay_name = relayName; payload.residential_raw = resRaw; }
     else if (!STATE.editingSlotId) throw new Error("链式模式请选好前置中转订阅节点，并填写静态住宅落地代理");
+  } else if (STATE.routeStyle === "sub_direct") {
+    payload.mode = "mihomo"; payload.route_style = "sub_direct";
+    const subId = (document.getElementById("fDirectSub") || {}).value || "";
+    const nodeName = (document.getElementById("fDirectNode") || {}).value || "";
+    const confirmed = Boolean((document.getElementById("chkSubDirectConfirm") || {}).checked);
+    if (subId && nodeName) {
+      payload.sub_id = subId;
+      payload.relay_name = nodeName;
+      payload.sub_direct_confirmed = confirmed;
+    } else if (!STATE.editingSlotId) {
+      throw new Error("机场节点直连请先选择已导入的订阅和具体单节点");
+    }
   } else {
     const subM = document.getElementById("fOtherSubMode").value;
     payload.mode = subM; payload.route_style = subM;
@@ -1820,6 +2134,7 @@ function buildSlotPayloadFromModal() {
 }
 
 async function detectSlotExitIp() {
+  if (STATE.routeStyle === "sub_direct") { await detectSubDirectNode(); return; }
   const btn = document.getElementById("btnDetectSlotIp");
   try {
     const payload = buildSlotPayloadFromModal();
@@ -1829,7 +2144,11 @@ async function detectSlotExitIp() {
     if (r.geo && r.geo.timezone) document.getElementById("fSlotTz").value = r.geo.timezone;
     const cc = String((r.geo && (r.geo.countryCode || r.geo.country)) || "").toUpperCase();
     if (cc && COUNTRY_LANG_MAP[cc]) document.getElementById("fSlotLang").value = COUNTRY_LANG_MAP[cc];
-    toast(`实测出口成功：${r.ip} (${cc || "OK"}) ✅`);
+    if (r.blocked_region) {
+      toast(`⚠️ 警告：实测出口 ${r.ip} 位于 Claude 受限地区 (${cc || "受限"})，切勿用于注册/登录！`, true);
+    } else {
+      toast(`实测出口成功：${r.ip} (${cc || "OK"}) ✅`);
+    }
   } catch (e) { toast("出口探测失败：" + e.message, true); }
   finally { btn.disabled = false; btn.textContent = "实测出口"; }
 }
@@ -1840,6 +2159,19 @@ async function submitSlotModal() {
   try {
     let payload = buildSlotPayloadFromModal();
     btn.disabled = true;
+    // Airport direct mode MUST pass probe + explicit user risk confirmation whenever creating OR switching node!
+    if (STATE.routeStyle === "sub_direct" && !STATE.bindingPoolId && payload.sub_id && payload.relay_name) {
+      const pr = STATE.subDirectProbe;
+      if (!pr || pr.subId !== payload.sub_id || pr.nodeName !== payload.relay_name || !pr.res || !(pr.res.sub_direct_gate || {}).allow_release) {
+        btn.disabled = false;
+        btn.textContent = prevTxt;
+        await detectSubDirectNode();
+        return;
+      }
+      if (!payload.sub_direct_confirmed) {
+        throw new Error("请先阅读上方节点检测结果并勾选「确认放行并锁定此出口 IP」后再保存");
+      }
+    }
     // Effortless automation: if user pasted proxy but left exit IP blank, auto-probe exit IP, timezone & locale first!
     if (!payload.expected_exit_ip && !STATE.editingSlotId && !STATE.bindingPoolId) {
       btn.textContent = "自动实测出口中...";
@@ -1849,6 +2181,9 @@ async function submitSlotModal() {
       if (det.geo && det.geo.timezone) document.getElementById("fSlotTz").value = det.geo.timezone;
       const cc = String((det.geo && (det.geo.countryCode || det.geo.country)) || "").toUpperCase();
       if (cc && COUNTRY_LANG_MAP[cc]) document.getElementById("fSlotLang").value = COUNTRY_LANG_MAP[cc];
+      if (det.blocked_region) {
+        throw new Error(`实测出口 ${det.ip} 位于 Claude 受限地区 (${cc || "受限"})，已拒绝自动保存`);
+      }
       payload = buildSlotPayloadFromModal();
     }
     btn.textContent = "正在保存...";
@@ -1874,11 +2209,16 @@ function openPoolModal() {
 async function detectPoolExitIp() {
   try {
     const mode = document.getElementById("pMode").value;
-    const upstream_raw = document.getElementById("pUpstream").value.trim();
+    const upstream_raw = trimYamlPreserveIndent(document.getElementById("pUpstream").value);
     const r = await api("/api/slot/detect_ip", { method: "POST", body: JSON.stringify({ mode, upstream_raw }) });
     document.getElementById("pExitIp").value = r.ip;
     if (r.geo && r.geo.timezone) document.getElementById("pTz").value = r.geo.timezone;
-    toast(`备用 IP 实测成功：${r.ip} ✅`);
+    const cc = String((r.geo && (r.geo.countryCode || r.geo.country)) || "").toUpperCase();
+    if (r.blocked_region) {
+      toast(`⚠️ 警告：实测出口 ${r.ip} 位于 Claude 受限地区 (${cc || "受限"})，切勿用于注册/登录！`, true);
+    } else {
+      toast(`备用 IP 实测成功：${r.ip} (${cc || "OK"}) ✅`);
+    }
   } catch (e) { toast("实测失败：" + e.message, true); }
 }
 
@@ -1888,7 +2228,7 @@ async function submitPoolModal() {
       label: document.getElementById("pLabel").value.trim(),
       expire_at: document.getElementById("pExpire").value.trim(),
       mode: document.getElementById("pMode").value,
-      upstream_raw: document.getElementById("pUpstream").value.trim(),
+      upstream_raw: trimYamlPreserveIndent(document.getElementById("pUpstream").value),
       expected_exit_ip: document.getElementById("pExitIp").value.trim(),
       tz: document.getElementById("pTz").value.trim() || "America/Los_Angeles",
     };
@@ -1900,6 +2240,10 @@ async function submitPoolModal() {
       if (det.geo && det.geo.timezone) {
         body.tz = det.geo.timezone;
         document.getElementById("pTz").value = det.geo.timezone;
+      }
+      if (det.blocked_region) {
+        const cc = String((det.geo && (det.geo.countryCode || det.geo.country)) || "").toUpperCase();
+        throw new Error(`实测出口 ${det.ip} 位于受限地区 (${cc || "受限"})，已拒绝自动存入`);
       }
     }
     await api("/api/routes/save", { method: "POST", body: JSON.stringify(body) });
@@ -1932,6 +2276,10 @@ async function probeRoute(kind, id) {
   toast("正在通过独立代理实测出口 IP...");
   try {
     const r = await api("/api/routes/probe", { method: "POST", body: JSON.stringify(kind === "pool" ? { pool_id: id } : { slot_id: id }) });
+    if (kind === "pool") {
+      STATE.standbyProbeMap[id] = { id, probe_ok: Boolean(r.ok), matched: Boolean(r.matched), ip: r.ip || "", ms: r.ms || 0, error: r.error || "" };
+      renderCurrentView();
+    }
     if (r.ok && r.matched) toast(`出口正常：${r.ip}（与绑定完全一致）✅`);
     else if (r.ok) toast(`注意：实测出口 ${r.ip} 与预期不一致！`, true);
     else toast(`探测失败：${r.error || "连接超时"}`, true);
@@ -1966,7 +2314,7 @@ async function submitSubModal() {
     const body = {
       name: document.getElementById("sName").value.trim(),
       url: STATE.subInputMode === "url" ? document.getElementById("sUrl").value.trim() : "",
-      raw_yaml: STATE.subInputMode === "yaml" ? document.getElementById("sYaml").value.trim() : "",
+      raw_yaml: STATE.subInputMode === "yaml" ? trimYamlPreserveIndent(document.getElementById("sYaml").value) : "",
     };
     const r = await api("/api/subs/add", { method: "POST", body: JSON.stringify(body) });
     closeModal("subModal");
@@ -2001,7 +2349,8 @@ async function removeSub(subId) {
   catch (e) { toast(e.message, true); }
 }
 
-function useRelayForNewSlot(subId, relayName) { openSlotModal(null, { preSubId: subId, preRelayName: relayName }); }
+function useRelayForNewSlot(subId, relayName) { openSlotModal(null, { preSubId: subId, preRelayName: relayName, directSub: false }); }
+function useDirectSubNodeForNewSlot(subId, nodeName) { openSlotModal(null, { preSubId: subId, preRelayName: nodeName, directSub: true }); }
 
 async function viewClashTemplate(fn) {
   try {
@@ -2032,9 +2381,13 @@ function openFirewallPrompt(sid, opts = {}) {
   const btnEl = document.getElementById("btnConfirmFwPrompt");
   const scWrap = document.getElementById("fwShortcutOptWrap");
   const scChk = document.getElementById("chkFwCreateShortcuts");
+  const isMac = Boolean(STATE.data && STATE.data.platform === "macos");
+  const defaultFwReason = isMac
+    ? "当前槽位尚未完成系统级 PF 拦截配置，确认后将触发 macOS 管理员授权施加规则。"
+    : "当前槽位尚未完成防火墙死锁，确认后将立即触发 Windows 管理员授权（UAC）施加规则。";
   if (titleEl) titleEl.textContent = nextAction ? `🧱 施加防火墙死锁并继续启动 · ${s.name}` : `🧱 施加内核级防火墙死锁 · ${s.name}`;
   if (subEl) subEl.textContent = `槽位 ${s.id} · 当前状态：${(s.firewall && s.firewall.summary) || "未上锁"}`;
-  if (reasonEl) reasonEl.innerHTML = `<div><strong>${esc(opts.reason || "当前槽位尚未完成防火墙死锁，确认后将立即触发 Windows 管理员授权（UAC）施加规则。")}</strong></div>`;
+  if (reasonEl) reasonEl.innerHTML = `<div><strong>${esc(opts.reason || defaultFwReason)}</strong></div>`;
   if (portEl) portEl.textContent = String(s.local_port);
   if (scWrap) {
     const needShortcut = Boolean(STATE.data && !STATE.data.shortcuts_ready);
@@ -2065,8 +2418,9 @@ async function confirmFirewallPrompt() {
   const scWrap = document.getElementById("fwShortcutOptWrap");
   const scChk = document.getElementById("chkFwCreateShortcuts");
   const wantShortcuts = Boolean(scWrap && scWrap.style.display !== "none" && scChk && scChk.checked);
+  const isMac = Boolean(STATE.data && STATE.data.platform === "macos");
   const prevTxt = btn ? btn.textContent : "";
-  if (btn) { btn.disabled = true; btn.textContent = "等待 Windows 管理员授权..."; }
+  if (btn) { btn.disabled = true; btn.textContent = isMac ? "等待 macOS 管理员授权..." : "等待 Windows 管理员授权..."; }
   try {
     const r = await api("/api/slot/firewall", { method: "POST", body: JSON.stringify({ slot_id: slotId }) });
     closeModal("fwPromptModal");
@@ -2126,8 +2480,9 @@ async function runAutoPrepareSlot(sid) {
     // 3. Prompt firewall dead-lock if still unlocked, then auto-start Desktop!
     const refreshed = findSlotById(sid);
     if (refreshed && refreshed.firewall && !refreshed.firewall.ok) {
+      const isMac = Boolean(STATE.data && STATE.data.platform === "macos");
       openFirewallPrompt(sid, {
-        reason: `「${refreshed.name}」的隔离客户端与防封配置已全部备齐！点下方确认允许 Windows UAC 后，将自动完成防火墙死锁并启动桌面端。`,
+        reason: `「${refreshed.name}」的隔离客户端与防封配置已全部备齐！点下方确认允许 ${isMac ? "macOS 管理员授权" : "Windows UAC"} 后，将自动完成防火墙死锁并启动桌面端。`,
         nextAction: "start_desktop",
       });
       return;
@@ -2145,26 +2500,37 @@ async function runAutoPrepareSlot(sid) {
 }
 
 async function pasteAndDeliverClaudeUri(sid) {
+  const s = findSlotById(sid);
+  if (s && !s.runtime.running) {
+    toast("检测到桌面端尚未运行，请先点「安全启动桌面端」后再投递链接", true);
+    return;
+  }
+  let clip = "";
   try {
-    const clip = (await navigator.clipboard.readText()).trim();
-    if (!clip || !clip.toLowerCase().startsWith("claude://")) {
-      toast("剪贴板中未检测到 claude:// 开头链接（请先在指纹浏览器右键复制 Open Claude 链接）", true);
-      return;
-    }
-    const s = findSlotById(sid);
-    if (s && !s.runtime.running) {
-      toast("检测到桌面端尚未运行，请先点「安全启动桌面端」后再投递链接", true);
-      return;
-    }
+    clip = (await navigator.clipboard.readText()).trim();
+  } catch (_e) {
+    toast("剪贴板读取受限，已为你切换到「网络防御 → 流量接管」手动粘贴框", true);
+    STATE.netSubTab = "takeover";
+    switchView("network");
+    setTimeout(() => { const el = document.getElementById("uriInputBox"); if (el) el.focus(); }, 120);
+    return;
+  }
+  if (!clip || !clip.toLowerCase().startsWith("claude://")) {
+    toast("剪贴板中未检测到 claude:// 开头链接（请先在指纹浏览器右键复制 Open Claude 链接）", true);
+    return;
+  }
+  try {
     await api("/api/slot/deliver_uri", { method: "POST", body: JSON.stringify({ slot_id: sid, uri: clip }) });
     toast("已从剪贴板自动读取并定向投递 claude:// 登录回调 ✅");
     refreshAll();
   } catch (e) {
-    toast("自动读取剪贴板投递失败：" + e.message + "（也可在「网络防御 → 流量接管」手动粘贴）", true);
+    toast("定向投递失败：" + e.message, true);
   }
 }
 
 async function unlockAndRestartSlot(sid) {
+  STATE.checkingSlotId = sid;
+  renderCurrentView();
   toast("正在自动复检 6 维门禁并尝试解锁重启...");
   try {
     const r = await api("/api/slot/check", { method: "POST", body: JSON.stringify({ slot_id: sid, unlock: true }) });
@@ -2177,13 +2543,18 @@ async function unlockAndRestartSlot(sid) {
       toast(`复检未完全通过 (${g ? `${g.passed}/${g.total}` : "异常"})，请检查代理或防火墙`, true);
     }
   } catch (e) { toast("复检解锁失败：" + e.message, true); }
+  finally {
+    if (STATE.checkingSlotId === sid) STATE.checkingSlotId = null;
+    renderCurrentView();
+  }
 }
 
 async function startDesktop(sid, skipFwPrompt = false) {
   const s = findSlotById(sid);
+  const isMac = Boolean(STATE.data && STATE.data.platform === "macos");
   if (!skipFwPrompt && s && !s.runtime.running && s.exe_ready && s.firewall && !s.firewall.ok) {
     openFirewallPrompt(sid, {
-      reason: `启动「${s.name}」桌面端前需要先施加数学补集防火墙死锁。确认并允许 UAC 弹窗后，SBClaude 将自动为你启动桌面端。`,
+      reason: `启动「${s.name}」桌面端前需要先施加防火墙死锁。确认并允许 ${isMac ? "macOS 管理员授权" : "Windows UAC 弹窗"} 后，SBClaude 将自动为你启动桌面端。`,
       nextAction: "start_desktop",
     });
     return;
@@ -2198,9 +2569,14 @@ async function stopSlot(sid) {
 let _cliTargetSlotId = "";
 function launchCliPrompt(sid, skipFwPrompt = false) {
   const s = findSlotById(sid);
+  const isMac = Boolean(STATE.data && STATE.data.platform === "macos");
+  if (s && !s.cli_ready && !(STATE.data && STATE.data.cli_template && STATE.data.cli_template.ready)) {
+    toast("尚未下载官方 Claude Code CLI 母版，请先在「概览台」底部下载/更新命令行（仅付费账号按需使用）", true);
+    return;
+  }
   if (!skipFwPrompt && s && s.firewall && !s.firewall.ok) {
     openFirewallPrompt(sid, {
-      reason: `启动「${s.name}」付费 Claude Code CLI 前需要先施加防火墙死锁。确认并允许 UAC 弹窗后，将自动打开终端启动窗。`,
+      reason: `启动「${s.name}」付费 Claude Code CLI 前需要先施加防火墙死锁。确认并允许 ${isMac ? "macOS 管理员授权" : "Windows UAC 弹窗"} 后，将自动打开终端启动窗。`,
       nextAction: "launch_cli",
     });
     return;
@@ -2247,7 +2623,9 @@ async function openIsolatedBrowser(sid) {
 async function runSlotPurityCheck(sid, fromModal = false) {
   const target = sid || _fpModalState.slotId || (activeSlot() && activeSlot().id);
   if (!target) return;
+  STATE.checkingSlotId = target;
   if (fromModal) { _fpModalState.busyPurity = true; renderFingerprintModal(); }
+  else { renderCurrentView(); }
   toast("正在经专属代理检测 IP 机房/代理纯净度与 claude.ai Cloudflare 拦截状态...");
   try {
     const r = await api("/api/slot/purity_check", {
@@ -2259,10 +2637,13 @@ async function runSlotPurityCheck(sid, fromModal = false) {
       _fpModalState.busyPurity = false;
       await reloadFingerprintModal();
     }
-    refreshAll(true);
+    await refreshAll(true);
   } catch (e) {
     toast("纯净度排雷失败：" + e.message, true);
     if (fromModal) { _fpModalState.busyPurity = false; renderFingerprintModal(); }
+  } finally {
+    if (STATE.checkingSlotId === target) STATE.checkingSlotId = null;
+    renderCurrentView();
   }
 }
 
@@ -2467,15 +2848,20 @@ async function setFpMode(mode) {
 async function detectSwapExitIp() {
   const btn = document.getElementById("btnSwapDetect");
   const mode = (document.getElementById("fSwapMode") || {}).value || "mihomo";
-  const upstream_raw = ((document.getElementById("fSwapUpstream") || {}).value || "").trim();
+  const upstream_raw = trimYamlPreserveIndent((document.getElementById("fSwapUpstream") || {}).value);
   if (!upstream_raw) return toast("请先粘贴新代理配置", true);
   try {
     if (btn) { btn.disabled = true; btn.textContent = "探测中..."; }
     const r = await api("/api/slot/detect_ip", { method: "POST", body: JSON.stringify({ mode, upstream_raw }) });
     document.getElementById("fSwapExitIp").value = r.ip || "";
     if (r.geo && r.geo.timezone) document.getElementById("fSwapTz").value = r.geo.timezone;
+    const cc = String((r.geo && (r.geo.countryCode || r.geo.country)) || "").toUpperCase();
     const pLbl = (r.geo && r.geo.purity_label) ? ` · ${r.geo.purity_label}` : "";
-    toast(`新出口实测成功：${r.ip} (${(r.geo && r.geo.countryCode) || "OK"}${pLbl}) ✅`, Boolean(r.geo && r.geo.purity !== "clean"));
+    if (r.blocked_region) {
+      toast(`⚠️ 警告：实测新出口 ${r.ip} 位于 Claude 受限地区 (${cc || "受限"})，切勿换用！`, true);
+    } else {
+      toast(`新出口实测成功：${r.ip} (${cc || "OK"}${pLbl}) ✅`, Boolean(r.geo && r.geo.purity !== "clean"));
+    }
   } catch (e) { toast("新出口探测失败：" + e.message, true); }
   finally { if (btn) { btn.disabled = false; btn.textContent = "实测新出口"; } }
 }
@@ -2489,7 +2875,7 @@ async function executeSwapIpRetry(relaunch) {
     payload.pool_id = pool_id;
   } else {
     payload.mode = (document.getElementById("fSwapMode") || {}).value || "mihomo";
-    payload.upstream_raw = ((document.getElementById("fSwapUpstream") || {}).value || "").trim();
+    payload.upstream_raw = trimYamlPreserveIndent((document.getElementById("fSwapUpstream") || {}).value);
     payload.expected_exit_ip = ((document.getElementById("fSwapExitIp") || {}).value || "").trim();
     payload.tz = ((document.getElementById("fSwapTz") || {}).value || "").trim();
     if (!payload.upstream_raw || !payload.expected_exit_ip) {
@@ -2570,19 +2956,26 @@ async function openAdsPower(sid) {
   catch (e) { toast(e.message, true); }
 }
 async function checkSlot(sid, unlock = false) {
+  STATE.checkingSlotId = sid;
+  renderCurrentView();
   toast(unlock ? "正在执行 6 维复检并尝试解锁..." : "正在执行 6 维门禁实测...");
-  try { const r = await api("/api/slot/check", { method: "POST", body: JSON.stringify({ slot_id: sid, unlock }) }); const g = r.gate; toast(g.ok ? `6 维门禁全绿通过 (${g.passed}/${g.total}) ✅` : `门禁未通过 (${g.passed}/${g.total})`, !g.ok); refreshAll(); }
+  try { const r = await api("/api/slot/check", { method: "POST", body: JSON.stringify({ slot_id: sid, unlock }) }); const g = r.gate; toast(g.ok ? `6 维门禁全绿通过 (${g.passed}/${g.total}) ✅` : `门禁未通过 (${g.passed}/${g.total})`, !g.ok); await refreshAll(); }
   catch (e) { toast(e.message, true); }
+  finally { if (STATE.checkingSlotId === sid) STATE.checkingSlotId = null; renderCurrentView(); }
 }
 async function runDeepAudit(sid) {
   const target = sid || (activeSlot() && activeSlot().id);
   if (!target) return toast("请先创建账号槽位", true);
+  STATE.checkingSlotId = target;
+  renderCurrentView();
   toast("正在运行 11 项深度防泄漏体检...");
   try { const r = await api("/api/slot/audit", { method: "POST", body: JSON.stringify({ slot_id: target }) }); const a = r.audit; toast(`11 项深度体检完成：${a.passed}/${a.total}`, !a.ok); STATE.netSubTab = "monitor"; switchView("network"); await refreshAll(); }
   catch (e) { toast(e.message, true); }
+  finally { if (STATE.checkingSlotId === target) STATE.checkingSlotId = null; renderCurrentView(); }
 }
 async function applyFirewall(sid) {
-  toast("正在施加内核级数学补集防火墙死锁（Windows 请允许 UAC 弹窗）...");
+  const isMac = Boolean(STATE.data && STATE.data.platform === "macos");
+  toast(isMac ? "正在施加 macOS 系统级 PF 防火墙死锁（请允许管理员授权）..." : "正在施加内核级数学补集防火墙死锁（Windows 请允许 UAC 弹窗）...");
   try { const r = await api("/api/slot/firewall", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); if (r.manual_cmd) { copyText(r.manual_cmd, "已复制 macOS PF 启用命令 ✅"); alert(r.message); } else { toast("内核级防火墙死锁施加完成 ✅"); } refreshAll(); }
   catch (e) { toast(e.message, true); }
 }
@@ -2711,5 +3104,6 @@ async function copyDiagnosticReport() {
   catch (e) { toast(e.message, true); }
 }
 
+applySceneBgState();
 refreshAll(false);
 setInterval(() => refreshAll(true), 5500);

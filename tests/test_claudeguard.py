@@ -17,6 +17,7 @@ import re
 import socket
 import socketserver
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -38,6 +39,7 @@ import slot_audit
 import slot_browser_fp
 import slot_guard
 import slot_mihomo
+import slot_proxy
 from slot_proxy import SlotProxyServer
 import slot_watchdog
 import subscription_store
@@ -551,7 +553,8 @@ rules:
             self.assertIn("--disable-quic", bargs)
             self.assertIn("--disable-extensions", bargs)
             self.assertIn("--disable-sync", bargs)
-            self.assertIn("--disable-features=AsyncDns,DnsOverHttps", bargs)
+            self.assertIn("--disable-features=AsyncDns,DnsOverHttps,MediaRouter,DialMediaRouteProvider", bargs)
+            self.assertIn("--disable-component-extensions-with-background-pages", bargs)
             with self.assertRaises(ValueError):
                 slot_watchdog.build_isolated_browser_args(slot, "chrome", "file:///etc/passwd", slots_dir=slots_dir)
 
@@ -780,24 +783,45 @@ rules:
                 h = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(h["ok"])
                 self.assertEqual(h["app"], "SBClaude")
-                self.assertEqual(h["version"], "2.5.0")
+                self.assertEqual(h["version"], "2.6.0")
 
                 c.request("GET", "/api/overview")
                 ov = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(ov["ok"])
-                self.assertEqual(ov["version"], "2.5.0")
+                self.assertEqual(ov["version"], "2.6.0")
                 self.assertIsInstance(ov["shortcuts_ready"], bool)
+
+                # v2.6 animated scene.svg & monochrome pixel Clawd SVG assets serve cleanly offline
+                c.request("GET", "/assets/scene.svg")
+                r_sc = c.getresponse()
+                self.assertEqual(r_sc.status, 200)
+                self.assertIn("image/svg+xml", r_sc.getheader("Content-Type", ""))
+                self.assertIn("<svg", r_sc.read(256).decode("utf-8", errors="ignore"))
+                c.request("GET", "/assets/claudeguard.svg")
+                r_px = c.getresponse()
+                self.assertEqual(r_px.status, 200)
+                self.assertIn("crispEdges", r_px.read().decode("utf-8"))
 
                 c.request("GET", "/api/env/scan")
                 es = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(es["ok"])
                 self.assertIn("residue", es)
 
-                # CSRF Origin check MUST block foreign Origin with 403
+                # CSRF Origin + Host DNS-rebinding checks MUST block foreign Host / foreign Origin / cross-port Origin with 403
                 c.request("POST", "/api/slot/save", body="{}", headers={"Content-Type": "application/json", "Origin": "https://evil.example"})
                 r_csrf = c.getresponse()
                 r_csrf.read()
                 self.assertEqual(r_csrf.status, 403)
+
+                c.request("POST", "/api/slot/save", body="{}", headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port + 1}"})
+                r_xport = c.getresponse()
+                r_xport.read()
+                self.assertEqual(r_xport.status, 403)
+
+                c.request("GET", "/api/health", headers={"Host": "evil.example"})
+                r_rebind = c.getresponse()
+                r_rebind.read()
+                self.assertEqual(r_rebind.status, 403)
 
                 # Save a slot and verify Fail-Closed rejects start without desktop/firewall
                 payload = json.dumps({
@@ -913,6 +937,63 @@ rules:
                 self.assertEqual(rchain.status, 200)
                 self.assertEqual(json.loads(rchain.read().decode("utf-8"))["slot"]["route_style"], "chain_relay")
 
+                # v2.6 Airport Direct Subscription Node (no residential IP):
+                # 1) Refuse without confirmation, 2) Refuse without server-side probe, 3) Refuse mismatched IP, 4) Allow once server-side probe matches, 5) Allow editing metadata without re-confirming & clearing email
+                c.request("POST", "/api/slot/save", body=json.dumps({
+                    "id": "slot-direct", "name": "Direct Sub Slot", "local_port": 18203,
+                    "route_style": "sub_direct", "expected_exit_ip": "1.2.3.4",
+                    "sub_id": sub_obj["id"], "relay_name": "SG-Relay-01",
+                }), headers={"Content-Type": "application/json"})
+                rdir_deny = c.getresponse()
+                rdir_deny.read()
+                self.assertEqual(rdir_deny.status, 400)
+
+                c.request("POST", "/api/slot/save", body=json.dumps({
+                    "id": "slot-direct", "name": "Direct Sub Slot", "local_port": 18203,
+                    "route_style": "sub_direct", "expected_exit_ip": "1.2.3.4",
+                    "sub_id": sub_obj["id"], "relay_name": "SG-Relay-01",
+                    "sub_direct_confirmed": True,
+                }), headers={"Content-Type": "application/json"})
+                rdir_noprobe = c.getresponse()
+                rdir_noprobe.read()
+                self.assertEqual(rdir_noprobe.status, 400)
+
+                state.record_sub_direct_probe(sub_obj["id"], "SG-Relay-01", "1.2.3.4", True)
+                c.request("POST", "/api/slot/save", body=json.dumps({
+                    "id": "slot-direct", "name": "Direct Sub Slot", "local_port": 18203,
+                    "route_style": "sub_direct", "expected_exit_ip": "8.8.8.8",
+                    "sub_id": sub_obj["id"], "relay_name": "SG-Relay-01",
+                    "sub_direct_confirmed": True,
+                }), headers={"Content-Type": "application/json"})
+                rdir_spoof = c.getresponse()
+                rdir_spoof.read()
+                self.assertEqual(rdir_spoof.status, 400)
+
+                c.request("POST", "/api/slot/save", body=json.dumps({
+                    "id": "slot-direct", "name": "Direct Sub Slot", "local_port": 18203,
+                    "route_style": "sub_direct", "expected_exit_ip": "1.2.3.4",
+                    "sub_id": sub_obj["id"], "relay_name": "SG-Relay-01",
+                    "sub_direct_confirmed": True, "account_email": "direct@example.com",
+                }), headers={"Content-Type": "application/json"})
+                rdir_ok = c.getresponse()
+                self.assertEqual(rdir_ok.status, 200)
+                rdir_slot = json.loads(rdir_ok.read().decode("utf-8"))["slot"]
+                self.assertEqual(rdir_slot["route_style"], "sub_direct")
+                self.assertEqual(rdir_slot["expected_exit_ip"], "1.2.3.4")
+                self.assertEqual(rdir_slot["account_email"], "direct@example.com")
+
+                # Editing existing sub_direct slot metadata (keeping existing secret + clearing email to "") MUST succeed
+                c.request("POST", "/api/slot/save", body=json.dumps({
+                    "id": "slot-direct", "name": "Direct Renamed", "local_port": 18203,
+                    "route_style": "sub_direct", "expected_exit_ip": "1.2.3.4",
+                    "keep_existing_secret": True, "account_email": "",
+                }), headers={"Content-Type": "application/json"})
+                rdir_edit = c.getresponse()
+                self.assertEqual(rdir_edit.status, 200)
+                rdir_ed_slot = json.loads(rdir_edit.read().decode("utf-8"))["slot"]
+                self.assertEqual(rdir_ed_slot["name"], "Direct Renamed")
+                self.assertEqual(rdir_ed_slot["account_email"], "")
+
                 # v2.0 route_hits, disk overview, quota refresh, and open_folder traversal guard
                 c.request("GET", "/api/slot/route_hits?slot_id=slot-1")
                 self.assertEqual(c.getresponse().status, 200)
@@ -936,6 +1017,21 @@ rules:
                 self.assertTrue(af["ok"])
                 self.assertFalse(slot_guard.get_lock_state("slot-1", sdir)["locked"])
                 self.assertGreaterEqual(len(af["fixed"]), 2)
+
+                # Fail-Closed: auto_fix MUST NOT blindly unlock a real IP drift/leak emergency lock, and /api/slot/check unlock=True MUST re-lock on gate failure
+                slot_guard.set_lock_state("slot-1", True, "出口 IP 漂移泄露紧急拉闸", slots_dir=sdir)
+                c.request("POST", "/api/slot/auto_fix", body=json.dumps({
+                    "slot_id": "slot-1", "fix_firewall": False, "fix_tz": False, "flush_dns": False,
+                }), headers={"Content-Type": "application/json"})
+                af_leak = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(af_leak["ok"])
+                self.assertTrue(slot_guard.get_lock_state("slot-1", sdir)["locked"])
+
+                c.request("POST", "/api/slot/check", body=json.dumps({"slot_id": "slot-1", "unlock": True}), headers={"Content-Type": "application/json"})
+                rchk_lk = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertFalse(rchk_lk["gate"]["ok"])
+                self.assertTrue(slot_guard.get_lock_state("slot-1", sdir)["locked"])
+                slot_guard.set_lock_state("slot-1", False, "reset for subsequent tests", slots_dir=sdir)
 
                 c.request("POST", "/api/slot/open_folder", body=json.dumps({"archive_path": os.path.abspath(os.sep)}), headers={"Content-Type": "application/json"})
                 rtrav = c.getresponse()
@@ -1099,6 +1195,45 @@ proxy-groups:
         _, landing = slot_mihomo.normalize_and_extract_proxy_names(chained)
         self.assertEqual(landing, ["Residential-Exit"])
         self.assertIn('dialer-proxy: "US-West-01"', chained)
+
+        direct_single = subscription_store.compose_direct_sub_mihomo_yaml(nodes[0]["raw_yaml"], nodes[0]["name"])
+        _, direct_names = slot_mihomo.normalize_and_extract_proxy_names(direct_single)
+        self.assertEqual(direct_names, ["US-West-01"])
+
+        # Multi-line block YAML node (name on line 1 or line 2+) MUST preserve indentation through direct compose & Mihomo config build
+        direct_block = subscription_store.compose_direct_sub_mihomo_yaml(nodes[1]["raw_yaml"], nodes[1]["name"])
+        built_ym, built_names = slot_mihomo.build_mihomo_config_yaml(18299, direct_block)
+        self.assertEqual(built_names, ["SG-Node-02"])
+        self.assertIn("    type: vless", built_ym)
+
+        # Unquoted dialer-proxy with spaces MUST NOT leak relay into landing group; block YAML with name on line 2 MUST parse
+        spaced_chain = (
+            "  - type: trojan\n"
+            "    name: US Relay 01\n"
+            "    server: 1.2.3.4\n"
+            "    port: 443\n"
+            "    password: p1\n"
+            "  - type: socks5\n"
+            "    name: Home Exit\n"
+            "    server: 1.2.3.5\n"
+            "    port: 10800\n"
+            "    dialer-proxy: US Relay 01\n"
+        )
+        _, spaced_landing = slot_mihomo.normalize_and_extract_proxy_names(spaced_chain)
+        self.assertEqual(spaced_landing, ["Home Exit"])
+
+        # Direct & chained composers MUST reject nodes carrying dangling dialer-proxy; chained composer MUST avoid Residential-Exit collision
+        with self.assertRaises(ValueError):
+            subscription_store.compose_direct_sub_mihomo_yaml("  - {name: Bad, type: socks5, server: 1.2.3.4, port: 1080, dialer-proxy: Hop}", "Bad")
+        with self.assertRaises(ValueError):
+            subscription_store.compose_chained_mihomo_yaml("  - {name: BadR, type: trojan, server: 1.2.3.4, port: 443, dialer-proxy: Hop}", "BadR", "1.2.3.5:10800:u:p")
+        no_collide = subscription_store.compose_chained_mihomo_yaml(
+            '  - {name: "Residential-Exit", type: trojan, server: 1.2.3.4, port: 443, password: p}',
+            "Residential-Exit",
+            "1.2.3.5:10800:u:p",
+        )
+        _, nc_landing = slot_mihomo.normalize_and_extract_proxy_names(no_collide)
+        self.assertEqual(nc_landing, ["Residential-Exit-Hop"])
 
         # Encrypted SubscriptionStore + HTTP fetch + TCP latency test against local listener
         tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1453,6 +1588,39 @@ proxy-groups:
         self.assertIn("async function unlockAndRestartSlot(", app_js)
         self.assertIn("async function probeAllStandbyIps(", app_js)
         self.assertIn("COUNTRY_LANG_MAP", app_js)
+        self.assertIn('id="sceneBgWrap"', idx_html)
+        self.assertIn('id="panelSubDirect"', idx_html)
+        self.assertIn('id="chkSubDirectConfirm"', idx_html)
+        self.assertIn("px-brand-svg", idx_html)
+        self.assertIn("async function detectSubDirectNode(", app_js)
+        self.assertIn("function useDirectSubNodeForNewSlot(", app_js)
+        self.assertIn("function toggleSceneBg(", app_js)
+
+        # v2.6 evaluate_sub_direct_gate: hard-block restricted regions & unknown/failed geo (Fail-Closed), warn on hosting/CF, require confirm on supported
+        g_blk = slot_guard.evaluate_sub_direct_gate({"ok": True, "ip": "1.2.3.4", "geo": {"ok": True, "blocked": True, "countryCode": "HK"}})
+        self.assertFalse(g_blk["allow_release"])
+        self.assertTrue(g_blk["blocked_region"])
+        g_nogeo = slot_guard.evaluate_sub_direct_gate({"ok": True, "ip": "8.8.8.8", "geo": {"ok": False, "countryCode": ""}})
+        self.assertFalse(g_nogeo["allow_release"])
+        self.assertEqual(g_nogeo["verdict"], "blocked")
+        g_warn = slot_guard.evaluate_sub_direct_gate({"ok": True, "ip": "8.8.8.8", "geo": {"ok": True, "blocked": False, "countryCode": "US", "purity": "warn", "purity_reasons": ["Hosting"]}, "anthropic_ok": False, "anthropic_detail": "CF"})
+        self.assertTrue(g_warn["allow_release"])
+        self.assertEqual(g_warn["verdict"], "warn")
+        self.assertTrue(g_warn["require_risk_confirm"])
+        g_ok = slot_guard.evaluate_sub_direct_gate({"ok": True, "ip": "8.8.4.4", "geo": {"ok": True, "blocked": False, "countryCode": "SG", "purity": "clean"}, "anthropic_ok": True})
+        self.assertTrue(g_ok["allow_release"])
+        self.assertEqual(g_ok["verdict"], "pass")
+
+        # v2.6 slot_audit.py CLI entry has NO premature duplicate main() NameError; bridge blocks domestic DoH; browser disables mDNS
+        r_aud_cli = subprocess.run([sys.executable, "-B", os.path.join(CORE_DIR, "slot_audit.py"), "--help"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(r_aud_cli.returncode, 0, r_aud_cli.stderr)
+        self.assertIn("--probe-env-proxy", r_aud_cli.stdout)
+        self.assertIn("dns.alidns.com", slot_proxy.BLOCKED_DOMAIN_SUFFIXES)
+        br_args = slot_watchdog.build_isolated_browser_args(
+            {"id": "slot-mdns", "name": "mDNS", "local_port": 18290, "expected_exit_ip": "8.8.8.8"},
+            "chrome", slots_dir=tempfile.gettempdir(),
+        )
+        self.assertTrue(any("MediaRouter" in a and "DialMediaRouteProvider" in a for a in br_args))
 
         # 5) Exact token matching prevents `slot-1` from killing sibling `slot-10` watchdog/guardian
         self.assertTrue(slot_watchdog._cmd_matches_slot_flag("python slot_watchdog.py --slot slot-1 --guard-only", "slot-1"))

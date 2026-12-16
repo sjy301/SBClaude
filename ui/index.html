@@ -8,32 +8,37 @@
 <link rel="stylesheet" href="/ui/app.css" />
 </head>
 <body>
+<div class="scene-bg-wrap" id="sceneBgWrap" aria-hidden="true">
+  <img class="scene-bg-img" src="/assets/scene.svg" alt="" />
+  <div class="scene-bg-veil"></div>
+</div>
 <div class="app-shell">
   <!-- Floating Frosted Glass Top Navigation -->
   <header class="top-nav">
     <div class="top-nav-inner">
       <div class="nav-brand" onclick="switchView('overview')" role="button" tabindex="0">
         <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 40 40" width="34" height="34">
-            <defs>
-              <linearGradient id="navShieldGrad" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stop-color="#14B8A6"/>
-                <stop offset="100%" stop-color="#0F766E"/>
-              </linearGradient>
-            </defs>
-            <path d="M20 3.5 L33.5 9 V19.5 C33.5 27.8 27.6 33.9 20 36.8 C12.4 33.9 6.5 27.8 6.5 19.5 V9 Z" fill="url(#navShieldGrad)"/>
-            <g stroke="#FFFFFF" stroke-width="2" stroke-linecap="round">
-              <line x1="20" y1="11.5" x2="20" y2="27.5"/>
-              <line x1="12" y1="19.5" x2="28" y2="19.5"/>
-              <line x1="14.3" y1="13.8" x2="25.7" y2="25.2"/>
-              <line x1="25.7" y1="13.8" x2="14.3" y2="25.2"/>
+          <svg class="px-brand-svg" viewBox="0 0 16 16" width="32" height="32" shape-rendering="crispEdges">
+            <path fill="#E5E7EB" d="M2 0h12v1h1v1h1v12h-1v1h-1v1H2v-1H1v-1H0V2h1V1h1V0z"/>
+            <path fill="#111111" d="M2 1h12v1h1v12h-1v1H2v-1H1V2h1V1z"/>
+            <g class="px-brand-body">
+              <rect x="4" y="4" width="8" height="6" fill="#FFFFFF"/>
+              <rect x="2" y="6" width="2" height="2" fill="#FFFFFF"/>
+              <rect x="12" y="6" width="2" height="2" fill="#FFFFFF"/>
+              <rect x="4" y="10" width="1" height="2" fill="#FFFFFF"/>
+              <rect x="6" y="10" width="1" height="2" fill="#FFFFFF"/>
+              <rect x="9" y="10" width="1" height="2" fill="#FFFFFF"/>
+              <rect x="11" y="10" width="1" height="2" fill="#FFFFFF"/>
+              <g class="px-brand-eyes">
+                <rect x="5" y="5" width="1" height="1" fill="#111111"/>
+                <rect x="10" y="5" width="1" height="1" fill="#111111"/>
+              </g>
             </g>
-            <circle cx="20" cy="19.5" r="2.2" fill="#FFFFFF"/>
           </svg>
         </div>
         <div class="brand-meta">
           <span class="brand-word">SBClaude</span>
-          <span class="brand-ver" id="brandVerBadge">v2.5</span>
+          <span class="brand-ver" id="brandVerBadge">v2.6</span>
         </div>
       </div>
 
@@ -73,9 +78,12 @@
           <span class="s-dot" id="globalStatusDot"></span>
           <span id="globalStatusText">连接中</span>
         </span>
+        <button class="btn sm ghost icon-btn" id="btnSceneBgToggle" onclick="toggleSceneBg()" title="切换动态插画场景背景">
+          <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.8"/><path d="m21 16-5-5-6 6-3-3-4 4"/></svg>
+        </button>
         <button class="btn sm ghost" id="btnSafeUpgTop" onclick="runSafeUpgrade()" title="安全升级官方桌面端与 CLI">
           <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
-          <span>安全升级</span>
+          <span>升级</span>
         </button>
         <button class="btn sm danger-soft" onclick="emergencyKillAll()" title="紧急强杀并锁定所有槽位">
           <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
@@ -102,7 +110,7 @@
     <div class="modal-head">
       <div>
         <h3 id="slotModalTitle">新建隔离账号槽位</h3>
-        <div class="modal-sub">支持「自建加密节点直连」或「静态住宅 IP + 订阅中转链」，凭据经本机 DPAPI / Keychain 加密存盘</div>
+        <div class="modal-sub">支持「自建直连」「住宅 IP + 订阅中转」「机场节点直连（免住宅 IP 锁出口）」与「桥接/外部端口」，凭据本地加密存盘</div>
       </div>
       <button class="icon-close" onclick="closeModal('slotModal')" aria-label="关闭">&times;</button>
     </div>
@@ -134,14 +142,18 @@
     <div id="routeStylePickerWrap">
       <div class="field">
         <label>线路接入模式（按你的网络环境任选其一）</label>
-        <div class="seg-3" id="routeStyleSeg">
+        <div class="seg-2" id="routeStyleSeg">
           <button type="button" class="seg-btn active" data-style="self_hosted" onclick="selectRouteStyle('self_hosted')">
             <strong>自建直连节点</strong>
-            <span>无需机场，直接填 Reality/Hy2/四段式</span>
+            <span>无需机场，直接填 Reality / Hy2 / 四段式</span>
           </button>
           <button type="button" class="seg-btn" data-style="chain_relay" onclick="selectRouteStyle('chain_relay')">
             <strong>住宅 IP + 订阅中转</strong>
             <span>选前置中转节点自动拼装 dialer-proxy</span>
+          </button>
+          <button type="button" class="seg-btn" data-style="sub_direct" onclick="selectRouteStyle('sub_direct')">
+            <strong>机场节点直连（免住宅 IP）</strong>
+            <span>选单条订阅节点 · 检测风险确认后锁定出口 IP</span>
           </button>
           <button type="button" class="seg-btn" data-style="other" onclick="selectRouteStyle('other')">
             <strong>零依赖桥接 / 外部端口</strong>
@@ -172,6 +184,28 @@
           <label>3. 填入静态住宅落地 IP（四段式 IP:端口:用户名:密码 或 socks5:// / 单节点 YAML）</label>
           <textarea id="fChainRes" rows="3" placeholder="示例：1.2.3.5:10800:user:pass&#10;或：socks5://user:pass@1.2.3.5:10800"></textarea>
         </div>
+      </div>
+
+      <div id="panelSubDirect" class="sub-form-box" style="display:none">
+        <div class="form-grid-2">
+          <div class="field">
+            <label>1. 选择已导入的机场订阅</label>
+            <select id="fDirectSub" onchange="populateDirectNodes()"></select>
+          </div>
+          <div class="field">
+            <label>2. 选择要锁定的单条固定节点（禁用自动切节点）</label>
+            <select id="fDirectNode" onchange="onDirectNodeChange()"></select>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+          <span class="card-sub" style="font-size:11.5px">无住宅 IP 时可用；<strong>必须先检测地区/纯净度/CF 拦截</strong>，确认放行后硬锁定该节点出口 IP。</span>
+          <button type="button" class="btn sm blue" id="btnCheckDirectNode" onclick="detectSubDirectNode()">🔍 检测节点风险并锁定出口 IP</button>
+        </div>
+        <div id="subDirectGateBox"></div>
+        <label id="subDirectConfirmWrap" class="sub-direct-confirm" style="display:none">
+          <input type="checkbox" id="chkSubDirectConfirm" />
+          <span id="subDirectConfirmText">我已知晓机场共享/机房 IP 可能触发风控或换 IP，确认放行并锁定此出口 IP</span>
+        </label>
       </div>
 
       <div id="panelOtherMode" class="sub-form-box" style="display:none">
@@ -277,8 +311,8 @@
   <div class="modal-card">
     <div class="modal-head">
       <div>
-        <h3>导入中转订阅（可选）</h3>
-        <div class="modal-sub">仅用于给静态住宅 IP 提供前置加密中转；使用自建直连加密节点可完全跳过此步</div>
+        <h3>导入机场 / 中转订阅</h3>
+        <div class="modal-sub">支持作为「静态住宅 IP 前置中转」，也可在无住宅 IP 时「机场单节点直连（检测确认后锁出口 IP）」</div>
       </div>
       <button class="icon-close" onclick="closeModal('subModal')" aria-label="关闭">&times;</button>
     </div>

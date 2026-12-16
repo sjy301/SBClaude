@@ -159,7 +159,7 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str
             if len(parts) < 2 or not parts[0].isdigit():
                 continue
             pid, cmd = int(parts[0]), parts[1]
-            if paths["user_data_dir"] in cmd and "Claude" in cmd:
+            if paths["desktop_dir"] in cmd or (paths["user_data_dir"] in cmd and "Claude" in cmd):
                 out["app"].append(pid)
             elif paths["cli_exe_path"] in cmd:
                 out["cli"].append(pid)
@@ -475,7 +475,8 @@ def build_isolated_browser_args(
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         "--enforce-webrtc-ip-permission-check",
         "--disable-quic",
-        "--disable-features=AsyncDns,DnsOverHttps",
+        "--disable-features=AsyncDns,DnsOverHttps,MediaRouter,DialMediaRouteProvider",
+        "--disable-component-extensions-with-background-pages",
         "--disable-blink-features=AutomationControlled",
         "--disable-background-networking",
         "--disable-sync",
@@ -947,6 +948,31 @@ def run_slot_watchdog(
 
         slot_guard.ensure_claude_code_blocker_file(paths["user_data_dir"])
         orig_uri_reg = read_claude_uri_reg()
+
+        def _write_wd_state(desktop_pid: int | None) -> None:
+            tmp_st = f"{paths['watchdog_state_path']}.tmp.{os.getpid()}"
+            with open(tmp_st, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "slot_id": sid,
+                        "watchdog_pid": os.getpid(),
+                        "desktop_pid": desktop_pid,
+                        "mihomo_pid": mihomo_runner.proc.pid if (mihomo_runner and mihomo_runner.proc) else None,
+                        "mihomo_ctrl_port": mihomo_runner.ctrl_port if mihomo_runner else 0,
+                        "mihomo_ctrl_secret": mihomo_runner.ctrl_secret if mihomo_runner else "",
+                        "local_port": port,
+                        "mode": mode,
+                        "guard_only": guard_only,
+                        "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    },
+                    f,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            os.replace(tmp_st, paths["watchdog_state_path"])
+
+        # Write watchdog_state.json BEFORE launching Desktop so RogueHunter never kills a launching slot
+        _write_wd_state(None)
         proc = None
         err_fp = None
         if not guard_only:
@@ -955,25 +981,7 @@ def run_slot_watchdog(
             env = build_slot_process_env(slot, slots_dir=slots_dir)
             err_fp = open(paths["stderr_log_path"], "wb")
             proc = subprocess.Popen(args, cwd=paths["desktop_dir"], env=env, stderr=err_fp)
-
-        with open(paths["watchdog_state_path"], "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "slot_id": sid,
-                    "watchdog_pid": os.getpid(),
-                    "desktop_pid": proc.pid if proc else None,
-                    "mihomo_pid": mihomo_runner.proc.pid if (mihomo_runner and mihomo_runner.proc) else None,
-                    "mihomo_ctrl_port": mihomo_runner.ctrl_port if mihomo_runner else 0,
-                    "mihomo_ctrl_secret": mihomo_runner.ctrl_secret if mihomo_runner else "",
-                    "local_port": port,
-                    "mode": mode,
-                    "guard_only": guard_only,
-                    "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                },
-                f,
-                ensure_ascii=False,
-                indent=2,
-            )
+            _write_wd_state(proc.pid)
         slot_guard.append_slot_log(sid, f"[Watchdog] 受保护启动完成 (port={port}, exit={slot['expected_exit_ip']})", "OK", slots_dir)
 
         shutdown_flag = threading.Event()
@@ -1100,6 +1108,8 @@ def run_slot_watchdog(
                 with open(paths["watchdog_state_path"], "r", encoding="utf-8") as _f:
                     _st = json.load(_f)
                 if isinstance(_st, dict):
+                    _st["watchdog_pid"] = 0
+                    _st["desktop_pid"] = None
                     _st["mihomo_ctrl_port"] = 0
                     _st["mihomo_ctrl_secret"] = ""
                     with open(paths["watchdog_state_path"], "w", encoding="utf-8") as _f:

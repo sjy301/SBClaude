@@ -278,6 +278,9 @@ def run_slot_purity_check(
         warnings: list[str] = []
         if not ip_match:
             warnings.append(f"出口不匹配或探测异常（实测={pr.get('ip') or pr.get('error')}，绑定={slot['expected_exit_ip']}）")
+        geo_unknown = (not geo.get("ok")) and (not geo.get("blocked"))
+        if geo_unknown:
+            warnings.append(f"归属地与纯净度上游查询失败（{geo.get('error') or '限流/超时'}），无法确认是否为纯净住宅 IP")
         for r in geo.get("purity_reasons") or []:
             warnings.append(r)
         if not anth_ok:
@@ -285,8 +288,8 @@ def run_slot_purity_check(
 
         if geo.get("blocked") or not ip_match:
             grade, grade_label = "risk", "高危不建议注册"
-        elif geo.get("purity") == "warn" or not anth_ok:
-            grade, grade_label = "warn", "存在风控预警（建议谨慎或换纯净住宅 IP）"
+        elif geo_unknown or geo.get("purity") in ("warn", "unknown") or not anth_ok:
+            grade, grade_label = "warn", "存在风控预警或待复核（建议谨慎或重试/换纯净住宅 IP）"
         else:
             grade, grade_label = "clean", "住宅纯净 · 可安全注册/使用"
 
@@ -318,20 +321,6 @@ def run_slot_purity_check(
             temp_thread.join(timeout=2.0)
         if temp_mihomo is not None:
             temp_mihomo.stop()
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="SBClaude internal audit helper")
-    parser.add_argument("--probe-env-proxy", action="store_true")
-    parser.add_argument("--out-file", default="")
-    args = parser.parse_args()
-    if args.probe_env_proxy:
-        return _run_proxy_probe_worker(args.out_file)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
 
 
 def _run_proxy_probe_worker(out_file: str = "") -> int:
@@ -489,10 +478,16 @@ def run_deep_audit(slot: dict, all_slots: list[dict], *, slots_dir: str = config
             return audit_subprocess_proxy_inheritance(slot, slots_dir=slots_dir)
 
         def _a10():
-            git_res = platform_util.run_quiet(["git", "config", "--global", "--list"], timeout=6)
-            bad_git = [ln.strip() for ln in git_res.stdout.splitlines() if any(k in ln.lower() for k in ("user.", "proxy", "url."))]
+            import shutil as _sh
+            bad_git: list[str] = []
+            git_note = "未安装(跳过)"
+            if _sh.which("git"):
+                slot_env = slot_watchdog.build_slot_process_env(slot, slots_dir=slots_dir)
+                git_res = platform_util.run_quiet(["git", "config", "--global", "--list"], env=slot_env, timeout=6)
+                bad_git = [ln.strip() for ln in git_res.stdout.splitlines() if any(k in ln.lower() for k in ("user.", "proxy", "url."))]
+                git_note = "隔离干净" if not bad_git else str(bad_git[:2])
             fw = slot_guard.check_slot_firewall(sid, port, slots_dir)
-            return (len(bad_git) == 0 and fw["ok"]), f"防火墙={fw['summary']} ({fw['covered']}/{fw['total']}) | Git={'干净' if not bad_git else bad_git[:2]}"
+            return (len(bad_git) == 0 and fw["ok"]), f"防火墙={fw['summary']} ({fw['covered']}/{fw['total']}) | Git={git_note}"
 
         def _a11():
             live = query_slot_live_connections(sid, port, slots_dir)

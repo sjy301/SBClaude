@@ -282,6 +282,17 @@ def save_prefs(updates: dict, path: str = PREFS_JSON) -> dict:
     return cur
 
 
+def _preserve_yaml_edges(raw: str) -> str:
+    if "\n" not in raw and "\r" not in raw:
+        return raw.strip()
+    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
 class SlotStore:
     """Thread-safe atomic JSON store for isolated Claude account slots."""
 
@@ -353,8 +364,8 @@ class SlotStore:
         lang: str = "en-US",
         desktop_source: str = DEFAULT_DESKTOP_SOURCE,
         keep_existing_secret: bool = False,
-        account_email: str = "",
-        expire_at: str = "",
+        account_email: str | None = None,
+        expire_at: str | None = None,
         route_style: str = "",
         allow_exit_ip_change: bool = False,
     ) -> dict:
@@ -391,8 +402,9 @@ class SlotStore:
             if clean_mode == "mihomo":
                 if upstream_raw.strip():
                     import slot_mihomo
-                    _, names = slot_mihomo.normalize_and_extract_proxy_names(upstream_raw)
-                    upstream_enc = secret_store.encrypt_secret(upstream_raw.strip(), key_hint=f"{sid}:mihomo")
+                    cleaned_raw = _preserve_yaml_edges(upstream_raw)
+                    _, names = slot_mihomo.normalize_and_extract_proxy_names(cleaned_raw)
+                    upstream_enc = secret_store.encrypt_secret(cleaned_raw, key_hint=f"{sid}:mihomo")
                     upstream_display = f"mihomo://{len(names)}节点 ({', '.join(names[:2])}{'...' if len(names) > 2 else ''})"
                 elif keep_existing_secret and existing and existing.get("mode") == "mihomo" and existing.get("upstream_enc"):
                     upstream_enc = existing["upstream_enc"]
@@ -412,14 +424,16 @@ class SlotStore:
             else:
                 upstream_display = f"external://127.0.0.1:{port}"
 
-            clean_email = str(account_email or (existing.get("account_email", "") if existing else "")).strip()[:120]
+            raw_email = (existing.get("account_email", "") if existing else "") if account_email is None else account_email
+            clean_email = str(raw_email or "").strip()[:120]
             if any(ord(c) < 32 for c in clean_email):
                 raise ValueError("账号邮箱备注包含非法字符")
-            clean_exp = str(expire_at if expire_at != "" else (existing.get("expire_at", "") if existing else "")).strip()[:32]
+            raw_exp = (existing.get("expire_at", "") if existing else "") if expire_at is None else expire_at
+            clean_exp = str(raw_exp or "").strip()[:32]
             if clean_exp and not re.match(r"^\d{4}-\d{2}-\d{2}$", clean_exp):
                 raise ValueError("到期日期格式需为 YYYY-MM-DD（例如 2027-06-29）")
             clean_style = str(route_style or (existing.get("route_style", "") if existing else "")).strip().lower()
-            if clean_style not in ("", "self_hosted", "chain_relay", "bridge", "external"):
+            if clean_style not in ("", "self_hosted", "chain_relay", "sub_direct", "bridge", "external"):
                 clean_style = ""
 
             record = {
@@ -575,8 +589,9 @@ class IpPoolStore:
             if upstream_raw.strip():
                 if clean_mode == "mihomo":
                     import slot_mihomo
-                    _, names = slot_mihomo.normalize_and_extract_proxy_names(upstream_raw)
-                    upstream_enc = secret_store.encrypt_secret(upstream_raw.strip(), key_hint=f"pool:{iid}:mihomo")
+                    cleaned_raw = _preserve_yaml_edges(upstream_raw)
+                    _, names = slot_mihomo.normalize_and_extract_proxy_names(cleaned_raw)
+                    upstream_enc = secret_store.encrypt_secret(cleaned_raw, key_hint=f"pool:{iid}:mihomo")
                     upstream_display = f"mihomo://{len(names)}节点 ({', '.join(names[:2])})"
                 else:
                     parsed = parse_upstream_proxy(upstream_raw)

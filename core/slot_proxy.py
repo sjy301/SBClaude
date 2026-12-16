@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 import slot_mihomo
 
-BLOCKED_DOMAIN_SUFFIXES = ("downloads.claude.ai",)
+BLOCKED_DOMAIN_SUFFIXES = ("downloads.claude.ai",) + slot_mihomo.DOMESTIC_DOH_SUFFIXES
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:

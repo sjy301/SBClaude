@@ -60,6 +60,7 @@ class PanelState:
         self.last_gates: dict[str, dict] = {}
         self.last_audits: dict[str, dict] = {}
         self.last_purities: dict[str, dict] = {}
+        self.verified_sub_direct: dict[tuple[str, str], dict] = {}
         self.fw_cache: dict[str, tuple[float, dict]] = {}
         self.fw_ttl = 20.0
         self.env_cache: tuple[float, dict] = (0.0, {})
@@ -70,6 +71,35 @@ class PanelState:
 
     def is_strict_mode(self) -> bool:
         return bool(config.load_prefs(self.prefs_json).get("strict_mode"))
+
+    def invalidate_slot_gate(self, slot_id: str | None = None) -> None:
+        with self.lock:
+            if slot_id:
+                self.last_gates.pop(slot_id, None)
+            else:
+                self.last_gates.clear()
+
+    def record_sub_direct_probe(self, sub_id: str, relay_name: str, ip: str, allow_release: bool) -> None:
+        key = (str(sub_id or "").strip(), str(relay_name or "").strip())
+        if not key[0] or not key[1]:
+            return
+        with self.lock:
+            self.verified_sub_direct[key] = {
+                "ip": str(ip or "").strip(),
+                "allow_release": bool(allow_release),
+                "ts": time.monotonic(),
+            }
+
+    def verify_sub_direct_probe(self, sub_id: str, relay_name: str, expected_exit_ip: str, ttl: float = 600.0) -> None:
+        key = (str(sub_id or "").strip(), str(relay_name or "").strip())
+        with self.lock:
+            rec = self.verified_sub_direct.get(key)
+        if not rec or (time.monotonic() - float(rec.get("ts", 0))) > ttl:
+            raise ValueError("请先点击「检测节点风险并锁定出口 IP」完成最新实测后再保存（检测结果 10 分钟内有效）")
+        if not rec.get("allow_release"):
+            raise ValueError("该机场节点未通过安全检测（受限地区或归属地核验失败），Fail-Closed 禁止放行")
+        if str(rec.get("ip") or "") != str(expected_exit_ip or "").strip():
+            raise ValueError(f"锁定的出口 IP ({expected_exit_ip}) 与服务端实测节点出口 ({rec.get('ip')}) 不一致，请重新检测")
 
     def invalidate_fw_cache(self, slot_id: str | None = None) -> None:
         with self.lock:
@@ -184,7 +214,7 @@ def build_sanitized_diagnostic_report(state: PanelState, slot_id: str = "") -> s
     slots = ov.get("slots") or []
     slot = next((s for s in slots if s["id"] == slot_id), slots[0] if slots else None)
     lines = [
-        "### SBClaude v2.5 脱敏诊断报告（已自动打码全部公网 IP，不含任何代理密码或账号邮箱）",
+        "### SBClaude v2.6 脱敏诊断报告（已自动打码全部公网 IP，不含任何代理密码或账号邮箱）",
         f"- **OS / Platform**: `{ov['platform']}` (`{sys.platform}`)",
         f"- **Python**: `{sys.version.split()[0]}`",
         f"- **Mihomo 就绪**: `{ov['mihomo_ready']}` | **严格模式**: `{ov['strict_mode']}` | **开机自启**: `{ov['autostart_enabled']}`",
@@ -245,7 +275,7 @@ def build_overview(state: PanelState) -> dict:
 
     return {
         "ok": True,
-        "version": "2.5.0",
+        "version": "2.6.0",
         "edition": "app" if config.IS_FROZEN else "lite",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
         "host_os_kind": slot_browser_fp.current_host_os_kind(),
@@ -440,14 +470,19 @@ def auto_fix_slot_issues(
     except Exception as exc:
         errors.append(f"防封配置自愈失败：{exc}")
 
-    # 3. Clear lock state if locked
+    # 3. Clear lock state only when NOT locked by a runtime IP-drift/leak emergency (those require explicit 6-dim recheck)
     lk = slot_guard.get_lock_state(sid, state.slots_dir)
     if lk["locked"]:
-        try:
-            slot_guard.set_lock_state(sid, False, "用户一键检测修复解锁", slots_dir=state.slots_dir)
-            fixed.append("已解除拉闸锁定状态")
-        except Exception as exc:
-            errors.append(f"解锁失败：{exc}")
+        lreason = str(lk.get("reason") or "")
+        is_leak_lock = any(k in lreason for k in ("漂移", "泄露", "非专属", "UDP", "受限"))
+        if is_leak_lock:
+            errors.append("该槽位因出口漂移/泄露被紧急拉闸，请点击「🔄 一键复检解锁并重启」通过 6 维实测后再解锁")
+        else:
+            try:
+                slot_guard.set_lock_state(sid, False, "用户一键检测修复解锁", slots_dir=state.slots_dir)
+                fixed.append("已解除拉闸锁定状态")
+            except Exception as exc:
+                errors.append(f"解锁失败：{exc}")
 
     # 4. Flush local DNS cache (safe, fast, zero data risk)
     if flush_dns:
@@ -489,6 +524,7 @@ def auto_fix_slot_issues(
                 errors.append(f"同步系统时区失败：{exc}")
 
     state.invalidate_fw_cache(sid)
+    state.invalidate_slot_gate(sid)
     slot_guard.append_slot_log(
         sid,
         f"[AutoFix] 一键修复完成：已修复 {len(fixed)} 项" + (f"，{len(errors)} 项需手动处理" if errors else ""),
@@ -650,8 +686,12 @@ def _resolve_upstream_from_body(state: PanelState, body: dict) -> tuple[str, str
     sub_id = str(body.get("sub_id") or "").strip()
     relay_name = str(body.get("relay_name") or "").strip()
     residential_raw = str(body.get("residential_raw") or "").strip()
+    req_style = str(body.get("route_style") or "").strip().lower()
     if sub_id and relay_name:
         relay_yaml = state.sub_store.get_node_raw_yaml(sub_id, relay_name)
+        if req_style == "sub_direct" or (not residential_raw and req_style != "chain_relay"):
+            single_yaml = subscription_store.compose_direct_sub_mihomo_yaml(relay_yaml, relay_name)
+            return "mihomo", single_yaml, "sub_direct", str(body.get("expire_at") or "")
         combined_yaml = subscription_store.compose_chained_mihomo_yaml(relay_yaml, relay_name, residential_raw)
         return "mihomo", combined_yaml, "chain_relay", str(body.get("expire_at") or "")
 
@@ -684,12 +724,24 @@ def make_handler(state: PanelState):
         def log_message(self, fmt: str, *args) -> None:
             return
 
+        def _check_host(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            if not host:
+                return True
+            if state.port > 0:
+                return host in (f"127.0.0.1:{state.port}", f"localhost:{state.port}")
+            return host.split(":")[0] in ("127.0.0.1", "localhost")
+
         def _check_origin(self) -> bool:
             origin = self.headers.get("Origin")
             if not origin:
                 return True
             parsed = urllib.parse.urlsplit(origin)
-            return parsed.hostname in ("127.0.0.1", "localhost")
+            if parsed.hostname not in ("127.0.0.1", "localhost"):
+                return False
+            if state.port > 0 and parsed.port != state.port:
+                return False
+            return True
 
         def _send_json(self, code: int, data: dict) -> None:
             raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -720,6 +772,9 @@ def make_handler(state: PanelState):
             return data if isinstance(data, dict) else {}
 
         def do_GET(self) -> None:
+            if not self._check_host():
+                self._send_json(403, {"ok": False, "error": "Forbidden Host header"})
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -761,11 +816,20 @@ def make_handler(state: PanelState):
                         return
                     self.send_error(404)
                     return
+                if path in ("/assets/scene.svg", "/assets/claudeguard.svg"):
+                    fn = os.path.basename(path)
+                    svg_p = os.path.join(config.ASSETS_DIR, fn)
+                    if os.path.isfile(svg_p):
+                        with open(svg_p, "rb") as f:
+                            self._send_bytes(200, f.read(), "image/svg+xml; charset=utf-8")
+                        return
+                    self.send_error(404)
+                    return
                 if path == "/api/health":
                     self._send_json(200, {
                         "ok": True,
                         "app": "SBClaude",
-                        "version": "2.5.0",
+                        "version": "2.6.0",
                         "edition": "app" if config.IS_FROZEN else "lite",
                         "pid": os.getpid(),
                         "port": state.port,
@@ -900,8 +964,8 @@ def make_handler(state: PanelState):
                 self._send_json(400, {"ok": False, "error": str(exc)})
 
         def do_POST(self) -> None:
-            if not self._check_origin():
-                self._send_json(403, {"ok": False, "error": "Forbidden cross-origin request"})
+            if not self._check_host() or not self._check_origin():
+                self._send_json(403, {"ok": False, "error": "Forbidden cross-origin or invalid Host request"})
                 return
             path = urllib.parse.urlsplit(self.path).path
             try:
@@ -979,9 +1043,10 @@ def make_handler(state: PanelState):
                     return
 
                 if path == "/api/slot/detect_ip":
-                    mode, up_raw, _, _ = _resolve_upstream_from_body(state, body)
+                    mode, up_raw, route_style, _ = _resolve_upstream_from_body(state, body)
+                    want_anthropic = (route_style == "sub_direct") or bool(body.get("check_anthropic"))
                     if mode == "mihomo":
-                        res = slot_guard.detect_mihomo_exit_ip(up_raw)
+                        res = slot_guard.detect_mihomo_exit_ip(up_raw, check_anthropic=want_anthropic)
                     elif mode == "bridge":
                         res = slot_guard.detect_upstream_exit_ip(up_raw)
                     elif mode == "external":
@@ -991,8 +1056,24 @@ def make_handler(state: PanelState):
                             res["geo"] = slot_guard.fetch_exit_ip_geo(p, res["ip"])
                     else:
                         raise ValueError("不支持的代理模式")
+                    if route_style == "sub_direct":
+                        gate_eval = slot_guard.evaluate_sub_direct_gate(res)
+                        res["sub_direct_gate"] = gate_eval
+                        res["allow_release"] = gate_eval["allow_release"]
+                        res["blocked_region"] = gate_eval["blocked_region"]
+                        state.record_sub_direct_probe(
+                            str(body.get("sub_id") or ""),
+                            str(body.get("relay_name") or ""),
+                            str(res.get("ip") or ""),
+                            bool(gate_eval["allow_release"]),
+                        )
+                        if not res.get("ok"):
+                            raise RuntimeError(res.get("error") or gate_eval["summary"])
+                        self._send_json(200, res)
+                        return
                     if not res.get("ok"):
                         raise RuntimeError(res.get("error") or "出口探测失败")
+                    res["blocked_region"] = bool((res.get("geo") or {}).get("blocked"))
                     self._send_json(200, res)
                     return
 
@@ -1001,10 +1082,28 @@ def make_handler(state: PanelState):
                     req_sid = config.validate_slot_id(str(body.get("id") or ""))
                     prev_slot = state.store.get(req_sid)
                     mode, up_raw, route_style, exp_at = _resolve_upstream_from_body(state, body)
+                    if route_style == "sub_direct":
+                        need_confirm = (not prev_slot) or bool(body.get("sub_id") and body.get("relay_name"))
+                        req_exit = str(body.get("expected_exit_ip") or "").strip()
+                        if need_confirm:
+                            if not req_exit:
+                                raise ValueError("机场节点直连必须先点击「检测并锁定出口 IP」实测节点出口")
+                            if not bool(body.get("sub_direct_confirmed")):
+                                raise ValueError("机场节点直连必须先完成安全检测并勾选「确认风险并锁定此出口 IP」才允许放行保存")
+                            state.verify_sub_direct_probe(
+                                str(body.get("sub_id") or ""),
+                                str(body.get("relay_name") or ""),
+                                req_exit,
+                            )
+                            geo_chk = slot_guard.get_cached_geo(req_exit)
+                            if geo_chk and geo_chk.get("blocked"):
+                                cc = geo_chk.get("countryCode") or geo_chk.get("country") or "受限地区"
+                                raise ValueError(f"出口 {req_exit} 位于 Anthropic 受限地区 ({cc})，Fail-Closed 硬性禁止放行")
                     if prev_slot and slot_watchdog.is_slot_running(req_sid, state.slots_dir)["any_running"]:
                         req_port = int(body.get("local_port") or prev_slot["local_port"])
                         if req_port != int(prev_slot["local_port"]) or mode != str(prev_slot["mode"]).lower():
                             raise RuntimeError("槽位正在运行中，请先停止该槽位后再修改代理模式或端口")
+                    pool_id = str(body.get("pool_id") or "").strip()
                     rec = state.store.upsert(
                         slot_id=req_sid,
                         name=str(body.get("name") or ""),
@@ -1015,17 +1114,17 @@ def make_handler(state: PanelState):
                         tz=str(body.get("tz") or "America/Los_Angeles"),
                         lang=str(body.get("lang") or "en-US"),
                         keep_existing_secret=bool(body.get("keep_existing_secret")),
-                        account_email=str(body.get("account_email") or ""),
-                        expire_at=exp_at,
+                        account_email=str(body.get("account_email") or "") if "account_email" in body else None,
+                        expire_at=exp_at if (pool_id or "expire_at" in body) else None,
                         route_style=route_style,
                     )
                     slot_guard.provision_slot_files(rec, slots_dir=state.slots_dir)
-                    pool_id = str(body.get("pool_id") or "").strip()
                     if pool_id and body.get("consume_pool", True):
                         state.ip_pool.remove(pool_id)
                     if not had_slots:
                         config.save_prefs({"default_slot_id": rec["id"]}, path=state.prefs_json)
                     state.invalidate_fw_cache(rec["id"])
+                    state.invalidate_slot_gate(rec["id"])
                     self._send_json(200, {"ok": True, "slot": rec})
                     return
 
@@ -1108,9 +1207,18 @@ def make_handler(state: PanelState):
                             temp_th = threading.Thread(target=temp_br.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
                             temp_th.start()
                     try:
-                        if body.get("unlock"):
+                        prev_lk = slot_guard.get_lock_state(sid, state.slots_dir)
+                        unlocked_attempt = bool(body.get("unlock") and prev_lk.get("locked"))
+                        if unlocked_attempt:
                             slot_guard.set_lock_state(sid, False, "用户复检请求解锁", slots_dir=state.slots_dir)
                         gate = slot_guard.run_six_dim_gate(slot, all_slots, slots_dir=state.slots_dir, require_firewall=True, strict_mode=state.is_strict_mode())
+                        if unlocked_attempt and not gate.get("ok"):
+                            slot_guard.set_lock_state(
+                                sid,
+                                True,
+                                prev_lk.get("reason") or "6 维复检未通过，维持 Fail-Closed 锁定",
+                                slots_dir=state.slots_dir,
+                            )
                         with state.lock:
                             state.last_gates[sid] = gate
                         state.invalidate_fw_cache(sid)
@@ -1161,6 +1269,7 @@ def make_handler(state: PanelState):
                         raise ValueError("未找到槽位")
                     res = _apply_slot_firewall(slot, state.slots_dir, remove_only=False)
                     state.invalidate_fw_cache(slot["id"])
+                    state.invalidate_slot_gate(slot["id"])
                     self._send_json(200, res)
                     return
 
@@ -1170,6 +1279,7 @@ def make_handler(state: PanelState):
                         raise ValueError("未找到槽位")
                     res = _apply_slot_firewall(slot, state.slots_dir, remove_only=True)
                     state.invalidate_fw_cache(slot["id"])
+                    state.invalidate_slot_gate(slot["id"])
                     self._send_json(200, res)
                     return
 
@@ -1249,6 +1359,14 @@ def make_handler(state: PanelState):
                         new_tz = str(body.get("tz") or "").strip()
                     if not new_exit_ip:
                         raise ValueError("请先实测新代理的出口公网 IP，或从备用 IP 池选择")
+                    if route_style == "sub_direct":
+                        if not bool(body.get("sub_direct_confirmed")):
+                            raise ValueError("机场节点直连换 IP 必须先完成安全检测并勾选确认放行")
+                        state.verify_sub_direct_probe(
+                            str(body.get("sub_id") or ""),
+                            str(body.get("relay_name") or ""),
+                            new_exit_ip,
+                        )
                     res = slot_watchdog.swap_unlogged_slot_ip_and_retry(
                         state.store,
                         sid,
@@ -1266,6 +1384,7 @@ def make_handler(state: PanelState):
                     if pool_id and body.get("consume_pool", True):
                         state.ip_pool.remove(pool_id)
                     state.invalidate_fw_cache(sid)
+                    state.invalidate_slot_gate(sid)
                     with state.lock:
                         state.last_purities.pop(sid, None)
                     self._send_json(200, res)
@@ -1493,16 +1612,42 @@ def make_handler(state: PanelState):
                         state.dl_state = {"running": True, "stage": "starting", "message": "准备下载官方桌面模板...", "percent": 1, "version": "", "ok": None}
 
                     def _bg_dl():
+                        last_ver = [""]
                         def _cb(ev: dict):
+                            if ev.get("version"):
+                                last_ver[0] = str(ev["version"])
+                            if ev.get("stage") == "done":
+                                # Hold `done` until per-slot provisioning finishes (prevents concurrent copy race)
+                                with state.lock:
+                                    state.dl_state = {
+                                        "running": True,
+                                        "stage": "syncing",
+                                        "message": "模板下载验签完成，正在同步到各账号槽位...",
+                                        "percent": 96,
+                                        "version": last_ver[0],
+                                        "ok": None,
+                                    }
+                                return
                             with state.lock:
                                 state.dl_state = {"running": ev["stage"] not in ("done", "error"), **ev}
                         try:
-                            template_downloader.download_official_template(mode=mode, upstream_raw=up_raw, external_port=ext_port, progress_cb=_cb)
+                            dl_r = template_downloader.download_official_template(mode=mode, upstream_raw=up_raw, external_port=ext_port, progress_cb=_cb)
                             for s in state.store.list_slots():
                                 p = config.slot_paths(s["id"], state.slots_dir)
                                 if not os.path.exists(p["exe_path"]):
                                     slot_guard.provision_slot_files(s, slots_dir=state.slots_dir)
                             state.invalidate_fw_cache()
+                            state.invalidate_slot_gate()
+                            ver_fin = str(dl_r.get("version") or last_ver[0])
+                            with state.lock:
+                                state.dl_state = {
+                                    "running": False,
+                                    "stage": "done",
+                                    "message": f"官方桌面端模板 v{ver_fin} 已就绪并同步到全部槽位",
+                                    "percent": 100,
+                                    "version": ver_fin,
+                                    "ok": True,
+                                }
                         except Exception as exc:
                             with state.lock:
                                 state.dl_state = {"running": False, "stage": "error", "message": str(exc), "percent": 100, "version": "", "ok": False}
@@ -1524,6 +1669,7 @@ def make_handler(state: PanelState):
                     slot_watchdog.stop_slot_processes(slot["id"], state.slots_dir)
                     res = slot_guard.rebuild_slot_desktop(slot, slots_dir=state.slots_dir)
                     state.invalidate_fw_cache(slot["id"])
+                    state.invalidate_slot_gate(slot["id"])
                     self._send_json(200, {"ok": True, **res})
                     return
 
@@ -1536,17 +1682,42 @@ def make_handler(state: PanelState):
                         state.cli_dl_state = {"running": True, "stage": "starting", "message": "准备下载官方 Claude Code CLI...", "percent": 1, "version": "", "ok": None}
 
                     def _bg_cli():
+                        last_ver = [""]
                         def _cb(ev: dict):
+                            if ev.get("version"):
+                                last_ver[0] = str(ev["version"])
+                            if ev.get("stage") == "done":
+                                with state.lock:
+                                    state.cli_dl_state = {
+                                        "running": True,
+                                        "stage": "syncing",
+                                        "message": "CLI 下载验签完成，正在同步到各账号槽位...",
+                                        "percent": 96,
+                                        "version": last_ver[0],
+                                        "ok": None,
+                                    }
+                                return
                             with state.lock:
                                 state.cli_dl_state = {"running": ev["stage"] not in ("done", "error"), **ev}
                         try:
-                            template_downloader.download_official_cli_template(mode=mode, upstream_raw=up_raw, external_port=ext_port, progress_cb=_cb)
+                            cli_r = template_downloader.download_official_cli_template(mode=mode, upstream_raw=up_raw, external_port=ext_port, progress_cb=_cb)
                             for s in state.store.list_slots():
                                 try:
                                     slot_guard.provision_slot_cli(s, slots_dir=state.slots_dir, force=False)
                                 except Exception:
                                     pass
                             state.invalidate_fw_cache()
+                            state.invalidate_slot_gate()
+                            ver_fin = str(cli_r.get("version") or last_ver[0])
+                            with state.lock:
+                                state.cli_dl_state = {
+                                    "running": False,
+                                    "stage": "done",
+                                    "message": f"官方 Claude Code CLI v{ver_fin} 已就绪并同步到全部槽位",
+                                    "percent": 100,
+                                    "version": ver_fin,
+                                    "ok": True,
+                                }
                         except Exception as exc:
                             with state.lock:
                                 state.cli_dl_state = {"running": False, "stage": "error", "message": str(exc), "percent": 100, "version": "", "ok": False}
@@ -1562,6 +1733,7 @@ def make_handler(state: PanelState):
                     slot_watchdog.stop_slot_processes(slot["id"], state.slots_dir)
                     res = slot_guard.provision_slot_cli(slot, slots_dir=state.slots_dir, force=True)
                     state.invalidate_fw_cache(slot["id"])
+                    state.invalidate_slot_gate(slot["id"])
                     self._send_json(200, {"ok": True, **res})
                     return
 
@@ -1693,7 +1865,13 @@ if __name__ == "__main__":
                 pass
         elif platform_util.IS_MACOS and "--no-browser" not in sys.argv:
             try:
-                platform_util.run_quiet(["osascript", "-e", f'display dialog "{str(_fatal)}" buttons {{"好"}} default button 1 with icon stop with title "SBClaude 启动异常"'], timeout=6)
+                platform_util.run_quiet([
+                    "osascript",
+                    "-e", "on run argv",
+                    "-e", 'display dialog (item 1 of argv) buttons {"好"} default button 1 with icon stop with title "SBClaude 启动异常"',
+                    "-e", "end run",
+                    "--", str(_fatal),
+                ], timeout=6)
             except Exception:
                 pass
         sys.stderr.write(_msg + "\n")

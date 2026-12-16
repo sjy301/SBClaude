@@ -243,6 +243,12 @@ def _validate_sub_url(url: str, *, allow_loopback: bool = False) -> str:
 
 def fetch_subscription_url(url: str, timeout: float = 15.0, *, allow_loopback: bool = False) -> dict:
     clean_url = _validate_sub_url(url, allow_loopback=allow_loopback)
+
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            _validate_sub_url(newurl, allow_loopback=allow_loopback)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
     req = urllib.request.Request(
         clean_url,
         headers={
@@ -250,7 +256,8 @@ def fetch_subscription_url(url: str, timeout: float = 15.0, *, allow_loopback: b
             "Accept": "text/yaml, text/plain, */*",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    with opener.open(req, timeout=timeout) as resp:
         raw = resp.read(MAX_SUB_BYTES + 1)
         if len(raw) > MAX_SUB_BYTES:
             raise ValueError("订阅文件超过 4MB 大小限制")
@@ -290,21 +297,42 @@ def _yaml_quote(val: str) -> str:
     return '"' + str(val).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _trim_yaml_blank_edges(raw: str) -> str:
+    lines = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _dedent_norm_block(block: str) -> str:
+    return "\n".join(ln[2:] if ln.startswith("  ") else ln for ln in block.splitlines())
+
+
 def compose_chained_mihomo_yaml(relay_raw_yaml: str, relay_name: str, residential_raw: str) -> str:
     """Compose a valid 2-hop Mihomo YAML: front relay node + static residential landing node (`dialer-proxy`)."""
-    r_yaml = str(relay_raw_yaml or "").strip()
+    r_yaml = _trim_yaml_blank_edges(relay_raw_yaml)
     r_name = str(relay_name or "").strip()
-    res_raw = str(residential_raw or "").strip()
+    res_raw = _trim_yaml_blank_edges(residential_raw)
     if not r_yaml or not r_name:
         raise ValueError("请先选择一条有效的前置中转节点")
+    if re.search(r"\bdialer-proxy\s*:", r_yaml):
+        raise ValueError("所选前置中转节点自带 dialer-proxy 依赖，请换选单跳常规中转节点")
     if not res_raw:
         raise ValueError("请填写静态住宅落地代理（如 IP:端口:用户名:密码 或单节点 YAML）")
 
-    # Convert residential shorthand or single-node YAML and inject dialer-proxy
+    # Normalize relay block cleanly before chaining
+    r_norm, r_names = slot_mihomo.normalize_and_extract_proxy_names(r_yaml)
+    r_clean = _dedent_norm_block(r_norm)
+    r_actual_name = r_names[0] if r_names else r_name
+
+    # Convert residential shorthand or single-node YAML and force dialer-proxy -> r_actual_name
     if "\n" not in res_raw and not res_raw.lstrip().startswith("-") and not re.match(r"^\s*proxies\s*:", res_raw, re.IGNORECASE):
-        parsed = config.parse_upstream_proxy(res_raw)
+        parsed = config.parse_upstream_proxy(res_raw.strip())
+        exit_name = "Residential-Exit-Hop" if r_actual_name == "Residential-Exit" else "Residential-Exit"
         fields = [
-            f"name: {_yaml_quote('Residential-Exit')}",
+            f"name: {_yaml_quote(exit_name)}",
             f"type: {parsed['scheme']}",
             f"server: {parsed['host']}",
             f"port: {parsed['port']}",
@@ -314,23 +342,55 @@ def compose_chained_mihomo_yaml(relay_raw_yaml: str, relay_name: str, residentia
             fields.append(f"password: {_yaml_quote(parsed['password'])}")
         if parsed["scheme"] == "socks5":
             fields.append("udp: false")
-        fields.append(f"dialer-proxy: {_yaml_quote(r_name)}")
+        fields.append(f"dialer-proxy: {_yaml_quote(r_actual_name)}")
         landing_yaml = "- {" + ", ".join(fields) + "}"
     else:
-        # Single or multi-line YAML residential node -> inject dialer-proxy if not already specified
         res_block, _ = slot_mihomo.normalize_and_extract_proxy_names(res_raw)
-        lines = [ln[2:] if ln.startswith("  ") else ln for ln in res_block.splitlines()]
-        if "dialer-proxy" not in res_block:
-            if len(lines) == 1 and lines[0].rstrip().endswith("}"):
-                lines[0] = lines[0].rstrip()[:-1] + f", dialer-proxy: {_yaml_quote(r_name)}" + "}"
+        lines = _dedent_norm_block(res_block).splitlines()
+        dp_val = f"dialer-proxy: {_yaml_quote(r_actual_name)}"
+        if len(lines) == 1 and lines[0].rstrip().endswith("}"):
+            if re.search(r"\bdialer-proxy\s*:", lines[0]):
+                lines[0] = re.sub(
+                    r"\bdialer-proxy\s*:\s*(?:\"[^\"]*\"|'[^']*'|[^,}\n#]+)",
+                    dp_val,
+                    lines[0],
+                    count=1,
+                )
             else:
-                lines.append(f"  dialer-proxy: {_yaml_quote(r_name)}")
+                lines[0] = lines[0].rstrip()[:-1] + f", {dp_val}" + "}"
+        else:
+            replaced = False
+            new_lines: list[str] = []
+            for ln in lines:
+                if re.match(r"^\s*dialer-proxy\s*:", ln):
+                    indent = ln[: len(ln) - len(ln.lstrip(" "))]
+                    new_lines.append(f"{indent}{dp_val}")
+                    replaced = True
+                else:
+                    new_lines.append(ln)
+            if not replaced:
+                new_lines.append(f"  {dp_val}")
+            lines = new_lines
         landing_yaml = "\n".join(lines)
 
-    combined = f"{r_yaml}\n{landing_yaml}"
+    combined = f"{r_clean}\n{landing_yaml}"
     # Validate syntax & landing node extraction right away
     slot_mihomo.normalize_and_extract_proxy_names(combined)
     return combined
+
+
+def compose_direct_sub_mihomo_yaml(node_raw_yaml: str, node_name: str) -> str:
+    """Compose a strictly single-node Mihomo YAML for direct airport subscription mode (no auto-switching)."""
+    n_yaml = _trim_yaml_blank_edges(node_raw_yaml)
+    n_name = str(node_name or "").strip()
+    if not n_yaml or not n_name:
+        raise ValueError("请先从已导入的订阅中选择一条有效的代理节点")
+    if re.search(r"\bdialer-proxy\s*:", n_yaml):
+        raise ValueError("该订阅节点自带 dialer-proxy 前置依赖，无法单节点直连，请改选普通单跳节点")
+    block, names = slot_mihomo.normalize_and_extract_proxy_names(n_yaml)
+    if len(names) != 1:
+        raise ValueError("机场直连模式每次只能锁定单个固定节点，禁止导入多节点自动切换组")
+    return _dedent_norm_block(block)
 
 
 def _public_nodes_meta(nodes: list[dict], lat_map: dict[str, int] | None = None) -> list[dict]:

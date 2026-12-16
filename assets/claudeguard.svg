@@ -1,22 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#e07a52"/>
-      <stop offset="100%" stop-color="#c9623b"/>
-    </linearGradient>
-  </defs>
-  <rect x="12" y="12" width="232" height="232" rx="52" ry="52" fill="url(#bg)"/>
-  <g stroke="#fff8f2" stroke-width="14" stroke-linecap="round">
-    <line x1="128" y1="54" x2="128" y2="202"/>
-    <line x1="54" y1="128" x2="202" y2="128"/>
-    <line x1="75" y1="75" x2="181" y2="181"/>
-    <line x1="181" y1="75" x2="75" y2="181"/>
-    <line x1="99" y1="60" x2="157" y2="196"/>
-    <line x1="157" y1="60" x2="99" y2="196"/>
-    <line x1="60" y1="99" x2="196" y2="157"/>
-    <line x1="60" y1="157" x2="196" y2="99"/>
-  </g>
-  <circle cx="128" cy="128" r="22" fill="#fff8f2"/>
-  <path d="M196 154 L224 166 L224 196 C224 214 211 226 196 232 C181 226 168 214 168 196 L168 166 Z" fill="#158049" stroke="#ffffff" stroke-width="6" stroke-linejoin="round"/>
-  <path d="M184 194 L193 203 L210 184" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">
+  <!-- Rounded pixel outer rim (high contrast on both light & dark themes) -->
+  <path fill="#E5E7EB" d="M2 0h12v1h1v1h1v12h-1v1h-1v1H2v-1H1v-1H0V2h1V1h1V0z"/>
+  <!-- Pure black pixel tile body -->
+  <path fill="#111111" d="M2 1h12v1h1v12h-1v1H2v-1H1V2h1V1z"/>
+  <!-- White monochrome pixel Clawd silhouette -->
+  <rect x="4" y="4" width="8" height="6" fill="#FFFFFF"/>
+  <rect x="2" y="6" width="2" height="2" fill="#FFFFFF"/>
+  <rect x="12" y="6" width="2" height="2" fill="#FFFFFF"/>
+  <rect x="4" y="10" width="1" height="2" fill="#FFFFFF"/>
+  <rect x="6" y="10" width="1" height="2" fill="#FFFFFF"/>
+  <rect x="9" y="10" width="1" height="2" fill="#FFFFFF"/>
+  <rect x="11" y="10" width="1" height="2" fill="#FFFFFF"/>
+  <!-- Crisp black pixel eyes -->
+  <rect x="5" y="5" width="1" height="1" fill="#111111"/>
+  <rect x="10" y="5" width="1" height="1" fill="#111111"/>
 </svg>
