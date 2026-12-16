@@ -31,6 +31,16 @@ const STATE = {
   prevDlRunning: false,
   prevCliDlRunning: false,
   fwAutoPrompted: new Set(),
+  autoPrepareSlotId: null,
+  autoPrepareRunning: false,
+  probingAllPool: false,
+  standbyProbeMap: {},
+};
+
+const COUNTRY_LANG_MAP = {
+  US: "en-US", GB: "en-GB", UK: "en-GB", CA: "en-CA", AU: "en-AU",
+  SG: "en-SG", JP: "ja-JP", KR: "ko-KR", DE: "de-DE", FR: "fr-FR",
+  NL: "nl-NL", TW: "zh-TW",
 };
 
 const ROUTE_STYLE_LABELS = {
@@ -216,12 +226,21 @@ async function refreshAll(silent = false) {
     }
     await fetchViewSupplements(silent);
 
-    // Auto-pop firewall confirmation right after desktop/CLI template finishes downloading on Windows
+    // Resume one-click auto-prepare pipeline OR auto-pop firewall confirmation right after template download finishes
     const dlJustDone = (prevDl && !dlSt.running && dlSt.ok === true) || (prevCliDl && !cliDlSt.running && cliDlSt.ok === true);
-    if (dlJustDone && STATE.data.platform === "windows") {
-      const s = activeSlot();
-      if (s && s.exe_ready && !s.firewall.ok) {
-        maybeAutoPromptFirewall(s.id, "官方受保护客户端已下载并同步完毕，请点击确认立即弹出 Windows 管理员授权施加防火墙死锁。", "dl_done");
+    if (prevDl && !dlSt.running && dlSt.ok === false && STATE.autoPrepareSlotId) {
+      STATE.autoPrepareSlotId = null;
+    }
+    if (dlJustDone) {
+      if (STATE.autoPrepareSlotId) {
+        const targetSid = STATE.autoPrepareSlotId;
+        STATE.autoPrepareSlotId = null;
+        runAutoPrepareSlot(targetSid);
+      } else if (STATE.data.platform === "windows") {
+        const s = activeSlot();
+        if (s && s.exe_ready && !s.firewall.ok) {
+          maybeAutoPromptFirewall(s.id, "官方受保护客户端已下载并同步完毕，请点击确认立即弹出 Windows 管理员授权施加防火墙死锁。", "dl_done");
+        }
       }
     }
   } catch (e) {
@@ -282,7 +301,7 @@ function updateTopChrome() {
   document.getElementById("nbCleanup").textContent = resItems.length ? String(resItems.length) : "";
   const verEl = document.getElementById("brandVerBadge");
   if (verEl) {
-    verEl.textContent = (d.edition === "app" ? "App " : "Lite ") + "v" + String(d.version || "2.4").split(".").slice(0, 2).join(".");
+    verEl.textContent = (d.edition === "app" ? "App " : "Lite ") + "v" + String(d.version || "2.5").split(".").slice(0, 2).join(".");
   }
 
   const dot = document.getElementById("globalStatusDot");
@@ -418,7 +437,7 @@ function renderOverviewHTML() {
   if (!s) {
     return `<div class="empty-state">
       <div style="display:flex;justify-content:center">${renderShieldRadarSVG("standby")}</div>
-      <h2>欢迎使用 SBClaude v2.4 本地安全网络工作台</h2>
+      <h2>欢迎使用 SBClaude v2.5 本地安全网络工作台</h2>
       <p>为每个 Claude 桌面版与付费 CLI 提供独立沙箱、独立本地代理与内核级数学补集防火墙死锁。支持「自建直连节点」与「住宅 IP + 订阅中转链」，100% 离线安全运行。</p>
       <div class="action-bar" style="justify-content:center">
         <button class="btn primary" onclick="openSlotModal(null)">+ 新建首个隔离账号</button>
@@ -447,8 +466,25 @@ function renderOverviewHTML() {
   const diagHealthy = diag ? diag.healthy : (s.firewall.ok && !s.lock_state.locked && s.exe_ready);
   const diagIssues = diag ? diag.issue_count : 0;
 
+  // Expiring static IP banner (<= 7 days across any slot)
+  const expiringSlots = (d.slots || [])
+    .map(sl => ({ sl, days: daysUntil(sl.expire_at) }))
+    .filter(x => x.days !== null && x.days <= 7);
+
+  // Remaining one-click auto-setup steps (auto-hides completely once ready!)
+  const autoSteps = [];
+  if (!tpl.ready) autoSteps.push("下载官方桌面母版");
+  if (!s.exe_ready) autoSteps.push("同步隔离副本与自愈防封配置");
+  if (s.lock_state.locked) autoSteps.push("复检解锁");
+  if (!s.firewall.ok) autoSteps.push("弹出防火墙死锁确认");
+  const needsAutoPrep = !s.runtime.running && autoSteps.length > 0;
+
   return `
     ${renderSlotSelectorBar()}
+    ${expiringSlots.length ? `<div class="callout warn">
+      <div><strong>⏰ 静态住宅 IP 临期提醒：</strong>${expiringSlots.map(x => `「${esc(x.sl.name)}」(${esc(x.sl.expected_exit_ip)}) ${x.days <= 0 ? "已到期" : `仅剩 ${x.days} 天到期`}`).join("；")}，请提前续费或在备用池准备新 IP 防止突然断连。</div>
+      <button class="btn xs soft" onclick="switchView('routes')">前往线路池</button>
+    </div>` : ""}
 
     <!-- Top Asymmetric 12-Col Hero Bento -->
     <div class="bento-12">
@@ -533,7 +569,27 @@ function renderOverviewHTML() {
           </div>` : ""}
         </div>
 
-        ${s.lock_state.locked ? `<div class="callout err" style="margin-bottom:0"><div><strong>Fail-Closed 拉闸锁定：</strong>${esc(s.lock_state.reason || "")}</div><button class="btn xs primary" onclick="checkSlot('${esc(s.id)}', true)">复检解锁</button></div>` : ""}
+        ${needsAutoPrep ? `<div class="callout ok" style="margin-bottom:0">
+          <div style="flex:1">
+            <strong>✨ 一键省心自动配齐（还差 ${autoSteps.length} 步即可安全开用）</strong>
+            <div class="card-sub" style="margin-top:2px">自动依次完成：${esc(autoSteps.join(" ➔ "))} ➔ 安全启动桌面端${dl.running ? `（正在下载母版 ${Number(dl.percent || 5)}%...）` : ""}</div>
+          </div>
+          <button class="btn sm teal" onclick="runAutoPrepareSlot('${esc(s.id)}')" ${(STATE.autoPrepareRunning || dl.running) ? "disabled" : ""}>
+            ${(STATE.autoPrepareRunning || dl.running) ? "自动配齐中..." : "✨ 一键自动配齐并启动"}
+          </button>
+        </div>` : ""}
+
+        ${!s.logged_in.logged_in ? `<div class="callout info" style="margin-bottom:0">
+          <div style="flex:1">
+            <strong>🔗 新号/待登录快速接力（省去切页找粘贴框）</strong>
+            <div class="card-sub" style="margin-top:2px">在指纹浏览器完成网页授权后，右键复制「Open Claude」按钮的 <code>claude://...</code> 链接，点右侧一键读取剪贴板直接完成桌面端登录。</div>
+          </div>
+          <div class="action-bar">
+            <button class="btn xs primary" onclick="pasteAndDeliverClaudeUri('${esc(s.id)}')">📋 读取剪贴板 claude:// 一键登录</button>
+          </div>
+        </div>` : ""}
+
+        ${s.lock_state.locked ? `<div class="callout err" style="margin-bottom:0"><div><strong>Fail-Closed 拉闸锁定：</strong>${esc(s.lock_state.reason || "")}</div><button class="btn xs primary" onclick="unlockAndRestartSlot('${esc(s.id)}')">🔄 一键复检解锁并重启</button></div>` : ""}
       </div>
     </div>
 
@@ -909,7 +965,10 @@ function renderRoutesIpsTab(rt) {
           <h3 class="card-title">备用静态住宅 IP 池（${standby.length}）</h3>
           <div class="card-sub">提前录入加密保存，开新号时一键绑定，无需重复粘贴账号密码</div>
         </div>
-        <button class="btn sm soft" onclick="openPoolModal()">+ 添加备用 IP</button>
+        <div class="action-bar">
+          ${standby.length ? `<button class="btn sm blue" onclick="probeAllStandbyIps()" ${STATE.probingAllPool ? "disabled" : ""}>${STATE.probingAllPool ? "批量测活中..." : "⚡ 一键测活全部"}</button>` : ""}
+          <button class="btn sm soft" onclick="openPoolModal()">+ 添加备用 IP</button>
+        </div>
       </div>
       ${!standby.length ? `<div class="card-sub">备用池暂无静态住宅 IP。点击「+ 添加备用 IP」预先囤入干净家宽节点。</div>` : `
         <div class="grid-2">
@@ -917,13 +976,16 @@ function renderRoutesIpsTab(rt) {
             const g = it.geo || {};
             const cc = g.countryCode || "";
             const expD = daysUntil(it.expire_at);
+            const pr = STATE.standbyProbeMap[it.id] || null;
             return `<div class="route-card standby">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
                 <div>
                   <strong class="mono" style="font-size:15px;display:flex;align-items:center;gap:8px">${flagSvg(cc, true)} ${esc(it.expected_exit_ip)}</strong>
                   <div class="card-sub" style="margin-top:2px">${esc(it.label)}</div>
                 </div>
-                <span class="badge claude">备用未使用</span>
+                ${pr
+                  ? `<span class="badge ${pr.matched ? "teal" : "rose"}">${pr.matched ? `在线 ${pr.ms}ms` : (pr.probe_ok ? `出口漂移 ${esc(pr.ip)}` : "测活超时")}</span>`
+                  : `<span class="badge claude">备用未使用</span>`}
               </div>
               <div class="action-bar">
                 <span class="badge">${esc(cc || "待测")}${g.city ? " · " + esc(g.city) : ""}</span>
@@ -1765,16 +1827,31 @@ async function detectSlotExitIp() {
     const r = await api("/api/slot/detect_ip", { method: "POST", body: JSON.stringify(payload) });
     document.getElementById("fSlotExitIp").value = r.ip;
     if (r.geo && r.geo.timezone) document.getElementById("fSlotTz").value = r.geo.timezone;
-    toast(`实测出口成功：${r.ip} (${(r.geo && r.geo.countryCode) || "OK"}) ✅`);
+    const cc = String((r.geo && (r.geo.countryCode || r.geo.country)) || "").toUpperCase();
+    if (cc && COUNTRY_LANG_MAP[cc]) document.getElementById("fSlotLang").value = COUNTRY_LANG_MAP[cc];
+    toast(`实测出口成功：${r.ip} (${cc || "OK"}) ✅`);
   } catch (e) { toast("出口探测失败：" + e.message, true); }
   finally { btn.disabled = false; btn.textContent = "实测出口"; }
 }
 
 async function submitSlotModal() {
   const btn = document.getElementById("btnSaveSlot");
+  const prevTxt = btn ? btn.textContent : "保存隔离槽位";
   try {
-    const payload = buildSlotPayloadFromModal();
+    let payload = buildSlotPayloadFromModal();
     btn.disabled = true;
+    // Effortless automation: if user pasted proxy but left exit IP blank, auto-probe exit IP, timezone & locale first!
+    if (!payload.expected_exit_ip && !STATE.editingSlotId && !STATE.bindingPoolId) {
+      btn.textContent = "自动实测出口中...";
+      toast("未填写出口 IP，正在自动实测出口与时区...");
+      const det = await api("/api/slot/detect_ip", { method: "POST", body: JSON.stringify(payload) });
+      document.getElementById("fSlotExitIp").value = det.ip;
+      if (det.geo && det.geo.timezone) document.getElementById("fSlotTz").value = det.geo.timezone;
+      const cc = String((det.geo && (det.geo.countryCode || det.geo.country)) || "").toUpperCase();
+      if (cc && COUNTRY_LANG_MAP[cc]) document.getElementById("fSlotLang").value = COUNTRY_LANG_MAP[cc];
+      payload = buildSlotPayloadFromModal();
+    }
+    btn.textContent = "正在保存...";
     const r = await api("/api/slot/save", { method: "POST", body: JSON.stringify(payload) });
     closeModal("slotModal");
     STATE.selectedSlotId = r.slot.id;
@@ -1785,7 +1862,7 @@ async function submitSlotModal() {
       maybeAutoPromptFirewall(savedSlot.id, `账号「${savedSlot.name}」隔离副本已就绪，点击确认即可弹出 Windows 管理员授权施加防火墙死锁。`, "save_slot");
     }
   } catch (e) { toast("保存失败：" + e.message, true); }
-  finally { btn.disabled = false; }
+  finally { if (btn) { btn.disabled = false; btn.textContent = prevTxt; } }
 }
 
 function openPoolModal() {
@@ -1815,11 +1892,35 @@ async function submitPoolModal() {
       expected_exit_ip: document.getElementById("pExitIp").value.trim(),
       tz: document.getElementById("pTz").value.trim() || "America/Los_Angeles",
     };
+    if (!body.expected_exit_ip && body.upstream_raw) {
+      toast("未填写出口 IP，正在自动实测备用 IP...");
+      const det = await api("/api/slot/detect_ip", { method: "POST", body: JSON.stringify({ mode: body.mode, upstream_raw: body.upstream_raw }) });
+      body.expected_exit_ip = det.ip;
+      document.getElementById("pExitIp").value = det.ip;
+      if (det.geo && det.geo.timezone) {
+        body.tz = det.geo.timezone;
+        document.getElementById("pTz").value = det.geo.timezone;
+      }
+    }
     await api("/api/routes/save", { method: "POST", body: JSON.stringify(body) });
     closeModal("poolModal");
     toast("已加密存入备用静态住宅 IP 池 ✅");
     await refreshAll();
   } catch (e) { toast("保存失败：" + e.message, true); }
+}
+
+async function probeAllStandbyIps() {
+  if (STATE.probingAllPool) return;
+  STATE.probingAllPool = true;
+  renderCurrentView();
+  toast("正在并发实测全部备用静态住宅 IP 连通性与纯净度...");
+  try {
+    const r = await api("/api/routes/probe_all", { method: "POST", body: "{}" });
+    (r.results || []).forEach(it => { STATE.standbyProbeMap[it.id] = it; });
+    toast(`备用 IP 批量测活完成：${r.passed}/${r.total} 在线匹配 ✅`, r.failed > 0);
+    await fetchViewSupplements(false);
+  } catch (e) { toast("批量测活失败：" + e.message, true); }
+  finally { STATE.probingAllPool = false; renderCurrentView(); }
 }
 
 function bindPoolToNewSlot(poolId) {
@@ -1929,10 +2030,17 @@ function openFirewallPrompt(sid, opts = {}) {
   const reasonEl = document.getElementById("fwPromptReason");
   const portEl = document.getElementById("fwPromptPort");
   const btnEl = document.getElementById("btnConfirmFwPrompt");
+  const scWrap = document.getElementById("fwShortcutOptWrap");
+  const scChk = document.getElementById("chkFwCreateShortcuts");
   if (titleEl) titleEl.textContent = nextAction ? `🧱 施加防火墙死锁并继续启动 · ${s.name}` : `🧱 施加内核级防火墙死锁 · ${s.name}`;
   if (subEl) subEl.textContent = `槽位 ${s.id} · 当前状态：${(s.firewall && s.firewall.summary) || "未上锁"}`;
   if (reasonEl) reasonEl.innerHTML = `<div><strong>${esc(opts.reason || "当前槽位尚未完成防火墙死锁，确认后将立即触发 Windows 管理员授权（UAC）施加规则。")}</strong></div>`;
   if (portEl) portEl.textContent = String(s.local_port);
+  if (scWrap) {
+    const needShortcut = Boolean(STATE.data && !STATE.data.shortcuts_ready);
+    scWrap.style.display = needShortcut ? "flex" : "none";
+    if (scChk) scChk.checked = needShortcut;
+  }
   if (btnEl) {
     btnEl.disabled = false;
     btnEl.textContent = nextAction === "start_desktop"
@@ -1954,6 +2062,9 @@ async function confirmFirewallPrompt() {
   const { slotId, nextAction } = _fwPromptState;
   if (!slotId) return;
   const btn = document.getElementById("btnConfirmFwPrompt");
+  const scWrap = document.getElementById("fwShortcutOptWrap");
+  const scChk = document.getElementById("chkFwCreateShortcuts");
+  const wantShortcuts = Boolean(scWrap && scWrap.style.display !== "none" && scChk && scChk.checked);
   const prevTxt = btn ? btn.textContent : "";
   if (btn) { btn.disabled = true; btn.textContent = "等待 Windows 管理员授权..."; }
   try {
@@ -1965,6 +2076,12 @@ async function confirmFirewallPrompt() {
     } else {
       toast("内核级防火墙死锁施加完成 ✅");
     }
+    if (wantShortcuts) {
+      try {
+        await api("/api/env/create_shortcuts", { method: "POST", body: JSON.stringify({ takeover_unprotected: false }) });
+        toast("已顺便在桌面生成无黑框安全图标 ✅");
+      } catch (_e) {}
+    }
     await refreshAll();
     if (nextAction === "start_desktop") {
       await startDesktop(slotId, true);
@@ -1975,6 +2092,91 @@ async function confirmFirewallPrompt() {
     toast(e.message, true);
     if (btn) { btn.disabled = false; btn.textContent = prevTxt || "🧱 重试弹出管理员授权"; }
   }
+}
+
+async function runAutoPrepareSlot(sid) {
+  if (STATE.autoPrepareRunning) return;
+  const d = STATE.data;
+  const s = findSlotById(sid);
+  if (!d || !s) return;
+  STATE.autoPrepareRunning = true;
+  renderCurrentView();
+  try {
+    // 1. Download official Desktop template if missing (and auto-resume once download completes!)
+    if (!(d.template && d.template.ready)) {
+      STATE.autoPrepareSlotId = sid;
+      if (!(d.download_state && d.download_state.running)) {
+        await api("/api/template/download", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
+        toast("已自动开始经专属代理下载官方桌面母版，下完将自动进入上锁与启动...");
+      }
+      await refreshAll();
+      return;
+    }
+
+    // 2. Sync desktop copy, self-heal anti-leak env vars, unlock if locked, and flush DNS
+    if (!s.exe_ready || s.lock_state.locked) {
+      toast("正在自动同步隔离副本、自愈防封配置并刷新 DNS...");
+      await api("/api/slot/auto_fix", {
+        method: "POST",
+        body: JSON.stringify({ slot_id: sid, fix_firewall: false, fix_tz: false, flush_dns: true }),
+      });
+      await refreshAll();
+    }
+
+    // 3. Prompt firewall dead-lock if still unlocked, then auto-start Desktop!
+    const refreshed = findSlotById(sid);
+    if (refreshed && refreshed.firewall && !refreshed.firewall.ok) {
+      openFirewallPrompt(sid, {
+        reason: `「${refreshed.name}」的隔离客户端与防封配置已全部备齐！点下方确认允许 Windows UAC 后，将自动完成防火墙死锁并启动桌面端。`,
+        nextAction: "start_desktop",
+      });
+      return;
+    }
+
+    // 4. Everything ready -> launch Desktop directly!
+    await startDesktop(sid, true);
+  } catch (e) {
+    STATE.autoPrepareSlotId = null;
+    toast("自动配齐中止：" + e.message, true);
+  } finally {
+    STATE.autoPrepareRunning = false;
+    renderCurrentView();
+  }
+}
+
+async function pasteAndDeliverClaudeUri(sid) {
+  try {
+    const clip = (await navigator.clipboard.readText()).trim();
+    if (!clip || !clip.toLowerCase().startsWith("claude://")) {
+      toast("剪贴板中未检测到 claude:// 开头链接（请先在指纹浏览器右键复制 Open Claude 链接）", true);
+      return;
+    }
+    const s = findSlotById(sid);
+    if (s && !s.runtime.running) {
+      toast("检测到桌面端尚未运行，请先点「安全启动桌面端」后再投递链接", true);
+      return;
+    }
+    await api("/api/slot/deliver_uri", { method: "POST", body: JSON.stringify({ slot_id: sid, uri: clip }) });
+    toast("已从剪贴板自动读取并定向投递 claude:// 登录回调 ✅");
+    refreshAll();
+  } catch (e) {
+    toast("自动读取剪贴板投递失败：" + e.message + "（也可在「网络防御 → 流量接管」手动粘贴）", true);
+  }
+}
+
+async function unlockAndRestartSlot(sid) {
+  toast("正在自动复检 6 维门禁并尝试解锁重启...");
+  try {
+    const r = await api("/api/slot/check", { method: "POST", body: JSON.stringify({ slot_id: sid, unlock: true }) });
+    const g = r.gate;
+    await refreshAll();
+    if (g && g.ok) {
+      toast("复检全绿已解锁，正在自动重启桌面端 ✅");
+      await startDesktop(sid, false);
+    } else {
+      toast(`复检未完全通过 (${g ? `${g.passed}/${g.total}` : "异常"})，请检查代理或防火墙`, true);
+    }
+  } catch (e) { toast("复检解锁失败：" + e.message, true); }
 }
 
 async function startDesktop(sid, skipFwPrompt = false) {

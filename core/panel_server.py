@@ -184,7 +184,7 @@ def build_sanitized_diagnostic_report(state: PanelState, slot_id: str = "") -> s
     slots = ov.get("slots") or []
     slot = next((s for s in slots if s["id"] == slot_id), slots[0] if slots else None)
     lines = [
-        "### SBClaude v2.4 脱敏诊断报告（已自动打码全部公网 IP，不含任何代理密码或账号邮箱）",
+        "### SBClaude v2.5 脱敏诊断报告（已自动打码全部公网 IP，不含任何代理密码或账号邮箱）",
         f"- **OS / Platform**: `{ov['platform']}` (`{sys.platform}`)",
         f"- **Python**: `{sys.version.split()[0]}`",
         f"- **Mihomo 就绪**: `{ov['mihomo_ready']}` | **严格模式**: `{ov['strict_mode']}` | **开机自启**: `{ov['autostart_enabled']}`",
@@ -213,6 +213,18 @@ def build_sanitized_diagnostic_report(state: PanelState, slot_id: str = "") -> s
     return _redact_public_ips("\n".join(lines))
 
 
+def _are_safe_shortcuts_ready() -> bool:
+    if platform_util.IS_WINDOWS:
+        home = os.path.expanduser("~")
+        return any(
+            os.path.isfile(os.path.join(d, "Claude 桌面版 (安全防护).lnk"))
+            for d in (os.path.join(home, "Desktop"), os.path.join(home, "OneDrive", "Desktop"))
+        )
+    if platform_util.IS_MACOS:
+        return os.path.isdir(os.path.expanduser("~/Applications/Claude 桌面版 (安全防护).app"))
+    return True
+
+
 def build_overview(state: PanelState) -> dict:
     slots = state.store.list_slots()
     default_slot = state.store.get_default_slot(prefs_path=state.prefs_json)
@@ -233,10 +245,11 @@ def build_overview(state: PanelState) -> dict:
 
     return {
         "ok": True,
-        "version": "2.4.2",
+        "version": "2.5.0",
         "edition": "app" if config.IS_FROZEN else "lite",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
         "host_os_kind": slot_browser_fp.current_host_os_kind(),
+        "shortcuts_ready": _are_safe_shortcuts_ready(),
         "repo_root": config.DATA_ROOT,
         "data_root": config.DATA_ROOT,
         "panel_url": f"http://{config.PANEL_HOST}:{state.port}/",
@@ -752,7 +765,7 @@ def make_handler(state: PanelState):
                     self._send_json(200, {
                         "ok": True,
                         "app": "SBClaude",
-                        "version": "2.4.2",
+                        "version": "2.5.0",
                         "edition": "app" if config.IS_FROZEN else "lite",
                         "pid": os.getpid(),
                         "port": state.port,
@@ -1358,6 +1371,49 @@ def make_handler(state: PanelState):
                         self._send_json(200, {"ok": bool(res.get("ok")), "slot_id": slot_id, "matched": res.get("ip") == slot["expected_exit_ip"], **res})
                         return
                     raise ValueError("请指定 pool_id 或 slot_id")
+
+                if path == "/api/routes/probe_all":
+                    items = state.ip_pool.list_items()
+                    def _probe_one(it: dict) -> dict:
+                        try:
+                            raw = state.ip_pool.decrypt_upstream_raw(it)
+                            res = slot_guard.detect_mihomo_exit_ip(raw) if it.get("mode") == "mihomo" else slot_guard.detect_upstream_exit_ip(raw)
+                            return {
+                                "id": it["id"],
+                                "label": it["label"],
+                                "expected_exit_ip": it["expected_exit_ip"],
+                                "probe_ok": bool(res.get("ok")),
+                                "matched": bool(res.get("ok")) and res.get("ip") == it["expected_exit_ip"],
+                                "ip": res.get("ip") or "",
+                                "ms": int(res.get("ms") or 0),
+                                "purity_label": ((res.get("geo") or {}).get("purity_label") or ""),
+                                "error": str(res.get("error") or ""),
+                            }
+                        except Exception as exc:
+                            return {
+                                "id": it["id"],
+                                "label": it["label"],
+                                "expected_exit_ip": it["expected_exit_ip"],
+                                "probe_ok": False,
+                                "matched": False,
+                                "ip": "",
+                                "ms": 0,
+                                "purity_label": "",
+                                "error": str(exc),
+                            }
+                    results: list[dict] = []
+                    if items:
+                        with ThreadPoolExecutor(max_workers=min(3, len(items))) as ex:
+                            results = list(ex.map(_probe_one, items))
+                    passed = sum(1 for r in results if r["matched"])
+                    self._send_json(200, {
+                        "ok": True,
+                        "total": len(results),
+                        "passed": passed,
+                        "failed": len(results) - passed,
+                        "results": results,
+                    })
+                    return
 
                 if path == "/api/routes/remove":
                     iid = str(body.get("id") or "").strip()

@@ -780,10 +780,13 @@ rules:
                 h = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(h["ok"])
                 self.assertEqual(h["app"], "SBClaude")
+                self.assertEqual(h["version"], "2.5.0")
 
                 c.request("GET", "/api/overview")
                 ov = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(ov["ok"])
+                self.assertEqual(ov["version"], "2.5.0")
+                self.assertIsInstance(ov["shortcuts_ready"], bool)
 
                 c.request("GET", "/api/env/scan")
                 es = json.loads(c.getresponse().read().decode("utf-8"))
@@ -1003,6 +1006,15 @@ rules:
                 rsw_deny = c.getresponse()
                 rsw_deny.read()
                 self.assertEqual(rsw_deny.status, 400)
+
+                # v2.5 batch standby IP pool probe_all handles empty pool cleanly
+                c.request("POST", "/api/routes/probe_all", body="{}", headers={"Content-Type": "application/json"})
+                rpa = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(rpa["ok"])
+                self.assertEqual(rpa["total"], 0)
+                self.assertEqual(rpa["passed"], 0)
+                self.assertEqual(rpa["failed"], 0)
+                self.assertEqual(rpa["results"], [])
                 c.close()
             finally:
                 srv.shutdown()
@@ -1433,8 +1445,14 @@ proxy-groups:
         self.assertIn("function escJs(", app_js)
         self.assertIn("openArchiveFolder('${escJs(ar.path)}')", app_js)
         self.assertIn('id="fwPromptModal"', idx_html)
+        self.assertIn('id="chkFwCreateShortcuts"', idx_html)
         self.assertIn("function openFirewallPrompt(", app_js)
         self.assertIn("async function confirmFirewallPrompt(", app_js)
+        self.assertIn("async function runAutoPrepareSlot(", app_js)
+        self.assertIn("async function pasteAndDeliverClaudeUri(", app_js)
+        self.assertIn("async function unlockAndRestartSlot(", app_js)
+        self.assertIn("async function probeAllStandbyIps(", app_js)
+        self.assertIn("COUNTRY_LANG_MAP", app_js)
 
         # 5) Exact token matching prevents `slot-1` from killing sibling `slot-10` watchdog/guardian
         self.assertTrue(slot_watchdog._cmd_matches_slot_flag("python slot_watchdog.py --slot slot-1 --guard-only", "slot-1"))

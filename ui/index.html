@@ -33,7 +33,7 @@
         </div>
         <div class="brand-meta">
           <span class="brand-word">SBClaude</span>
-          <span class="brand-ver" id="brandVerBadge">v2.4</span>
+          <span class="brand-ver" id="brandVerBadge">v2.5</span>
         </div>
       </div>
 
@@ -359,10 +359,14 @@
       <button class="icon-close" onclick="closeModal('fwPromptModal')" aria-label="关闭">&times;</button>
     </div>
     <div class="callout info" id="fwPromptReason" style="margin-bottom:12px"></div>
-    <div class="card-sub" style="line-height:1.65;margin-bottom:6px">
-      点击下方确认按钮后，系统将弹出 <strong>Windows 管理员授权（UAC）弹窗</strong>，请点 <strong>「是」</strong>。<br/>
+    <div class="card-sub" style="line-height:1.65;margin-bottom:10px">
+      点击下方确认按钮后，系统将弹出 <strong>管理员授权（Windows UAC / macOS 密码）弹窗</strong>，请允许执行。<br/>
       本规则仅锁定当前槽位专属程序（仅放行 <code>127.0.0.1:<span id="fwPromptPort">-</span></code>），绝不影响你的日常浏览器或其他软件。
     </div>
+    <label id="fwShortcutOptWrap" style="display:none;align-items:center;gap:8px;font-size:12.5px;font-weight:700;color:var(--ink-2);padding:8px 11px;border-radius:10px;background:var(--surface-tint);border:1px solid var(--border);margin-bottom:6px;cursor:pointer">
+      <input type="checkbox" id="chkFwCreateShortcuts" checked />
+      <span>顺便在桌面生成无黑框「Claude 桌面版 (安全防护)」快捷图标（首次推荐）</span>
+    </label>
     <div class="modal-foot">
       <button type="button" class="btn ghost" onclick="closeModal('fwPromptModal')">暂不</button>
       <button type="button" class="btn primary" id="btnConfirmFwPrompt" onclick="confirmFirewallPrompt()">🧱 确认并弹出管理员授权</button>
