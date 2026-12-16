@@ -224,8 +224,21 @@ def compare_os_tz_with_exit_geo(os_info: dict, exit_geo: dict | None) -> dict:
     }
 
 
-def open_app_window(url: str) -> bool:
+def build_internal_cmd(module_name: str, extra_args: list[str] | None = None, *, frozen_override: bool | None = None) -> list[str]:
+    """Build subprocess argv for internal SBClaude workers in both Lite source mode and Frozen Desktop App mode."""
+    args = [str(x) for x in (extra_args or [])]
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen_override is None else bool(frozen_override)
+    if is_frozen:
+        return [sys.executable, f"--internal-{module_name}", *args]
+    core_dir = os.path.dirname(os.path.abspath(__file__))
+    return [get_pythonw_exe(), os.path.join(core_dir, f"{module_name}.py"), *args]
+
+
+def open_app_window(url: str, *, prefer_browser: bool = False) -> bool:
     """Open the control panel in a chromeless standalone app window if Edge/Chrome is installed, else default browser."""
+    if prefer_browser:
+        webbrowser.open(url)
+        return True
     if IS_WINDOWS:
         browser_candidates = [
             os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Microsoft", "Edge", "Application", "msedge.exe"),
@@ -237,7 +250,7 @@ def open_app_window(url: str) -> bool:
             if exe and os.path.isfile(exe):
                 try:
                     subprocess.Popen(
-                        [exe, f"--app={url}", "--window-size=1120,820"],
+                        [exe, f"--app={url}", "--window-size=1340,860"],
                         creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
                     )
                     return True
@@ -251,7 +264,7 @@ def open_app_window(url: str) -> bool:
         for exe in mac_browsers:
             if os.path.isfile(exe):
                 try:
-                    subprocess.Popen([exe, f"--app={url}", "--window-size=1120,820"])
+                    subprocess.Popen([exe, f"--app={url}", "--window-size=1340,860"])
                     return True
                 except OSError:
                     pass
@@ -400,10 +413,14 @@ def get_autostart_enabled() -> bool:
 
 
 def set_autostart_enabled(enabled: bool, panel_script: str) -> bool:
+    is_frozen = bool(getattr(sys, "frozen", False))
     if IS_WINDOWS:
         import winreg
-        runner = get_pythonw_exe()
-        cmd = f'"{runner}" "{panel_script}" --no-browser'
+        if is_frozen:
+            cmd = f'"{sys.executable}" --internal-panel_server --no-browser'
+        else:
+            runner = get_pythonw_exe()
+            cmd = f'"{runner}" "{panel_script}" --no-browser'
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH) as k:
             if enabled:
                 winreg.SetValueEx(k, RUN_REG_NAME, 0, winreg.REG_SZ, cmd)
@@ -419,6 +436,11 @@ def set_autostart_enabled(enabled: bool, panel_script: str) -> bool:
         plist = os.path.join(agents_dir, f"{MAC_LAUNCH_AGENT_LABEL}.plist")
         if enabled:
             os.makedirs(agents_dir, exist_ok=True)
+            prog_args = (
+                f"    <string>{sys.executable}</string>\n    <string>--internal-panel_server</string>\n    <string>--no-browser</string>"
+                if is_frozen
+                else f"    <string>{sys.executable}</string>\n    <string>{panel_script}</string>\n    <string>--no-browser</string>"
+            )
             body = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -426,9 +448,7 @@ def set_autostart_enabled(enabled: bool, panel_script: str) -> bool:
   <key>Label</key><string>{MAC_LAUNCH_AGENT_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{sys.executable}</string>
-    <string>{panel_script}</string>
-    <string>--no-browser</string>
+{prog_args}
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><false/>

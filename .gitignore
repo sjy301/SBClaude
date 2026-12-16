@@ -9,6 +9,11 @@ runtime/
 ip_geo_cache.json
 app_prefs.json
 panel-crash.log
+build/
+dist/
+*.spec
+*.dmg
+*.icns
 *archive*/
 backup-shortcuts/
 .staging-*/

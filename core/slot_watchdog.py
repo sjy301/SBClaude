@@ -57,8 +57,11 @@ def bind_claude_uri_to_default_slot() -> tuple[bool, str]:
     if not platform_util.IS_WINDOWS:
         return False, "macOS 无需写入 Windows 注册表"
     import winreg
-    vbs = os.path.join(config.REPO_ROOT, "scripts", "windows", "Launch-Desktop-Silent.vbs")
-    expected = f'wscript.exe "{vbs}" "%1"'
+    if config.IS_FROZEN:
+        expected = f'"{sys.executable}" --internal-slot_watchdog --launch-default --uri "%1"'
+    else:
+        vbs = os.path.join(config.BUNDLE_DIR, "scripts", "windows", "Launch-Desktop-Silent.vbs")
+        expected = f'wscript.exe "{vbs}" "%1"'
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CLAUDE_URI_REG_PATH) as k:
         winreg.SetValueEx(k, "", 0, winreg.REG_SZ, expected)
     return True, expected
@@ -89,8 +92,8 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str
             f"$cli = @(Get-CimInstance Win32_Process -Filter \"Name='{cli_name}'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId); "
             f"$br = @(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe' OR Name='brave.exe'\" -ErrorAction SilentlyContinue | "
             f"Where-Object {{ $_.CommandLine -like '*{bdir_pat}*' }} | Select-Object -ExpandProperty ProcessId); "
-            f"$wd = @(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" -ErrorAction SilentlyContinue | "
-            f"Where-Object {{ $_.CommandLine -like '*slot_watchdog.py*' -and $_.CommandLine -like '*--slot {slot_id}*' -and $_.CommandLine -notlike '*--launch-cli*' }} | Select-Object -ExpandProperty ProcessId); "
+            f"$wd = @(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe' OR Name='SBClaude.exe'\" -ErrorAction SilentlyContinue | "
+            f"Where-Object {{ ($_.CommandLine -like '*slot_watchdog.py*' -or $_.CommandLine -like '*--internal-slot_watchdog*') -and $_.CommandLine -like '*--slot {slot_id}*' -and $_.CommandLine -notlike '*--launch-cli*' }} | Select-Object -ExpandProperty ProcessId); "
             f"Write-Output ('APP|' + ($app -join ',')); "
             f"Write-Output ('CLI|' + ($cli -join ',')); "
             f"Write-Output ('BR|' + ($br -join ',')); "
@@ -127,7 +130,7 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str
                 out["cli"].append(pid)
             elif paths["browser_data_dir"] in cmd:
                 out["browser"].append(pid)
-            elif "slot_watchdog.py" in cmd and f"--slot {slot_id}" in cmd and "--launch-cli" not in cmd:
+            elif ("slot_watchdog.py" in cmd or "--internal-slot_watchdog" in cmd) and f"--slot {slot_id}" in cmd and "--launch-cli" not in cmd:
                 out["watchdog"].append(pid)
     except Exception:
         pass
@@ -334,7 +337,7 @@ def _notify_user_and_open_panel(title: str, message: str) -> None:
     url = f"http://{config.PANEL_HOST}:{config.PANEL_PORT}/"
     try:
         if not slot_guard.is_local_port_open(config.PANEL_PORT, timeout=0.4):
-            subprocess.Popen([platform_util.get_pythonw_exe(), os.path.join(config.CORE_DIR, "panel_server.py")], cwd=config.REPO_ROOT)
+            subprocess.Popen(platform_util.build_internal_cmd("panel_server"), cwd=config.REPO_ROOT)
         else:
             platform_util.open_app_window(url)
     except Exception:
@@ -441,12 +444,13 @@ def launch_slot_isolated_browser(
     if not slot_guard.is_local_port_open(port, timeout=0.5):
         if slot.get("mode") == "external":
             raise RuntimeError(f"外部代理端口 127.0.0.1:{port} 未监听")
-        runner = platform_util.get_pythonw_exe()
-        wd_script = os.path.join(config.CORE_DIR, "slot_watchdog.py")
         kwargs: dict = {"cwd": config.REPO_ROOT}
         if platform_util.IS_WINDOWS:
             kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        subprocess.Popen([runner, wd_script, "--slot", sid, "--guard-only", "--slots-json", slots_json, "--slots-dir", slots_dir], **kwargs)
+        subprocess.Popen(
+            platform_util.build_internal_cmd("slot_watchdog", ["--slot", sid, "--guard-only", "--slots-json", slots_json, "--slots-dir", slots_dir]),
+            **kwargs,
+        )
         deadline = time.monotonic() + 12.0
         while time.monotonic() < deadline:
             if slot_guard.is_local_port_open(port, timeout=0.4):
@@ -496,12 +500,14 @@ def launch_slot_cli_terminal(slot: dict, cwd: str, *, slots_json: str = config.S
     if not slot_guard.is_local_port_open(port, timeout=0.5):
         if slot.get("mode") == "external":
             raise RuntimeError(f"外部代理端口 127.0.0.1:{port} 未监听")
-        runner = platform_util.get_pythonw_exe()
-        wd_script = os.path.join(config.CORE_DIR, "slot_watchdog.py")
         kwargs = {}
         if platform_util.IS_WINDOWS:
             kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        subprocess.Popen([runner, wd_script, "--slot", sid, "--guard-only", "--slots-json", slots_json, "--slots-dir", slots_dir], cwd=config.REPO_ROOT, **kwargs)
+        subprocess.Popen(
+            platform_util.build_internal_cmd("slot_watchdog", ["--slot", sid, "--guard-only", "--slots-json", slots_json, "--slots-dir", slots_dir]),
+            cwd=config.REPO_ROOT,
+            **kwargs,
+        )
         deadline = time.monotonic() + 12.0
         while time.monotonic() < deadline:
             if slot_guard.is_local_port_open(port, timeout=0.4):
@@ -819,7 +825,7 @@ def main() -> int:
             # No slots configured yet -> open the control panel cleanly instead of failing silently
             url = f"http://{config.PANEL_HOST}:{config.PANEL_PORT}/"
             if not slot_guard.is_local_port_open(config.PANEL_PORT, timeout=0.4):
-                subprocess.Popen([platform_util.get_pythonw_exe(), os.path.join(config.CORE_DIR, "panel_server.py")], cwd=config.REPO_ROOT)
+                subprocess.Popen(platform_util.build_internal_cmd("panel_server"), cwd=config.REPO_ROOT)
             else:
                 platform_util.open_app_window(url)
             return 0

@@ -1,4 +1,4 @@
-﻿﻿param(
+﻿param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^[a-z0-9][a-z0-9_-]{1,23}$')]
     [string]$SlotId,

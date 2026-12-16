@@ -18,6 +18,7 @@ jobs:
         shell: pwsh
         run: |
           python -B -m compileall -q core
+          python -B -m py_compile desktop_app.py packaging/build_app.py
           python -B -m unittest discover -s tests -p "test_*.py" -v
       - name: Verify Windows PowerShell scripts (UTF-8 BOM + AST + non-empty)
         shell: powershell
@@ -31,9 +32,10 @@ jobs:
             if ($e.Count -gt 0) { throw "AST error in $($ps1.Name): $($e | Out-String)" }
             Write-Output "[OK] $($ps1.Name) ($($b.Length) bytes)"
           }
-      - name: Verify Clash Verge Script.js syntax
+      - name: Verify JS syntax (UI + Clash Verge Script.js)
         shell: pwsh
         run: |
+          node --check ui/app.js
           node --check examples/clash-verge/Script.js
 
   test-macos:
@@ -46,15 +48,17 @@ jobs:
       - name: Compile Python modules & run unit tests on real Apple Silicon macOS
         run: |
           python3 -B -m compileall -q core
+          python3 -B -m py_compile desktop_app.py packaging/build_app.py
           python3 -B -m unittest discover -s tests -p "test_*.py" -v
       - name: Verify macOS shell scripts (non-empty + pure LF + bash -n)
         run: |
-          for f in start-macos.command scripts/macos/*.sh; do
+          for f in start-macos.command start-web-macos.command scripts/macos/*.sh; do
             if [ ! -s "$f" ]; then echo "Empty script: $f"; exit 1; fi
             if grep -q $'\r' "$f"; then echo "CR found in $f"; exit 1; fi
             bash -n "$f"
             echo "[OK] $f ($(wc -c < "$f") bytes)"
           done
-      - name: Verify Clash Verge Script.js syntax
+      - name: Verify JS syntax (UI + Clash Verge Script.js)
         run: |
+          node --check ui/app.js
           node --check examples/clash-verge/Script.js

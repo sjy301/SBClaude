@@ -1,32 +1,38 @@
-﻿﻿param(
-    [switch]$TakeoverUnprotected
+﻿param(
+    [switch]$TakeoverUnprotected,
+    [string]$AppExe = "",
+    [string]$DataRoot = ""
 )
 
 $ErrorActionPreference = 'Stop'
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$repoRoot = Split-Path -Parent (Split-Path -Parent $scriptDir)
-$iconPath = Join-Path $repoRoot "assets\claudeguard.ico"
-$panelVbs = Join-Path $repoRoot "启动-Claude保护台.vbs"
+$bundleRoot = Split-Path -Parent (Split-Path -Parent $scriptDir)
+$workRoot = if ($DataRoot) { $DataRoot } else { $bundleRoot }
+$iconPath = Join-Path $bundleRoot "assets\claudeguard.ico"
+$panelVbs = Join-Path $bundleRoot "启动-Claude保护台.vbs"
 $desktopVbs = Join-Path $scriptDir "Launch-Desktop-Silent.vbs"
 $desktopDir = [Environment]::GetFolderPath('Desktop')
 $wscriptExe = Join-Path $env:WINDIR "System32\wscript.exe"
 
-if (-not (Test-Path -LiteralPath $panelVbs)) {
+$useFrozenApp = ($AppExe -and (Test-Path -LiteralPath $AppExe))
+if (-not $useFrozenApp -and -not (Test-Path -LiteralPath $panelVbs)) {
     Write-Error "缺少启动脚本: $panelVbs"
     exit 1
 }
 
 $ws = New-Object -ComObject WScript.Shell
 
-function New-GuardShortcut([string]$lnkPath, [string]$vbsTarget, [string]$desc) {
+function New-GuardShortcut([string]$lnkPath, [string]$targetPath, [string]$argStr, [string]$desc) {
     $sc = $ws.CreateShortcut($lnkPath)
-    $sc.TargetPath = $wscriptExe
-    $sc.Arguments = "`"$vbsTarget`""
-    $sc.WorkingDirectory = $repoRoot
+    $sc.TargetPath = $targetPath
+    $sc.Arguments = $argStr
+    $sc.WorkingDirectory = $workRoot
     $sc.Description = $desc
     if (Test-Path -LiteralPath $iconPath) {
         $sc.IconLocation = "$iconPath,0"
+    } elseif ($useFrozenApp) {
+        $sc.IconLocation = "$AppExe,0"
     }
     $sc.Save()
 }
@@ -34,15 +40,20 @@ function New-GuardShortcut([string]$lnkPath, [string]$vbsTarget, [string]$desc) 
 $panelLnk = Join-Path $desktopDir "Claude 网络保护台.lnk"
 $appLnk = Join-Path $desktopDir "Claude 桌面版 (安全防护).lnk"
 
-New-GuardShortcut $panelLnk $panelVbs "SBClaude 本地安全网络保护控制台（无黑框）"
-New-GuardShortcut $appLnk $desktopVbs "通过 SBClaude 6 维门禁安全启动 Claude 桌面版（无黑框）"
+if ($useFrozenApp) {
+    New-GuardShortcut $panelLnk $AppExe "" "SBClaude 原生桌面保护台（免装 Python）"
+    New-GuardShortcut $appLnk $AppExe "--internal-slot_watchdog --launch-default" "通过 SBClaude 6 维门禁安全启动 Claude 桌面版（无黑框）"
+} else {
+    New-GuardShortcut $panelLnk $wscriptExe "`"$panelVbs`"" "SBClaude 本地安全网络保护控制台（无黑框）"
+    New-GuardShortcut $appLnk $wscriptExe "`"$desktopVbs`"" "通过 SBClaude 6 维门禁安全启动 Claude 桌面版（无黑框）"
+}
 
 Write-Output "[OK] 已生成桌面图标: $panelLnk"
 Write-Output "[OK] 已生成桌面图标: $appLnk"
 
 if ($TakeoverUnprotected) {
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-    $backupDir = Join-Path $repoRoot "backup-shortcuts\$stamp"
+    $backupDir = Join-Path $workRoot "backup-shortcuts\$stamp"
     $roots = @(
         $desktopDir,
         (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs")
@@ -61,7 +72,11 @@ if ($TakeoverUnprotected) {
                         New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
                         $bakPath = Join-Path $backupDir ("${replaced}_" + $_.Name)
                         Move-Item -LiteralPath $lnk -Destination $bakPath -Force
-                        New-GuardShortcut $lnk $desktopVbs "已由 SBClaude 自动接管为受保护安全启动入口"
+                        if ($useFrozenApp) {
+                            New-GuardShortcut $lnk $AppExe "--internal-slot_watchdog --launch-default" "已由 SBClaude 自动接管为受保护安全启动入口"
+                        } else {
+                            New-GuardShortcut $lnk $wscriptExe "`"$desktopVbs`"" "已由 SBClaude 自动接管为受保护安全启动入口"
+                        }
                         $replaced++
                         Write-Output "[Takeover] 已归档旧快捷方式并接管: $lnk -> $bakPath"
                     }

@@ -33,7 +33,7 @@
         </div>
         <div class="brand-meta">
           <span class="brand-word">SBClaude</span>
-          <span class="brand-ver">v2.1</span>
+          <span class="brand-ver" id="brandVerBadge">v2.2</span>
         </div>
       </div>
 
@@ -301,6 +301,27 @@
     <div class="modal-foot">
       <button type="button" class="btn ghost" onclick="closeModal('subModal')">取消</button>
       <button type="button" class="btn primary" id="btnSaveSub" onclick="submitSubModal()">加密导入</button>
+    </div>
+  </div>
+</div>
+
+<!-- Launch CLI Working Directory Modal (WebView2/WKWebView safe replacement for window.prompt) -->
+<div class="modal-backdrop" id="cliModal" onclick="if(event.target===this)closeModal('cliModal')">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div>
+        <h3>启动受保护 Claude Code CLI 终端</h3>
+        <div class="modal-sub">将自动注入本槽位 20+ 项防封代理变量与专属锁墙副本，杜绝终端流量走本地直连</div>
+      </div>
+      <button class="icon-close" onclick="closeModal('cliModal')" aria-label="关闭">&times;</button>
+    </div>
+    <div class="field">
+      <label>项目工作目录路径（留空默认打开用户主目录）</label>
+      <input id="fCliCwd" placeholder="例如：D:\Projects\my-app 或 /Users/name/projects/my-app" />
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn ghost" onclick="closeModal('cliModal')">取消</button>
+      <button type="button" class="btn primary" id="btnConfirmCli" onclick="submitCliLaunchModal()">&gt;_ 打开受保护终端</button>
     </div>
   </div>
 </div>

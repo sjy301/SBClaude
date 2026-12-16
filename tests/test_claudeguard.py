@@ -1064,6 +1064,30 @@ proxy-groups:
             http_srv.server_close()
             tcp_srv.close()
 
+    def test_v22_desktop_app_dispatcher_and_self_test(self):
+        # Verify build_internal_cmd handles both Lite source mode and Frozen App mode
+        cmd_lite = platform_util.build_internal_cmd("slot_watchdog", ["--slot", "slot-1"], frozen_override=False)
+        self.assertTrue(cmd_lite[1].endswith("slot_watchdog.py"))
+        self.assertEqual(cmd_lite[2:], ["--slot", "slot-1"])
+
+        cmd_frozen = platform_util.build_internal_cmd("slot_watchdog", ["--slot", "slot-1"], frozen_override=True)
+        self.assertEqual(cmd_frozen[0], sys.executable)
+        self.assertEqual(cmd_frozen[1:], ["--internal-slot_watchdog", "--slot", "slot-1"])
+
+        # Verify desktop_app.py --internal-self-test passes cleanly
+        sys.path.insert(0, REPO_ROOT)
+        try:
+            import desktop_app
+            self.assertEqual(desktop_app.main(["--internal-self-test"]), 0)
+        finally:
+            if REPO_ROOT in sys.path:
+                sys.path.remove(REPO_ROOT)
+
+        # Verify Windows shortcut scanner explicitly forces UTF-8 console output (no Chinese mojibake)
+        with open(os.path.join(CORE_DIR, "env_cleaner.py"), "r", encoding="utf-8") as f:
+            ec_src = f.read()
+        self.assertIn("[System.Text.Encoding]::UTF8", ec_src)
+
     def test_repo_privacy_sanitization(self):
         """Assert ZERO real secrets, private keys, personal paths, or non-allowlisted public IPs exist anywhere in the repo."""
         allowed_ips = {

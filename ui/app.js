@@ -257,6 +257,10 @@ function updateTopChrome() {
   document.getElementById("nbRoutes").textContent = String(slots.length + (d.ip_pool_count || 0));
   document.getElementById("nbNetwork").textContent = lockedCnt > 0 ? "锁" : "";
   document.getElementById("nbCleanup").textContent = resItems.length ? String(resItems.length) : "";
+  const verEl = document.getElementById("brandVerBadge");
+  if (verEl) {
+    verEl.textContent = (d.edition === "app" ? "App " : "Lite ") + "v" + String(d.version || "2.2").split(".").slice(0, 2).join(".");
+  }
 
   const dot = document.getElementById("globalStatusDot");
   const txt = document.getElementById("globalStatusText");
@@ -1416,8 +1420,9 @@ function renderCleanDiskTab(dk) {
       <div class="card-head">
         <div>
           <h3 class="card-title">磁盘总占用：${Number(dk.total_mb || 0).toFixed(1)} MB</h3>
-          <div class="card-sub">所有文件均收纳于 SBClaude 独立文件夹内，完全不污染系统盘</div>
+          <div class="card-sub">数据根目录：<span class="mono">${esc((STATE.data && STATE.data.data_root) || "")}</span></div>
         </div>
+        <button class="btn sm soft" onclick="openDataRootDir()">📁 打开数据总目录</button>
       </div>
       <div class="storage-bar">
         <div class="storage-seg-slots" style="width:${pSlots}%"></div>
@@ -1859,11 +1864,31 @@ async function stopSlot(sid) {
   try { await api("/api/slot/stop", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast("已安全停止该槽位进程"); refreshAll(); }
   catch (e) { toast(e.message, true); }
 }
-async function launchCliPrompt(sid) {
-  const cwd = prompt("请输入 Claude Code CLI 的项目工作目录（留空则使用用户主目录）：", STATE.inputs.cliCwd || "");
-  if (cwd === null) return;
-  STATE.inputs.cliCwd = cwd.trim();
-  try { const r = await api("/api/slot/launch_cli", { method: "POST", body: JSON.stringify({ slot_id: sid, cwd: STATE.inputs.cliCwd }) }); toast(`已启动受保护 CLI 终端（${r.cli_exe}）✅`); refreshAll(); }
+let _cliTargetSlotId = "";
+function launchCliPrompt(sid) {
+  _cliTargetSlotId = sid;
+  const inp = document.getElementById("fCliCwd");
+  if (inp) inp.value = STATE.inputs.cliCwd || "";
+  openModal("cliModal");
+  setTimeout(() => { if (inp) inp.focus(); }, 60);
+}
+async function submitCliLaunchModal() {
+  const sid = _cliTargetSlotId;
+  if (!sid) return;
+  const btn = document.getElementById("btnConfirmCli");
+  const cwd = (document.getElementById("fCliCwd").value || "").trim();
+  STATE.inputs.cliCwd = cwd;
+  try {
+    btn.disabled = true;
+    const r = await api("/api/slot/launch_cli", { method: "POST", body: JSON.stringify({ slot_id: sid, cwd }) });
+    closeModal("cliModal");
+    toast(`已启动受保护 CLI 终端（${r.cli_exe}）✅`);
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+  finally { btn.disabled = false; }
+}
+async function openDataRootDir() {
+  try { await api("/api/env/open_data_dir", { method: "POST", body: "{}" }); toast("已打开 SBClaude 数据根目录 📁"); }
   catch (e) { toast(e.message, true); }
 }
 async function openIsolatedBrowser(sid) {

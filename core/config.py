@@ -12,32 +12,68 @@ import urllib.parse
 import uuid
 
 CORE_DIR = os.path.dirname(os.path.abspath(__file__))
-REPO_ROOT = os.path.dirname(CORE_DIR)
-SLOTS_DIR = os.path.join(REPO_ROOT, "slots")
-SLOTS_JSON = os.path.join(REPO_ROOT, "slots.json")
-IP_POOL_JSON = os.path.join(REPO_ROOT, "ip_pool.json")
-SUBSCRIPTIONS_JSON = os.path.join(REPO_ROOT, "subscriptions.json")
-PREFS_JSON = os.path.join(REPO_ROOT, "app_prefs.json")
-GEO_CACHE_FILE = os.path.join(REPO_ROOT, "ip_geo_cache.json")
-UI_DIR = os.path.join(REPO_ROOT, "ui")
-DEFAULT_DESKTOP_SOURCE = os.path.join(REPO_ROOT, "desktop-template")
-DEFAULT_CLI_SOURCE = os.path.join(REPO_ROOT, "cli-template")
-RUNTIME_DIR = os.path.join(REPO_ROOT, "runtime")
-ASSETS_DIR = os.path.join(REPO_ROOT, "assets")
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+
+
+def _resolve_bundle_and_data_dirs() -> tuple[str, str]:
+    """Resolve read-only BUNDLE_DIR and persistent writable DATA_ROOT for both Lite source & Frozen App."""
+    if not IS_FROZEN:
+        root = os.path.dirname(CORE_DIR)
+        return root, root
+
+    bundle_dir = str(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable))))
+    env_override = str(os.environ.get("SBCLAUDE_DATA_DIR") or "").strip()
+    if env_override:
+        os.makedirs(env_override, exist_ok=True)
+        return bundle_dir, os.path.abspath(env_override)
+
+    if sys.platform == "darwin":
+        data_root = os.path.expanduser("~/Library/Application Support/SBClaude")
+        os.makedirs(data_root, exist_ok=True)
+        return bundle_dir, data_root
+
+    # Windows / Linux portable app: prefer folder next to SBClaude.exe if writable, else LOCALAPPDATA
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    probe_file = os.path.join(exe_dir, f".sbclaude-write-probe-{os.getpid()}")
+    try:
+        with open(probe_file, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe_file)
+        return bundle_dir, exe_dir
+    except OSError:
+        fallback = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "SBClaude")
+        os.makedirs(fallback, exist_ok=True)
+        return bundle_dir, fallback
+
+
+BUNDLE_DIR, DATA_ROOT = _resolve_bundle_and_data_dirs()
+REPO_ROOT = DATA_ROOT
+SLOTS_DIR = os.path.join(DATA_ROOT, "slots")
+SLOTS_JSON = os.path.join(DATA_ROOT, "slots.json")
+IP_POOL_JSON = os.path.join(DATA_ROOT, "ip_pool.json")
+SUBSCRIPTIONS_JSON = os.path.join(DATA_ROOT, "subscriptions.json")
+PREFS_JSON = os.path.join(DATA_ROOT, "app_prefs.json")
+GEO_CACHE_FILE = os.path.join(DATA_ROOT, "ip_geo_cache.json")
+UI_DIR = os.path.join(BUNDLE_DIR, "ui")
+EXAMPLES_DIR = os.path.join(BUNDLE_DIR, "examples")
+DEFAULT_DESKTOP_SOURCE = os.path.join(DATA_ROOT, "desktop-template")
+DEFAULT_CLI_SOURCE = os.path.join(DATA_ROOT, "cli-template")
+RUNTIME_DIR = os.path.join(DATA_ROOT, "runtime")
+ASSETS_DIR = os.path.join(BUNDLE_DIR, "assets")
 
 sys.path.insert(0, CORE_DIR)
 import platform_util
 import secret_store
 
 BLOCKER_SCRIPT = (
-    os.path.join(REPO_ROOT, "scripts", "windows", "block-dirty-browser.cmd")
+    os.path.join(BUNDLE_DIR, "scripts", "windows", "block-dirty-browser.cmd")
     if platform_util.IS_WINDOWS
-    else os.path.join(REPO_ROOT, "scripts", "macos", "block-dirty-browser.sh")
+    else os.path.join(BUNDLE_DIR, "scripts", "macos", "block-dirty-browser.sh")
 )
-WIN_FW_SCRIPT = os.path.join(REPO_ROOT, "scripts", "windows", "Apply-Firewall-Lock.ps1")
-WIN_SHORTCUT_SCRIPT = os.path.join(REPO_ROOT, "scripts", "windows", "Create-Shortcuts.ps1")
-MAC_PF_SCRIPT = os.path.join(REPO_ROOT, "scripts", "macos", "apply_pf_lock.sh")
-MAC_APP_SCRIPT = os.path.join(REPO_ROOT, "scripts", "macos", "create_app_launchers.sh")
+WIN_FW_SCRIPT = os.path.join(BUNDLE_DIR, "scripts", "windows", "Apply-Firewall-Lock.ps1")
+WIN_SHORTCUT_SCRIPT = os.path.join(BUNDLE_DIR, "scripts", "windows", "Create-Shortcuts.ps1")
+MAC_PF_SCRIPT = os.path.join(BUNDLE_DIR, "scripts", "macos", "apply_pf_lock.sh")
+MAC_APP_SCRIPT = os.path.join(BUNDLE_DIR, "scripts", "macos", "create_app_launchers.sh")
 
 PANEL_HOST = "127.0.0.1"
 PANEL_PORT = 18865

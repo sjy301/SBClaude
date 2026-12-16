@@ -1,0 +1,84 @@
+name: Build Native Desktop App (Windows + macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing GitHub Release tag to attach built app packages to (e.g. v2.2.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install desktop packaging dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r packaging/requirements-desktop.txt
+      - name: Build & self-test Windows SBClaude.exe portable package
+        shell: pwsh
+        run: |
+          python -B packaging/build_app.py
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbclaude-windows-app
+          path: dist/SBClaude-Windows-*.zip
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install desktop packaging dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r packaging/requirements-desktop.txt
+      - name: Build & self-test macOS SBClaude.app DMG
+        run: |
+          python3 -B packaging/build_app.py
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbclaude-macos-app
+          path: dist/SBClaude-macOS-*.dmg
+          if-no-files-found: error
+
+  attach-release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built app packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: List packages & upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -lh release-assets/
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "SBClaude $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber

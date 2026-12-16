@@ -227,9 +227,11 @@ def build_overview(state: PanelState) -> dict:
 
     return {
         "ok": True,
-        "version": "2.1.0",
+        "version": "2.2.0",
+        "edition": "app" if config.IS_FROZEN else "lite",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
-        "repo_root": config.REPO_ROOT,
+        "repo_root": config.DATA_ROOT,
+        "data_root": config.DATA_ROOT,
         "panel_url": f"http://{config.PANEL_HOST}:{state.port}/",
         "host_route_ip": platform_util.get_local_route_ip(),
         "autostart_enabled": platform_util.get_autostart_enabled(),
@@ -524,13 +526,11 @@ def _start_slot_desktop(state: PanelState, slot: dict) -> dict:
     if lk["locked"]:
         raise RuntimeError(f"Fail-Closed 拦截：槽位已拉闸锁定（{lk['reason']}），请先复检解锁")
 
-    runner = platform_util.get_pythonw_exe()
-    wd_script = os.path.join(config.CORE_DIR, "slot_watchdog.py")
     kwargs: dict = {"cwd": config.REPO_ROOT}
     if platform_util.IS_WINDOWS:
         kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     proc = subprocess.Popen(
-        [runner, wd_script, "--slot", sid, "--slots-json", state.slots_json, "--slots-dir", state.slots_dir],
+        platform_util.build_internal_cmd("slot_watchdog", ["--slot", sid, "--slots-json", state.slots_json, "--slots-dir", state.slots_dir]),
         **kwargs,
     )
     deadline = time.monotonic() + 8.0
@@ -741,7 +741,14 @@ def make_handler(state: PanelState):
                     self.send_error(404)
                     return
                 if path == "/api/health":
-                    self._send_json(200, {"ok": True, "app": "SBClaude", "version": "2.1.0", "pid": os.getpid(), "port": state.port})
+                    self._send_json(200, {
+                        "ok": True,
+                        "app": "SBClaude",
+                        "version": "2.2.0",
+                        "edition": "app" if config.IS_FROZEN else "lite",
+                        "pid": os.getpid(),
+                        "port": state.port,
+                    })
                     return
                 if path == "/api/diagnostic/export":
                     sid = (qs.get("slot_id") or [""])[0]
@@ -796,7 +803,7 @@ def make_handler(state: PanelState):
                     if fn not in ("Script.js", "Merge.yaml"):
                         self._send_json(400, {"ok": False, "error": "仅支持查看 Script.js 或 Merge.yaml"})
                         return
-                    fp = os.path.join(config.REPO_ROOT, "examples", "clash-verge", fn)
+                    fp = os.path.join(config.EXAMPLES_DIR, "clash-verge", fn)
                     if not os.path.isfile(fp):
                         self._send_json(404, {"ok": False, "error": f"未找到规则模板: {fn}"})
                         return
@@ -1269,6 +1276,12 @@ def make_handler(state: PanelState):
                     self._send_json(200, res)
                     return
 
+                if path == "/api/env/open_data_dir":
+                    os.makedirs(config.DATA_ROOT, exist_ok=True)
+                    platform_util.open_folder_in_file_manager(config.DATA_ROOT)
+                    self._send_json(200, {"ok": True, "path": config.DATA_ROOT})
+                    return
+
                 if path == "/api/template/download":
                     with state.lock:
                         if state.dl_state.get("running"):
@@ -1371,6 +1384,8 @@ def make_handler(state: PanelState):
                     takeover = bool(body.get("takeover_unprotected"))
                     if platform_util.IS_WINDOWS:
                         cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", config.WIN_SHORTCUT_SCRIPT]
+                        if config.IS_FROZEN:
+                            cmd.extend(["-AppExe", sys.executable, "-DataRoot", config.DATA_ROOT])
                         if takeover:
                             cmd.append("-TakeoverUnprotected")
                         res = platform_util.run_quiet(cmd, timeout=20)
@@ -1407,6 +1422,7 @@ def main() -> int:
     parser.add_argument("--slots-json", default=config.SLOTS_JSON)
     parser.add_argument("--slots-dir", default=config.SLOTS_DIR)
     parser.add_argument("--no-browser", action="store_true", help="Run silently without opening app window")
+    parser.add_argument("--browser", action="store_true", help="Open directly in default web browser tab (Lite Web Edition)")
     parser.add_argument("--no-bg-audit", action="store_true", help="Disable background hunter & 30-min audit threads")
     args = parser.parse_args()
 
@@ -1425,7 +1441,7 @@ def main() -> int:
             pass
         if is_sbclaude:
             if not args.no_browser:
-                platform_util.open_app_window(url)
+                platform_util.open_app_window(url, prefer_browser=bool(args.browser))
             return 0
         msg = f"端口 {args.host}:{args.port} 已被其他程序占用，请关闭占用程序或使用 --port 指定其他端口启动 SBClaude。"
         if not args.no_browser and platform_util.IS_WINDOWS:
@@ -1442,7 +1458,7 @@ def main() -> int:
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     if not args.no_browser:
-        threading.Timer(0.4, lambda: platform_util.open_app_window(url)).start()
+        threading.Timer(0.4, lambda: platform_util.open_app_window(url, prefer_browser=bool(args.browser))).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

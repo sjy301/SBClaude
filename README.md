@@ -1,6 +1,7 @@
 # SBClaude — Claude 本地安全网络保护装置（Windows / macOS）
 
 [![Cross-Platform CI](https://github.com/sjy301/SBClaude/actions/workflows/ci.yml/badge.svg)](https://github.com/sjy301/SBClaude/actions/workflows/ci.yml)
+[![Build Native Desktop App](https://github.com/sjy301/SBClaude/actions/workflows/build-app.yml/badge.svg)](https://github.com/sjy301/SBClaude/actions/workflows/build-app.yml)
 
 > 开箱即用的本地 **Claude Desktop（桌面版）+ 付费 Claude Code CLI** 网络防封、防 IP 泄露与多账号同屏隔离装置。  
 > **单账号直接用，多账号一键扩展；全程无黑框，自带图形保护台与桌面快捷方式，零第三方 Python 依赖。**
@@ -25,9 +26,10 @@
 
 ---
 
-## 核心能力一览（v2.0 全新工作台）
+## 核心能力一览（v2.2 双版本 · 极简轻盈工作台）
 
-- **全新原创离线工作台 UI（v2.0）**：深焙侧边栏 + 温润陶白 Bento 卡片 + 动态星芒盾牌雷达动效（100% 离线零外部 CDN），6 大模块分区清晰：**概览台 / 账号中心 / 线路池 / 网络防御 / 环境清理 / 使用必读**。
+- **双版本交付（原生桌面 App + 轻量源码网页版）**：既可直接从 Releases 下载 **免装 Python 的 Windows `SBClaude.exe` 便携包 / macOS `SBClaude.app` DMG**，也可下载轻量源码版（<1 MB、0 第三方依赖）在应用窗口或普通浏览器中使用。
+- **全新悬浮顶栏轻盈 Studio 工作台**：顶部悬浮磨砂导航条 + 冰雾白 12 栏 Bento 布局 + 盾牌正下方 12 国矢量 SVG 国旗出口卡片 + 浅色事件日志时间轴（告别黑框、100% 离线零外部 CDN），自带概览台 **「⚡ 一键检测并修复」** 自愈舱，6 大分区：**概览台 / 账号中心 / 线路池 / 网络防御 / 环境清理 / 使用必读**。
 - **账号中心与本地额度可视化**：每张账号卡集中展示登录邮箱（自动识别 `profile/.claude.json`）、订阅等级（`Pro` / `Max` / `Free`）、**5 小时与每周额度进度条**（本地读取 + 经槽位专属代理安全刷新）、绑定出口 IP 与国家旗帜，以及**独立沙箱目录路径（`slots/<id>/`）、磁盘占用 MB 与一键打开文件夹**。
 - **静态住宅 IP 池 + 可选 Clash 中转订阅 + 自建节点直连三选一**：
   - **自建加密节点直连**：已有自建 VLESS-Reality / Hysteria2 / Trojan 节点的用户**无需导入任何机场订阅**，直接填写即可开跑。
@@ -66,35 +68,36 @@ flowchart LR
 
 ---
 
-## 快速上手（3 分钟完成）
+## 快速上手：双版本自由选择（App 独立版 & 轻量网页版）
 
-### 环境要求
-- **Windows 10 / 11** 或 **macOS (Apple Silicon / Intel)**
-- **Python 3.10+**（无需 `pip install` 任何第三方包）
-- 一条纯净、非受限地区的独立住宅代理（Clash YAML 节点或 `IP:端口:用户名:密码` 均可）
-- （可选）若使用「独立轻量 Mihomo 模式」，安装 Clash Verge 或将 `mihomo` 可执行文件放入 `runtime/` 目录即可自动识别；无 Mihomo 也可直接选「内置转发器模式」。
+SBClaude 从 **v2.2** 起共用同一套核心代码与轻盈工作台 UI，提供**两种使用形态**，功能 100% 一致：
 
-### Windows 启动步骤
-1. 双击根目录下的 **`启动-Claude保护台.vbs`**（全程无黑框，自动弹出独立保护台窗口）。
-2. （可选）双击 **`一键创建桌面快捷方式.bat`**，或在保护台点击 **「🧹 环境清理与快捷方式」→「🖥️ 生成桌面无黑框图标」**，即可在桌面生成：
-   - **`Claude 网络保护台`**
-   - **`Claude 桌面版 (安全防护)`**
-3. 在保护台点击 **「➕ 新建账号槽位」**：
-   - 粘贴住宅代理配置，点击 **「🔍 实测出口」** 自动识别出口公网 IP 与时区，保存初始化。
-4. 点击 **「⬇️ 下载官方桌面模板」**（付费 Claude Code 用户可同时点击 **「⬇️ 下载官方 CLI」**）。
-5. 点击 **「🧱 施加防火墙死锁」**（允许管理员 UAC 弹窗），确认 6 维绿灯后点击 **「🚀 受保护启动桌面端」**（或直接双击桌面图标）即可安全使用！
+| 版本 | 适合人群 | 获取方式 | 启动方式 |
+|---|---|---|---|
+| **版本 A：原生桌面 App 版（免装 Python）** | **纯小白 / 开箱即用** | 前往 [GitHub Releases](https://github.com/sjy301/SBClaude/releases) 下载 `SBClaude-Windows-x64.zip` 或 `SBClaude-macOS-arm64.dmg` | Windows 解压双击 **`SBClaude.exe`**；macOS 拖入应用程序双击 **`SBClaude.app`**（原生 WebView2 / WKWebView 窗口） |
+| **版本 B：轻量源码 / 网页版（< 1 MB，0 第三方依赖）** | 熟悉环境 / 希望浏览器直用或审计源码 | 下载仓库 Source `.zip` 或 `git clone`（需本机 Python 3.10+） | **应用窗**：双击 `启动-Claude保护台.vbs` / `start-macos.command`；**纯浏览器网页**：双击 `启动-网页轻量版.bat` / `start-web-macos.command` |
 
-### macOS 启动步骤
-1. 终端赋权并生成无终端窗口的原生 `.app` 图标：
-   ```bash
-   chmod +x start-macos.command scripts/macos/*.sh
-   bash scripts/macos/create_app_launchers.sh
-   ```
-2. 打开 `~/Applications/` 中的 **`Claude 网络保护台.app`**（或双击 `start-macos.command`），在保护台中完成新建槽位、下载官方 macOS 模板与一键启动。
-3. （可选）如需额外叠加系统级 Packet Filter 规则，可按保护台提示运行：
-   ```bash
-   sudo bash scripts/macos/apply_pf_lock.sh <slot_id> <local_port>
-   ```
+> [!NOTE]
+> **关于开源独立 App 首次运行提示**：由于个人开源项目未购买商业代码签名证书，Windows 首次双击 `SBClaude.exe` 若弹出 SmartScreen 蓝框，点击「更多信息 → 仍要运行」即可；macOS 首次打开 `SBClaude.app` 若提示「无法验证开发者」，请右键点击应用选「打开」或在终端执行 `xattr -cr /Applications/SBClaude.app`。如果介意未签名提示，直接使用**版本 B（纯源码轻量网页版）**即可。
+
+### 通用准备工作
+- **Windows 10 / 11** 或 **macOS (Apple Silicon / Intel)**（版本 A 免装 Python；版本 B 需 Python 3.10+，无需 `pip install`）
+- 一条纯净、非受限地区的独立静态住宅 IP（支持**自建 VLESS-Reality / Hysteria2 / Trojan 节点直连（免机场订阅）**，也支持导入 Clash 中转订阅自动拼装 `dialer-proxy` 链式落地）
+- （可选）若使用独立轻量 Mihomo 引擎，安装 Clash Verge 或将 `mihomo` 放入 `runtime/` 即可自动识别；无 Mihomo 也可直接选「零依赖桥接」模式。
+
+### 4 步完成安全防护
+1. **新建账号槽位**：点击右上角 **「+ 新建账号」**，按你的线路任选「自建直连节点」或「住宅 IP + 订阅中转链」，点击 **「实测出口」** 自动识别出口公网 IP、国家旗帜与时区。
+2. **下载官方受保护客户端（必须从此下载！）**：在概览台底部点击 **「⬇️ 下载 / 更新桌面版」**（付费 Claude Code 用户按需下载命令行工具）。**请勿使用官网默认安装包或客户端内自动更新**，否则会绕过防火墙死锁。
+3. **一键检测并施加防火墙死锁**：点击概览台 **「⚡ 一键检测并修复」**（Windows 请允许管理员 UAC 弹窗），自动自愈防封变量、刷新本机 DNS 缓存并施加内核级数学补集防火墙死锁。
+4. **同出口登录并启动**：点击 **「🌐 隔离浏览器」**（多号防关联强烈建议搭配 **AdsPower** 绑定 `127.0.0.1:端口`）完成登录，把 `claude://` 回调链接投递给对应槽位即可安全使用！
+
+### macOS 轻量版补充命令（仅版本 B 源码模式需要）
+```bash
+chmod +x start-macos.command start-web-macos.command scripts/macos/*.sh
+bash scripts/macos/create_app_launchers.sh
+# （可选）额外叠加系统级 PF 锚点规则：
+sudo bash scripts/macos/apply_pf_lock.sh <slot_id> <local_port>
+```
 
 ---
 
