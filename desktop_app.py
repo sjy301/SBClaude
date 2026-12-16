@@ -35,6 +35,15 @@ import slot_guard
 import slot_watchdog
 
 
+def _safe_write(stream, msg: str) -> None:
+    if stream is not None:
+        try:
+            stream.write(msg)
+            stream.flush()
+        except Exception:
+            pass
+
+
 def run_self_test() -> int:
     """Headless post-build smoke test verifying bundled assets, scripts, and live HTTP workbench."""
     required_files = [
@@ -47,7 +56,7 @@ def run_self_test() -> int:
     ]
     missing = [p for p in required_files if not os.path.isfile(p)]
     if missing:
-        sys.stderr.write(f"[SELF-TEST FAIL] Missing bundled resources: {missing}\n")
+        _safe_write(sys.stderr, f"[SELF-TEST FAIL] Missing bundled resources: {missing}\n")
         return 2
 
     with tempfile.TemporaryDirectory(prefix="sbclaude-selftest-") as tmp:
@@ -65,11 +74,12 @@ def run_self_test() -> int:
                 body = r.read()
                 c.close()
                 if r.status != 200 or len(body) < 16:
-                    sys.stderr.write(f"[SELF-TEST FAIL] {ep} -> HTTP {r.status} ({len(body)}B)\n")
+                    _safe_write(sys.stderr, f"[SELF-TEST FAIL] {ep} -> HTTP {r.status} ({len(body)}B)\n")
                     return 3
-            sys.stdout.write(
+            _safe_write(
+                sys.stdout,
                 f"[SELF-TEST OK] edition={'app' if config.IS_FROZEN else 'lite'} "
-                f"bundle={config.BUNDLE_DIR} data={config.DATA_ROOT}\n"
+                f"bundle={config.BUNDLE_DIR} data={config.DATA_ROOT}\n",
             )
             return 0
         finally:
@@ -105,7 +115,7 @@ def launch_desktop_gui() -> int:
                 import ctypes
                 ctypes.windll.user32.MessageBoxW(None, msg, "SBClaude 端口冲突", 0x10)
             else:
-                sys.stderr.write(msg + "\n")
+                _safe_write(sys.stderr, msg + "\n")
             return 1
 
         state = panel_server.PanelState(config.SLOTS_JSON, config.SLOTS_DIR, port)
@@ -173,5 +183,5 @@ if __name__ == "__main__":
                 _f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] DESKTOP APP FATAL:\n{traceback.format_exc()}\n")
         except OSError:
             pass
-        sys.stderr.write(f"SBClaude 启动异常: {_exc}\n")
+        _safe_write(sys.stderr, f"SBClaude 启动异常: {_exc}\n")
         sys.exit(1)

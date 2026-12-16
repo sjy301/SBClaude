@@ -36,9 +36,9 @@ CORE_HIDDEN_IMPORTS = [
 ]
 
 
-def _run(cmd: list[str], cwd: str = REPO_ROOT) -> None:
+def _run(cmd: list[str], cwd: str = REPO_ROOT, timeout: int | None = None) -> None:
     print("[BUILD]", " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=cwd, check=True)
+    subprocess.run(cmd, cwd=cwd, check=True, timeout=timeout)
 
 
 def _generate_macos_icns(png_path: str, out_icns: str) -> str:
@@ -102,7 +102,7 @@ def build_app() -> str:
     if is_win:
         built_dir = os.path.join(DIST_DIR, "SBClaude")
         built_exe = os.path.join(built_dir, "SBClaude.exe")
-        _run([built_exe, "--internal-self-test"], cwd=built_dir)
+        _run([built_exe, "--internal-self-test"], cwd=built_dir, timeout=45)
         # Include README.md & LICENSE beside SBClaude.exe
         for doc in ("README.md", "LICENSE"):
             src = os.path.join(REPO_ROOT, doc)
@@ -122,7 +122,7 @@ def build_app() -> str:
     if is_mac:
         app_bundle = os.path.join(DIST_DIR, "SBClaude.app")
         built_exe = os.path.join(app_bundle, "Contents", "MacOS", "SBClaude")
-        _run([built_exe, "--internal-self-test"], cwd=DIST_DIR)
+        _run([built_exe, "--internal-self-test"], cwd=DIST_DIR, timeout=45)
         arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
         out_dmg = os.path.join(DIST_DIR, f"SBClaude-macOS-{arch}.dmg")
         with tempfile.TemporaryDirectory(prefix="sbclaude-dmg-") as dmg_stage:

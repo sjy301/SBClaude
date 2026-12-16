@@ -1074,11 +1074,18 @@ proxy-groups:
         self.assertEqual(cmd_frozen[0], sys.executable)
         self.assertEqual(cmd_frozen[1:], ["--internal-slot_watchdog", "--slot", "slot-1"])
 
-        # Verify desktop_app.py --internal-self-test passes cleanly
+        # Verify desktop_app.py --internal-self-test passes cleanly (including Windows --windowed sys.stdout=None!)
         sys.path.insert(0, REPO_ROOT)
         try:
             import desktop_app
             self.assertEqual(desktop_app.main(["--internal-self-test"]), 0)
+            orig_out, orig_err = sys.stdout, sys.stderr
+            try:
+                sys.stdout = None
+                sys.stderr = None
+                self.assertEqual(desktop_app.main(["--internal-self-test"]), 0)
+            finally:
+                sys.stdout, sys.stderr = orig_out, orig_err
         finally:
             if REPO_ROOT in sys.path:
                 sys.path.remove(REPO_ROOT)
