@@ -33,7 +33,7 @@
         </div>
         <div class="brand-meta">
           <span class="brand-word">SBClaude</span>
-          <span class="brand-ver" id="brandVerBadge">v2.2</span>
+          <span class="brand-ver" id="brandVerBadge">v2.3</span>
         </div>
       </div>
 
@@ -322,6 +322,28 @@
     <div class="modal-foot">
       <button type="button" class="btn ghost" onclick="closeModal('cliModal')">取消</button>
       <button type="button" class="btn primary" id="btnConfirmCli" onclick="submitCliLaunchModal()">&gt;_ 打开受保护终端</button>
+    </div>
+  </div>
+</div>
+
+<!-- Fingerprint Browser Profile & One-Click Reset Modal -->
+<div class="modal-backdrop" id="fpModal" onclick="if(event.target===this)closeModal('fpModal')">
+  <div class="modal-card modal-lg">
+    <div class="modal-head">
+      <div>
+        <h3 id="fpModalTitle">🛡️ 系统自适应指纹浏览器档案</h3>
+        <div class="modal-sub" id="fpModalSub">按宿主机系统自动适配真机指纹（绝不跨系统伪装），启动后仅打开 ip.net.coffee 验收网络与指纹</div>
+      </div>
+      <button class="icon-close" onclick="closeModal('fpModal')" aria-label="关闭">&times;</button>
+    </div>
+
+    <div id="fpProfileBody">
+      <div class="card-sub" style="padding:18px 0">正在读取当前账号指纹档案...</div>
+    </div>
+
+    <div class="modal-foot">
+      <button type="button" class="btn ghost" onclick="closeModal('fpModal')">关闭</button>
+      <button type="button" class="btn primary" id="btnFpLaunch" onclick="launchFpFromModal()">🛡️ 启动指纹浏览器（打开 ip.net.coffee）</button>
     </div>
   </div>
 </div>

@@ -192,6 +192,7 @@ body {
 .btn.danger-soft:hover:not(:disabled) { background: var(--rose); border-color: var(--rose); color: #FFF; }
 .split-group { display: inline-flex; }
 .btn.split-left { border-top-right-radius: 0; border-bottom-right-radius: 0; border-right: 1px solid var(--border); }
+.btn.split-mid { border-radius: 0; border-right: 1px solid var(--border); }
 .btn.split-right { border-top-left-radius: 0; border-bottom-left-radius: 0; }
 
 /* Badges */
@@ -646,6 +647,42 @@ body {
 
 .prog-bar { height: 7px; border-radius: 999px; background: #E2E8F0; overflow: hidden; margin-top: 8px; }
 .prog-bar > div { height: 100%; background: var(--teal); transition: width 0.3s ease; }
+
+/* Fingerprint Browser Modal Grid & Recovery Box */
+.fp-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.fp-kv {
+  background: var(--surface-tint);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+.fp-kv.wide { grid-column: 1 / -1; }
+.fp-k { font-size: 11px; font-weight: 700; color: var(--muted); margin-bottom: 3px; }
+.fp-v { font-size: 12.5px; font-weight: 700; color: var(--ink); word-break: break-word; }
+.fp-reset-box {
+  background: #FFF9F5;
+  border: 1px solid var(--claude-border);
+  border-radius: 14px;
+  padding: 13px 15px;
+  margin-top: 12px;
+}
+.fp-reset-confirm {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--rose-soft);
+  border: 1px solid var(--rose-border);
+  color: #991B1B;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
 
 /* Modals & Light Code Viewer */
 .modal-backdrop {

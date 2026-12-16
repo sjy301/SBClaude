@@ -441,9 +441,12 @@ def fetch_exit_ip_geo(
             pass
     cached = cache.get(clean_ip)
     if isinstance(cached, dict) and (now - float(cached.get("ts", 0))) < 24 * 3600 and not geo_url_override:
-        return dict(cached)
+        out = dict(cached)
+        if not out.get("countryCode") and out.get("country"):
+            out["countryCode"] = out["country"]
+        return out
 
-    url = geo_url_override or f"http://ip-api.com/json/{clean_ip}?fields=status,countryCode,regionName,city,timezone,isp"
+    url = geo_url_override or f"http://ip-api.com/json/{clean_ip}?fields=status,countryCode,regionName,city,timezone,isp,lat,lon"
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname or "ip-api.com"
     port = parsed.port or 80
@@ -462,16 +465,21 @@ def fetch_exit_ip_geo(
         city = str(data.get("city") or "")
         tz = str(data.get("timezone") or "")
         isp = str(data.get("isp") or "")
+        lat = data.get("lat")
+        lon = data.get("lon")
         blocked = cc in config.BLOCKED_COUNTRIES
         entry = {
             "ok": not blocked,
             "blocked": blocked,
             "ip": clean_ip,
             "country": cc,
+            "countryCode": cc,
             "region": region,
             "city": city,
             "timezone": tz,
             "isp": isp,
+            "lat": lat,
+            "lon": lon,
             "summary": f"{cc} · {region}/{city} · {isp}".strip(" ·/"),
             "ts": now,
         }
@@ -503,7 +511,10 @@ def get_cached_geo(ip: str, cache_file: str | None = None) -> dict | None:
         with open(cache_file, "r", encoding="utf-8") as f:
             loaded = json.load(f)
         if isinstance(loaded, dict) and isinstance(loaded.get(ip), dict):
-            return dict(loaded[ip])
+            out = dict(loaded[ip])
+            if not out.get("countryCode") and out.get("country"):
+                out["countryCode"] = out["country"]
+            return out
     except Exception:
         pass
     return None

@@ -26,6 +26,7 @@ CORE_HIDDEN_IMPORTS = [
     "secret_store",
     "slot_account",
     "slot_audit",
+    "slot_browser_fp",
     "slot_guard",
     "slot_mihomo",
     "slot_proxy",

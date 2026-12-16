@@ -35,6 +35,7 @@ import platform_util
 import secret_store
 import slot_account
 import slot_audit
+import slot_browser_fp
 import slot_guard
 import slot_mihomo
 from slot_proxy import SlotProxyServer
@@ -937,6 +938,33 @@ rules:
                 rtrav = c.getresponse()
                 rtrav.read()
                 self.assertEqual(rtrav.status, 400)
+
+                # v2.3 fingerprint profile GET / update / one-click wipe & reset endpoints
+                c.request("GET", "/api/slot/fingerprint?slot_id=slot-1")
+                rfp = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(rfp["ok"])
+                self.assertEqual(rfp["check_url"], "https://ip.net.coffee")
+                self.assertEqual(rfp["fingerprint"]["os_kind"], slot_browser_fp.current_host_os_kind())
+                orig_seed = rfp["fingerprint"]["seed"]
+
+                c.request("POST", "/api/slot/fingerprint/update", body=json.dumps({"slot_id": "slot-1", "browser_pref": "edge"}), headers={"Content-Type": "application/json"})
+                rfpu = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(rfpu["ok"])
+                self.assertEqual(rfpu["fingerprint"]["browser_pref"], "edge")
+                self.assertEqual(rfpu["fingerprint"]["seed"], orig_seed)
+
+                # Drop fake cookie/cache file inside slot-1/browser-data and verify /reset wipes it + rolls new seed
+                bdir_1 = config.slot_paths("slot-1", sdir)["browser_data_dir"]
+                os.makedirs(os.path.join(bdir_1, "Default"), exist_ok=True)
+                dirty_cookie = os.path.join(bdir_1, "Default", "Cookies")
+                with open(dirty_cookie, "wb") as df:
+                    df.write(b"failed-signup-cookie-data")
+                c.request("POST", "/api/slot/fingerprint/reset", body=json.dumps({"slot_id": "slot-1", "relaunch": False}), headers={"Content-Type": "application/json"})
+                rfpr = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(rfpr["ok"])
+                self.assertFalse(os.path.exists(dirty_cookie))
+                self.assertEqual(rfpr["fingerprint"]["browser_pref"], "edge")
+                self.assertNotEqual(rfpr["fingerprint"]["seed"], orig_seed)
                 c.close()
             finally:
                 srv.shutdown()
@@ -1094,6 +1122,106 @@ proxy-groups:
         with open(os.path.join(CORE_DIR, "env_cleaner.py"), "r", encoding="utf-8") as f:
             ec_src = f.read()
         self.assertIn("[System.Text.Encoding]::UTF8", ec_src)
+
+    def test_v23_os_adaptive_fingerprint_browser_and_reset(self):
+        slot = {
+            "id": "slot-fp",
+            "name": "US Signup",
+            "mode": "external",
+            "local_port": 18255,
+            "expected_exit_ip": "8.8.8.8",
+            "tz": "America/Los_Angeles",
+            "lang": "en-US",
+        }
+        geo_us = {"ok": True, "country": "US", "countryCode": "US", "city": "Los Angeles", "timezone": "America/Los_Angeles", "lat": 34.0522, "lon": -118.2437}
+        geo_sg = {"ok": True, "country": "SG", "countryCode": "SG", "city": "Singapore", "timezone": "Asia/Singapore", "lat": 1.3521, "lon": 103.8198}
+
+        # 1) Strictly OS-adaptive: Windows gets Win32 + Direct3D11 ANGLE; macOS gets MacIntel + Apple Metal Retina 2x
+        fp_win = slot_browser_fp.generate_slot_fingerprint(slot, geo=geo_us, os_kind="windows", seed=123456)
+        self.assertEqual(fp_win["platform"], "Win32")
+        self.assertIn("Direct3D11", fp_win["webgl_renderer"])
+        self.assertNotIn("Apple", fp_win["webgl_renderer"])
+        self.assertEqual(fp_win["timezone"], "America/Los_Angeles")
+        self.assertEqual(fp_win["locale"], "en-US")
+        self.assertLessEqual(fp_win["device_memory"], 8)
+
+        fp_mac = slot_browser_fp.generate_slot_fingerprint(slot, geo=geo_sg, os_kind="macos", seed=123456)
+        self.assertEqual(fp_mac["platform"], "MacIntel")
+        self.assertIn("Apple M", fp_mac["webgl_renderer"])
+        self.assertNotIn("Direct3D11", fp_mac["webgl_renderer"])
+        self.assertEqual(fp_mac["device_pixel_ratio"], 2.0)
+        self.assertEqual(fp_mac["timezone"], "Asia/Singapore")
+        self.assertEqual(fp_mac["locale"], "en-SG")
+
+        # 2) Persistence & dynamic geo sync across reloads, plus deterministic stealth JS (no global leaks)
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = os.path.join(tmp, "slots")
+            fp1 = slot_browser_fp.ensure_slot_fingerprint(slot, slots_dir=sdir, geo=geo_us)
+            fp2 = slot_browser_fp.ensure_slot_fingerprint(slot, slots_dir=sdir, geo=geo_us)
+            self.assertEqual(fp1["seed"], fp2["seed"])
+            self.assertEqual(fp1["webgl_renderer"], fp2["webgl_renderer"])
+
+            init_js = slot_browser_fp.build_stealth_init_js(fp1)
+            self.assertIn(fp1["platform"], init_js)
+            self.assertIn("getBoundingClientRect", init_js)
+            self.assertIn("RTCPeerConnection", init_js)
+            self.assertNotIn("window.__sbclaude", init_js)
+
+            # 3) Default URL MUST be https://ip.net.coffee and NEVER auto-open claude.ai!
+            self.assertEqual(slot_browser_fp.DEFAULT_CHECK_URL, "https://ip.net.coffee")
+            args_direct = slot_watchdog.build_isolated_browser_args(slot, "chrome", slots_dir=sdir, fp=fp1)
+            self.assertEqual(args_direct[-1], "https://ip.net.coffee")
+            self.assertFalse(any("claude.ai" in a for a in args_direct))
+            self.assertNotIn("--enable-automation", args_direct)
+
+            # When CDP port is set, opens about:blank first & binds strictly to 127.0.0.1
+            args_cdp = slot_watchdog.build_isolated_browser_args(slot, "chrome", slots_dir=sdir, fp=fp1, cdp_port=45123)
+            self.assertIn("--remote-debugging-port=45123", args_cdp)
+            self.assertIn("--remote-debugging-address=127.0.0.1", args_cdp)
+            self.assertEqual(args_cdp[-1], "about:blank")
+
+            # 4) CDP command audit: MUST NEVER include Runtime.enable!
+            cmds = slot_browser_fp.build_target_cdp_commands(fp1, init_js, navigate_url="https://ip.net.coffee")
+            methods = [m for m, _ in cmds]
+            self.assertNotIn("Runtime.enable", methods)
+            self.assertIn("Page.addScriptToEvaluateOnNewDocument", methods)
+            self.assertIn("Emulation.setTimezoneOverride", methods)
+            self.assertIn("Emulation.setLocaleOverride", methods)
+            self.assertIn("Emulation.setGeolocationOverride", methods)
+            self.assertEqual(cmds[-1], ("Page.navigate", {"url": "https://ip.net.coffee"}))
+
+            # 5) Pure-stdlib RFC6455 WebSocket frame encode/decode round-trip (short & extended >126 bytes)
+            for msg in (b'{"id":1,"method":"Page.enable"}', b"A" * 512):
+                framed = slot_browser_fp.encode_ws_client_frame(msg, opcode=0x1, mask_key=b"\x12\x34\x56\x78")
+                decoded = slot_browser_fp.decode_ws_frame_from_bytes(framed)
+                self.assertIsNotNone(decoded)
+                op, payload, rem = decoded
+                self.assertEqual(op, 0x1)
+                self.assertEqual(payload, msg)
+                self.assertEqual(rem, b"")
+
+            # 6) One-click failed-signup browser reset wipes ONLY browser-data & rolls new seed while keeping desktop-data
+            paths = config.slot_paths("slot-fp", sdir)
+            os.makedirs(paths["user_data_dir"], exist_ok=True)
+            keep_desktop = os.path.join(paths["user_data_dir"], "keep.txt")
+            with open(keep_desktop, "w", encoding="utf-8") as f:
+                f.write("desktop-safe")
+            slot_watchdog.seed_isolated_browser_prefs(slot, slots_dir=sdir, fp=fp1)
+            pref_p = os.path.join(paths["browser_data_dir"], "Default", "Preferences")
+            self.assertTrue(os.path.isfile(pref_p))
+            with open(pref_p, "r", encoding="utf-8") as f:
+                seeded = json.load(f)
+            self.assertIn("US Signup", seeded["profile"]["name"])
+
+            rst = slot_watchdog.reset_slot_fingerprint_browser(slot, slots_dir=sdir, geo=geo_us, relaunch=False)
+            self.assertTrue(rst["ok"])
+            self.assertFalse(os.path.exists(pref_p))
+            self.assertTrue(os.path.isfile(keep_desktop))
+            self.assertNotEqual(rst["fingerprint"]["seed"], fp1["seed"])
+
+            # 7) Internal frozen dispatcher supports --internal-slot_browser_fp
+            cmd_fp = platform_util.build_internal_cmd("slot_browser_fp", ["--slot", "slot-fp"], frozen_override=True)
+            self.assertEqual(cmd_fp[1:], ["--internal-slot_browser_fp", "--slot", "slot-fp"])
 
     def test_repo_privacy_sanitization(self):
         """Assert ZERO real secrets, private keys, personal paths, or non-allowlisted public IPs exist anywhere in the repo."""

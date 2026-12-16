@@ -15,6 +15,7 @@ import ctypes
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -33,6 +34,7 @@ if sys.version_info < (3, 10):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 import platform_util
+import slot_browser_fp
 import slot_guard
 import slot_mihomo
 from slot_proxy import SlotProxyServer
@@ -92,18 +94,21 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str
             f"$cli = @(Get-CimInstance Win32_Process -Filter \"Name='{cli_name}'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId); "
             f"$br = @(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe' OR Name='brave.exe'\" -ErrorAction SilentlyContinue | "
             f"Where-Object {{ $_.CommandLine -like '*{bdir_pat}*' }} | Select-Object -ExpandProperty ProcessId); "
+            f"$fp = @(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe' OR Name='SBClaude.exe'\" -ErrorAction SilentlyContinue | "
+            f"Where-Object {{ ($_.CommandLine -like '*slot_browser_fp.py*' -or $_.CommandLine -like '*--internal-slot_browser_fp*') -and $_.CommandLine -like '*--slot {slot_id}*' }} | Select-Object -ExpandProperty ProcessId); "
             f"$wd = @(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe' OR Name='SBClaude.exe'\" -ErrorAction SilentlyContinue | "
             f"Where-Object {{ ($_.CommandLine -like '*slot_watchdog.py*' -or $_.CommandLine -like '*--internal-slot_watchdog*') -and $_.CommandLine -like '*--slot {slot_id}*' -and $_.CommandLine -notlike '*--launch-cli*' }} | Select-Object -ExpandProperty ProcessId); "
             f"Write-Output ('APP|' + ($app -join ',')); "
             f"Write-Output ('CLI|' + ($cli -join ',')); "
             f"Write-Output ('BR|' + ($br -join ',')); "
+            f"Write-Output ('FP|' + ($fp -join ',')); "
             f"Write-Output ('WD|' + ($wd -join ','))"
         )
         try:
             res = platform_util.run_quiet(["powershell.exe", "-NoProfile", "-Command", ps], timeout=6)
         except Exception:
-            return {"app": [], "cli": [], "browser": [], "watchdog": []}
-        out = {"app": [], "cli": [], "browser": [], "watchdog": []}
+            return {"app": [], "cli": [], "browser": [], "fp_guardian": [], "watchdog": []}
+        out = {"app": [], "cli": [], "browser": [], "fp_guardian": [], "watchdog": []}
         for ln in res.stdout.splitlines():
             if ln.startswith("APP|"):
                 out["app"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
@@ -111,12 +116,14 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str
                 out["cli"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
             elif ln.startswith("BR|"):
                 out["browser"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
+            elif ln.startswith("FP|"):
+                out["fp_guardian"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
             elif ln.startswith("WD|"):
                 out["watchdog"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
         return out
 
     # macOS / POSIX
-    out = {"app": [], "cli": [], "browser": [], "watchdog": []}
+    out = {"app": [], "cli": [], "browser": [], "fp_guardian": [], "watchdog": []}
     try:
         res = platform_util.run_quiet(["ps", "-axo", "pid=,command="], timeout=5)
         for ln in res.stdout.splitlines():
@@ -130,6 +137,8 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str
                 out["cli"].append(pid)
             elif paths["browser_data_dir"] in cmd:
                 out["browser"].append(pid)
+            elif ("slot_browser_fp.py" in cmd or "--internal-slot_browser_fp" in cmd) and f"--slot {slot_id}" in cmd:
+                out["fp_guardian"].append(pid)
             elif ("slot_watchdog.py" in cmd or "--internal-slot_watchdog" in cmd) and f"--slot {slot_id}" in cmd and "--launch-cli" not in cmd:
                 out["watchdog"].append(pid)
     except Exception:
@@ -192,11 +201,21 @@ def focus_slot_window(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> bool:
     return True
 
 
+def stop_slot_browser_processes(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> int:
+    """Terminate ONLY this slot's isolated fingerprint browser & CDP guardian (never touches user's daily browser)."""
+    pids = _list_slot_pids(slot_id, slots_dir)
+    killed = 0
+    for pid in pids.get("fp_guardian", []) + pids.get("browser", []):
+        if pid != os.getpid() and platform_util.kill_pid_tree(pid):
+            killed += 1
+    return killed
+
+
 def stop_slot_processes(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
     pids = _list_slot_pids(slot_id, slots_dir)
     killed = 0
-    for pid in pids["app"] + pids["cli"] + pids["browser"]:
-        if platform_util.kill_pid_tree(pid):
+    for pid in pids["app"] + pids["cli"] + pids["browser"] + pids.get("fp_guardian", []):
+        if pid != os.getpid() and platform_util.kill_pid_tree(pid):
             killed += 1
     for pid in pids["watchdog"]:
         if pid != os.getpid() and platform_util.kill_pid_tree(pid):
@@ -353,8 +372,8 @@ def _notify_user_and_open_panel(title: str, message: str) -> None:
         pass
 
 
-def seed_isolated_browser_prefs(slot: dict, slots_dir: str = config.SLOTS_DIR) -> str:
-    """Pre-seed isolated Chromium/Edge Default/Preferences to disable WebRTC non-proxied UDP, DNS prefetch, and geolocation."""
+def seed_isolated_browser_prefs(slot: dict, slots_dir: str = config.SLOTS_DIR, fp: dict | None = None) -> str:
+    """Pre-seed isolated Chromium/Edge Default/Preferences (WebRTC lock, DNS prefetch off, profile label, locale)."""
     paths = config.slot_paths(slot["id"], slots_dir)
     default_dir = os.path.join(paths["browser_data_dir"], "Default")
     os.makedirs(default_dir, exist_ok=True)
@@ -368,15 +387,22 @@ def seed_isolated_browser_prefs(slot: dict, slots_dir: str = config.SLOTS_DIR) -
                 prefs = loaded
         except Exception:
             prefs = {}
-    lang = str(slot.get("lang") or "en-US")
-    prefs.setdefault("intl", {})["accept_languages"] = f"{lang},en"
+    langs = (fp or {}).get("languages")
+    if isinstance(langs, list) and langs:
+        accept_langs = ",".join(str(x) for x in langs)
+    else:
+        lang = str((fp or {}).get("locale") or slot.get("lang") or "en-US")
+        accept_langs = f"{lang},en"
+    prefs.setdefault("intl", {})["accept_languages"] = accept_langs
     webrtc = prefs.setdefault("webrtc", {})
     webrtc["ip_handling_policy"] = "disable_non_proxied_udp"
     webrtc["multiple_routes_enabled"] = False
     webrtc["nonproxied_udp_enabled"] = False
     prefs.setdefault("dns_prefetching", {})["enabled"] = False
     prefs.setdefault("translate", {})["enabled"] = False
-    cvals = prefs.setdefault("profile", {}).setdefault("default_content_setting_values", {})
+    prof = prefs.setdefault("profile", {})
+    prof["name"] = f"SBClaude · {slot.get('name') or slot['id']} ({slot.get('expected_exit_ip', '')})"
+    cvals = prof.setdefault("default_content_setting_values", {})
     cvals["geolocation"] = 2
     cvals["notifications"] = 2
     with open(pref_path, "w", encoding="utf-8") as f:
@@ -387,22 +413,29 @@ def seed_isolated_browser_prefs(slot: dict, slots_dir: str = config.SLOTS_DIR) -
 def build_isolated_browser_args(
     slot: dict,
     browser_exe: str,
-    url: str = "https://claude.ai",
+    url: str = slot_browser_fp.DEFAULT_CHECK_URL,
     *,
     slots_dir: str = config.SLOTS_DIR,
+    fp: dict | None = None,
+    cdp_port: int = 0,
 ) -> list[str]:
-    """Build hardened Chromium/Edge CLI args for lightweight per-slot session/network/DNS/WebRTC isolation.
+    """Build hardened Chromium/Edge CLI args for per-slot OS-adaptive fingerprint isolation.
 
-    Note: Isolates cookies, storage, proxy route, remote DNS, WebRTC, QUIC, sync & extensions;
-    does NOT forge hardware Canvas/WebGL fingerprints (recommend AdsPower for high-value multi-account setups).
+    Defaults to opening `https://ip.net.coffee` (NEVER auto-opens `https://claude.ai`).
+    When `cdp_port > 0`, opens `about:blank` first so the stealth CDP guardian attaches and
+    applies `Emulation.*` + `Page.addScriptToEvaluateOnNewDocument` before navigating to `url`.
     """
     paths = config.slot_paths(slot["id"], slots_dir)
     port = int(slot["local_port"])
-    lang = str(slot.get("lang") or "en-US")
-    clean_url = str(url or "https://claude.ai").strip() or "https://claude.ai"
+    lang = str((fp or {}).get("locale") or slot.get("lang") or "en-US")
+    langs = (fp or {}).get("languages")
+    accept_lang = ",".join(str(x) for x in langs) if isinstance(langs, list) and langs else f"{lang},en"
+    win_w = int((fp or {}).get("window_width") or 1340)
+    win_h = int((fp or {}).get("window_height") or 860)
+    clean_url = str(url or slot_browser_fp.DEFAULT_CHECK_URL).strip() or slot_browser_fp.DEFAULT_CHECK_URL
     if not clean_url.lower().startswith(("https://", "http://")):
-        raise ValueError("仅允许在隔离浏览器中打开 http:// 或 https:// 链接")
-    return [
+        raise ValueError("仅允许在指纹浏览器中打开 http:// 或 https:// 链接")
+    args = [
         browser_exe,
         f"--user-data-dir={paths['browser_data_dir']}",
         f"--proxy-server=http://127.0.0.1:{port}",
@@ -412,30 +445,40 @@ def build_isolated_browser_args(
         "--enforce-webrtc-ip-permission-check",
         "--disable-quic",
         "--disable-features=AsyncDns,DnsOverHttps",
+        "--disable-blink-features=AutomationControlled",
         "--disable-background-networking",
         "--disable-sync",
         "--disable-extensions",
         "--no-first-run",
         "--no-default-browser-check",
+        f"--window-size={win_w},{win_h}",
         f"--lang={lang}",
-        f"--accept-lang={lang},en",
-        clean_url,
+        f"--accept-lang={accept_lang}",
     ]
+    if cdp_port > 0:
+        args.extend([
+            f"--remote-debugging-port={int(cdp_port)}",
+            "--remote-debugging-address=127.0.0.1",
+            "about:blank",
+        ])
+    else:
+        args.append(clean_url)
+    return args
 
 
 def launch_slot_isolated_browser(
     slot: dict,
-    url: str = "https://claude.ai",
+    url: str = slot_browser_fp.DEFAULT_CHECK_URL,
     *,
     slots_json: str = config.SLOTS_JSON,
     slots_dir: str = config.SLOTS_DIR,
+    browser_pref: str | None = None,
 ) -> dict:
-    """Fail-Closed launcher for a slot's lightweight isolated Chromium/Edge login browser."""
+    """Fail-Closed launcher for a slot's OS-adaptive built-in fingerprint browser (opens ip.net.coffee by default)."""
     sid = slot["id"]
     port = int(slot["local_port"])
-    browser_exe = platform_util.find_chromium_browser_exe()
-    if not browser_exe:
-        raise RuntimeError("未检测到本机 Chrome / Edge / Brave 浏览器，请先安装或使用 AdsPower")
+    paths = config.slot_paths(sid, slots_dir)
+    clean_url = str(url or slot_browser_fp.DEFAULT_CHECK_URL).strip() or slot_browser_fp.DEFAULT_CHECK_URL
 
     lk = slot_guard.get_lock_state(sid, slots_dir)
     if lk["locked"]:
@@ -461,23 +504,163 @@ def launch_slot_isolated_browser(
 
     probe = slot_guard.probe_exit_ip_via_local_port(port, timeout=10.0)
     if not probe.get("ok") or probe.get("ip") != slot["expected_exit_ip"]:
-        raise RuntimeError(f"打开隔离浏览器前出口校验失败: {probe.get('error') or probe.get('ip')}")
+        raise RuntimeError(f"打开指纹浏览器前出口校验失败: {probe.get('error') or probe.get('ip')}")
 
-    seed_isolated_browser_prefs(slot, slots_dir=slots_dir)
-    args = build_isolated_browser_args(slot, browser_exe, url=url, slots_dir=slots_dir)
+    geo = slot_guard.fetch_exit_ip_geo(port, probe["ip"])
+    if not geo.get("ok"):
+        geo = slot_guard.get_cached_geo(probe["ip"]) or geo
+
+    fp = slot_browser_fp.ensure_slot_fingerprint(slot, slots_dir=slots_dir, geo=geo, browser_pref=browser_pref)
+    browser_exe = platform_util.find_chromium_browser_exe(fp.get("browser_pref", "auto"))
+    if not browser_exe:
+        raise RuntimeError("未检测到本机 Chrome / Edge / Brave 浏览器，请先安装或使用 AdsPower")
+
+    # If a stale browser instance for THIS slot is already running without our fresh CDP port, keep it isolated cleanly
+    cdp_port = slot_browser_fp.find_free_loopback_port()
+    already_running = bool(_list_slot_pids(sid, slots_dir).get("browser"))
+    use_cdp = not already_running
+
+    seed_isolated_browser_prefs(slot, slots_dir=slots_dir, fp=fp)
+    args = build_isolated_browser_args(
+        slot,
+        browser_exe,
+        url=clean_url,
+        slots_dir=slots_dir,
+        fp=fp,
+        cdp_port=cdp_port if use_cdp else 0,
+    )
     env = build_slot_process_env(slot, slots_dir=slots_dir)
     kwargs = {"env": env}
     if platform_util.IS_WINDOWS:
         kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0)
-    subprocess.Popen(args, **kwargs)
-    slot_guard.append_slot_log(sid, f"[Browser] 已启动本槽位轻量隔离登录浏览器 ({os.path.basename(browser_exe)}, exit={probe['ip']})", "OK", slots_dir)
+    br_proc = subprocess.Popen(args, **kwargs)
+
+    cdp_attached = False
+    if use_cdp:
+        os.makedirs(paths["temp_dir"], exist_ok=True)
+        ready_file = os.path.join(paths["temp_dir"], f"fp-ready-{os.getpid()}-{cdp_port}.json")
+        try:
+            if os.path.exists(ready_file):
+                os.remove(ready_file)
+        except OSError:
+            pass
+        g_kwargs: dict = {"cwd": config.REPO_ROOT}
+        if platform_util.IS_WINDOWS:
+            g_kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen(
+            platform_util.build_internal_cmd(
+                "slot_browser_fp",
+                [
+                    "--slot", sid,
+                    "--cdp-port", str(cdp_port),
+                    "--slots-dir", slots_dir,
+                    "--browser-pid", str(br_proc.pid),
+                    "--url", clean_url,
+                    "--ready-file", ready_file,
+                ],
+            ),
+            **g_kwargs,
+        )
+        wait_until = time.monotonic() + 4.5
+        while time.monotonic() < wait_until:
+            if os.path.isfile(ready_file):
+                cdp_attached = True
+                try:
+                    os.remove(ready_file)
+                except OSError:
+                    pass
+                break
+            time.sleep(0.15)
+
+    slot_guard.append_slot_log(
+        sid,
+        f"[BrowserFP] 已启动 {fp['os_label']} 自适应指纹浏览器 ({os.path.basename(browser_exe)}, exit={probe['ip']}, tz={fp['timezone']}, cdp={'OK' if cdp_attached else 'REUSE'}, url={clean_url})",
+        "OK",
+        slots_dir,
+    )
     return {
         "ok": True,
         "browser": os.path.basename(browser_exe),
         "exit_ip": probe["ip"],
         "proxy": f"http://127.0.0.1:{port}",
-        "message": f"已通过独立出口 {probe['ip']} 启动轻量隔离浏览器（仅会话/IP/DNS/WebRTC隔离，多号仍建议搭配 AdsPower）",
+        "check_url": clean_url,
+        "cdp_attached": cdp_attached,
+        "fingerprint": fp,
+        "message": f"已通过独立出口 {probe['ip']} 启动 {fp['os_label']} 自适应指纹浏览器并打开 {clean_url}（已自动对齐时区 {fp['timezone']}）✅",
     }
+
+
+def reset_slot_fingerprint_browser(
+    slot: dict,
+    *,
+    slots_dir: str = config.SLOTS_DIR,
+    slots_json: str = config.SLOTS_JSON,
+    geo: dict | None = None,
+    relaunch: bool = False,
+) -> dict:
+    """One-click recovery for failed registrations: close ONLY this slot's browser, wipe browser-data, roll a fresh OS-adaptive fingerprint."""
+    sid = config.validate_slot_id(slot["id"])
+    paths = config.slot_paths(sid, slots_dir)
+    bdir = os.path.abspath(paths["browser_data_dir"])
+    slot_root = os.path.abspath(paths["root"])
+    if os.path.normcase(os.path.dirname(bdir)) != os.path.normcase(slot_root) or os.path.basename(bdir) != "browser-data":
+        raise RuntimeError("浏览器数据目录路径校验失败，拒绝清理")
+
+    killed = stop_slot_browser_processes(sid, slots_dir)
+    if killed:
+        time.sleep(0.55)
+
+    removed_entries = 0
+    if os.path.isdir(bdir):
+        last_err: Exception | None = None
+        for attempt in range(5):
+            try:
+                for entry in list(os.listdir(bdir)):
+                    full = os.path.join(bdir, entry)
+                    if os.path.isdir(full) and not os.path.islink(full):
+                        shutil.rmtree(full)
+                    else:
+                        os.unlink(full)
+                    removed_entries += 1
+                last_err = None
+                break
+            except OSError as exc:
+                last_err = exc
+                time.sleep(0.35)
+        if last_err is not None:
+            raise RuntimeError(f"仍有进程占用该槽位浏览器文件，请手动关闭其窗口后重试：{last_err}")
+    os.makedirs(bdir, exist_ok=True)
+
+    cached_geo = geo or slot_guard.get_cached_geo(slot.get("expected_exit_ip", ""))
+    new_fp = slot_browser_fp.ensure_slot_fingerprint(slot, slots_dir=slots_dir, geo=cached_geo, force_new=True)
+    slot_guard.append_slot_log(
+        sid,
+        f"[BrowserFP] 一键清空指纹浏览器并换新指纹完成 (closed={killed}, cleared={removed_entries}, seed={new_fp['seed_hex']}, gpu={new_fp['webgl_renderer'][:36]})",
+        "OK",
+        slots_dir,
+    )
+
+    result: dict = {
+        "ok": True,
+        "slot_id": sid,
+        "closed_processes": killed,
+        "cleared_entries": removed_entries,
+        "fingerprint": new_fp,
+        "relaunched": False,
+        "message": f"已清空本槽位浏览器 Cookie/缓存并换新 {new_fp['os_label']} 指纹（种子 {new_fp['seed_hex']}）✅",
+    }
+    if relaunch:
+        launch_res = launch_slot_isolated_browser(
+            slot,
+            url=slot_browser_fp.DEFAULT_CHECK_URL,
+            slots_json=slots_json,
+            slots_dir=slots_dir,
+        )
+        result["relaunched"] = True
+        result["launch"] = launch_res
+        result["fingerprint"] = launch_res.get("fingerprint") or new_fp
+        result["message"] = f"已清空旧数据、换新指纹（{new_fp['seed_hex']}）并重新打开 {slot_browser_fp.DEFAULT_CHECK_URL} ✅"
+    return result
 
 
 def launch_slot_cli_terminal(slot: dict, cwd: str, *, slots_json: str = config.SLOTS_JSON, slots_dir: str = config.SLOTS_DIR) -> dict:

@@ -38,6 +38,7 @@ import env_cleaner
 import platform_util
 import slot_account
 import slot_audit
+import slot_browser_fp
 import slot_guard
 import slot_mihomo
 import slot_watchdog
@@ -126,6 +127,7 @@ def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, 
     tz_cmp = platform_util.compare_os_tz_with_exit_geo(os_tz, geo)
     cnt_48h = slot_guard.get_exit_history_48h_count(sid, state.slots_dir)
     account_info = slot_account.read_slot_account_info(slot, state.slots_dir)
+    fp_info = slot_browser_fp.ensure_slot_fingerprint(slot, state.slots_dir, geo=geo)
     with state.lock:
         last_gate = state.last_gates.get(sid)
         last_audit = state.last_audits.get(sid)
@@ -142,6 +144,7 @@ def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, 
         "account_email": slot.get("account_email", ""),
         "expire_at": slot.get("expire_at", ""),
         "account": account_info,
+        "fingerprint": fp_info,
         "is_default": sid == default_slot_id,
         "exe_name": paths["exe_name"],
         "exe_ready": os.path.exists(paths["exe_path"]),
@@ -178,7 +181,7 @@ def build_sanitized_diagnostic_report(state: PanelState, slot_id: str = "") -> s
     slots = ov.get("slots") or []
     slot = next((s for s in slots if s["id"] == slot_id), slots[0] if slots else None)
     lines = [
-        "### SBClaude v2.0 脱敏诊断报告（已自动打码全部公网 IP，不含任何代理密码或账号邮箱）",
+        "### SBClaude v2.3 脱敏诊断报告（已自动打码全部公网 IP，不含任何代理密码或账号邮箱）",
         f"- **OS / Platform**: `{ov['platform']}` (`{sys.platform}`)",
         f"- **Python**: `{sys.version.split()[0]}`",
         f"- **Mihomo 就绪**: `{ov['mihomo_ready']}` | **严格模式**: `{ov['strict_mode']}` | **开机自启**: `{ov['autostart_enabled']}`",
@@ -227,9 +230,10 @@ def build_overview(state: PanelState) -> dict:
 
     return {
         "ok": True,
-        "version": "2.2.0",
+        "version": "2.3.0",
         "edition": "app" if config.IS_FROZEN else "lite",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
+        "host_os_kind": slot_browser_fp.current_host_os_kind(),
         "repo_root": config.DATA_ROOT,
         "data_root": config.DATA_ROOT,
         "panel_url": f"http://{config.PANEL_HOST}:{state.port}/",
@@ -240,6 +244,7 @@ def build_overview(state: PanelState) -> dict:
         "next_free_port": state.store.next_free_port(),
         "adspower_ready": bool(platform_util.find_adspower_exe()),
         "chromium_ready": bool(platform_util.find_chromium_browser_exe()),
+        "available_browsers": platform_util.list_installed_chromium_browsers(),
         "original_os_tz": str(config.load_prefs(state.prefs_json).get("original_os_tz") or ""),
         "mihomo_ready": os.path.isfile(slot_mihomo.CG_MIHOMO_EXE) or bool(slot_mihomo.find_source_mihomo()),
         "ip_pool_count": len(state.ip_pool.list_items()),
@@ -744,7 +749,7 @@ def make_handler(state: PanelState):
                     self._send_json(200, {
                         "ok": True,
                         "app": "SBClaude",
-                        "version": "2.2.0",
+                        "version": "2.3.0",
                         "edition": "app" if config.IS_FROZEN else "lite",
                         "pid": os.getpid(),
                         "port": state.port,
@@ -791,6 +796,29 @@ def make_handler(state: PanelState):
                         self._send_json(404, {"ok": False, "error": "未找到槽位"})
                         return
                     self._send_json(200, diagnose_slot_issues(state, slot))
+                    return
+                if path == "/api/slot/fingerprint":
+                    sid = (qs.get("slot_id") or [""])[0]
+                    slot = state.store.get(sid) if sid else state.store.get_default_slot(prefs_path=state.prefs_json)
+                    if not slot:
+                        self._send_json(404, {"ok": False, "error": "未找到槽位"})
+                        return
+                    geo = slot_guard.get_cached_geo(slot["expected_exit_ip"])
+                    fp = slot_browser_fp.ensure_slot_fingerprint(slot, state.slots_dir, geo=geo)
+                    paths = config.slot_paths(slot["id"], state.slots_dir)
+                    bdir_mb = round(slot_account._dir_size_bytes(paths["browser_data_dir"], use_cache=False) / (1024 * 1024), 2) if os.path.isdir(paths["browser_data_dir"]) else 0.0
+                    rt = slot_watchdog.is_slot_running(slot["id"], state.slots_dir)
+                    self._send_json(200, {
+                        "ok": True,
+                        "slot_id": slot["id"],
+                        "slot_name": slot["name"],
+                        "expected_exit_ip": slot["expected_exit_ip"],
+                        "fingerprint": fp,
+                        "browser_data_mb": bdir_mb,
+                        "browser_running": bool(rt.get("browser_running")),
+                        "available_browsers": platform_util.list_installed_chromium_browsers(),
+                        "check_url": slot_browser_fp.DEFAULT_CHECK_URL,
+                    })
                     return
                 if path == "/api/disk/overview":
                     self._send_json(200, slot_account.scan_disk_and_archives(state.store.list_slots(), state.slots_dir, config.REPO_ROOT))
@@ -1122,8 +1150,47 @@ def make_handler(state: PanelState):
                     slot = state.store.get(str(body.get("slot_id") or ""))
                     if not slot:
                         raise ValueError("未找到槽位")
-                    url = str(body.get("url") or "https://claude.ai").strip() or "https://claude.ai"
-                    res = slot_watchdog.launch_slot_isolated_browser(slot, url=url, slots_json=state.slots_json, slots_dir=state.slots_dir)
+                    url = str(body.get("url") or slot_browser_fp.DEFAULT_CHECK_URL).strip() or slot_browser_fp.DEFAULT_CHECK_URL
+                    bpref = body.get("browser_pref")
+                    res = slot_watchdog.launch_slot_isolated_browser(
+                        slot,
+                        url=url,
+                        slots_json=state.slots_json,
+                        slots_dir=state.slots_dir,
+                        browser_pref=str(bpref) if bpref else None,
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/slot/fingerprint/update":
+                    slot = state.store.get(str(body.get("slot_id") or ""))
+                    if not slot:
+                        raise ValueError("未找到槽位")
+                    geo = slot_guard.get_cached_geo(slot["expected_exit_ip"])
+                    bpref = body.get("browser_pref")
+                    regen = bool(body.get("regenerate"))
+                    fp = slot_browser_fp.ensure_slot_fingerprint(
+                        slot,
+                        state.slots_dir,
+                        geo=geo,
+                        force_new=regen,
+                        browser_pref=str(bpref) if bpref else None,
+                    )
+                    self._send_json(200, {"ok": True, "fingerprint": fp, "message": "已重新生成同系统自适应指纹 ✅" if regen else "已保存浏览器内核偏好 ✅"})
+                    return
+
+                if path == "/api/slot/fingerprint/reset":
+                    slot = state.store.get(str(body.get("slot_id") or ""))
+                    if not slot:
+                        raise ValueError("未找到槽位")
+                    geo = slot_guard.get_cached_geo(slot["expected_exit_ip"])
+                    res = slot_watchdog.reset_slot_fingerprint_browser(
+                        slot,
+                        slots_dir=state.slots_dir,
+                        slots_json=state.slots_json,
+                        geo=geo,
+                        relaunch=bool(body.get("relaunch", False)),
+                    )
                     self._send_json(200, res)
                     return
 

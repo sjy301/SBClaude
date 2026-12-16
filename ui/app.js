@@ -259,7 +259,7 @@ function updateTopChrome() {
   document.getElementById("nbCleanup").textContent = resItems.length ? String(resItems.length) : "";
   const verEl = document.getElementById("brandVerBadge");
   if (verEl) {
-    verEl.textContent = (d.edition === "app" ? "App " : "Lite ") + "v" + String(d.version || "2.2").split(".").slice(0, 2).join(".");
+    verEl.textContent = (d.edition === "app" ? "App " : "Lite ") + "v" + String(d.version || "2.3").split(".").slice(0, 2).join(".");
   }
 
   const dot = document.getElementById("globalStatusDot");
@@ -395,7 +395,7 @@ function renderOverviewHTML() {
   if (!s) {
     return `<div class="empty-state">
       <div style="display:flex;justify-content:center">${renderShieldRadarSVG("standby")}</div>
-      <h2>欢迎使用 SBClaude v2.1 本地安全网络工作台</h2>
+      <h2>欢迎使用 SBClaude v2.3 本地安全网络工作台</h2>
       <p>为每个 Claude 桌面版与付费 CLI 提供独立沙箱、独立本地代理与内核级数学补集防火墙死锁。支持「自建直连节点」与「住宅 IP + 订阅中转链」，100% 离线安全运行。</p>
       <div class="action-bar" style="justify-content:center">
         <button class="btn primary" onclick="openSlotModal(null)">+ 新建首个隔离账号</button>
@@ -475,7 +475,8 @@ function renderOverviewHTML() {
             : `<button class="btn primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || !s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>🚀 安全启动桌面端</button>`}
           <button class="btn soft" onclick="launchCliPrompt('${esc(s.id)}')" ${(!s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>&gt;_ 启动 CLI</button>
           <span class="split-group">
-            <button class="btn soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')">🌐 隔离浏览器</button>
+            <button class="btn soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')" title="打开本账号系统自适应指纹浏览器，并加载 ip.net.coffee 验收网络与指纹（不自动打开 claude.ai）">🛡️ 指纹浏览器</button>
+            <button class="btn soft split-mid" onclick="openFingerprintModal('${esc(s.id)}')" title="查看/切换指纹档案与内核，或注册失败一键清空重来">⚙️</button>
             <button class="btn soft split-right" onclick="openAdsPower('${esc(s.id)}')">AdsPower</button>
           </span>
           <button class="btn soft" onclick="checkSlot('${esc(s.id)}', false)">6 维门禁复检</button>
@@ -782,7 +783,8 @@ function renderSingleAccountCard(s) {
         : `<button class="btn sm primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || !s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>桌面端</button>`}
       <button class="btn sm soft" onclick="launchCliPrompt('${esc(s.id)}')" ${(!s.firewall.ok || s.lock_state.locked) ? "disabled" : ""}>&lt;&gt; 命令行</button>
       <span class="split-group">
-        <button class="btn sm soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')">🌐 隔离浏览器</button>
+        <button class="btn sm soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')" title="打开本账号系统自适应指纹浏览器，自动打开 ip.net.coffee 验收">🛡️ 指纹浏览器</button>
+        <button class="btn sm soft split-mid" onclick="openFingerprintModal('${esc(s.id)}')" title="指纹档案配置与失败一键清空重来">⚙️</button>
         <button class="btn sm soft split-right" onclick="openAdsPower('${esc(s.id)}')">AdsPower</button>
       </span>
       ${!s.firewall.ok ? `<button class="btn sm blue" onclick="applyFirewall('${esc(s.id)}')">🧱 施加死锁</button>` : ""}
@@ -1506,8 +1508,8 @@ function renderGuideHTML() {
         </div>
         <div class="step-card">
           <div class="step-num">4</div>
-          <strong>同出口登录并投递</strong>
-          <p class="card-sub">点「隔离浏览器」（多号推荐 AdsPower 填 <code>127.0.0.1:端口</code>）登录邮箱与网页，复制 <code>claude://</code> 回调链接定向投递即可。</p>
+          <strong>同出口验 IP 并登录</strong>
+          <p class="card-sub">点「🛡️ 指纹浏览器」（仅自动打开 <code>ip.net.coffee</code> 验纯度/指纹，不自动打开 claude.ai），注册失败可点 ⚙️ 一键清空换新指纹重来；严肃多号仍建议搭配 AdsPower。</p>
         </div>
       </div>
     </div>
@@ -1526,14 +1528,15 @@ function renderGuideHTML() {
       </div>
 
       <div class="card">
-        <h3 class="card-title" style="margin-bottom:10px">🌐 内置轻量隔离浏览器 vs AdsPower</h3>
+        <h3 class="card-title" style="margin-bottom:10px">🛡️ 内置系统自适应指纹浏览器 vs AdsPower</h3>
         <table class="data-tbl">
-          <thead><tr><th>防护项</th><th>SBClaude 隔离浏览器</th><th>AdsPower 等专业指纹浏览器</th></tr></thead>
+          <thead><tr><th>防护项</th><th>SBClaude 内置指纹浏览器 (v2.3)</th><th>AdsPower 等专业指纹浏览器</th></tr></thead>
           <tbody>
-            <tr><td>代理 / 远程 DNS / WebRTC / QUIC 隔离</td><td><span class="badge teal">完整支持</span></td><td><span class="badge teal">完整支持</span></td></tr>
-            <tr><td>独立 Cookie 与本地目录</td><td><span class="badge teal">每号独立 browser-data</span></td><td><span class="badge teal">每环境独立</span></td></tr>
-            <tr><td>Canvas / WebGL / 硬件指纹伪装</td><td><span class="badge claude">不做底层魔改</span></td><td><span class="badge teal">内核级硬件伪装</span></td></tr>
-            <tr><td>推荐场景</td><td>单号或少量轻度多开</td><td><strong>高价值账号 / 严肃多开强烈推荐</strong></td></tr>
+            <tr><td>代理 / 远程 DNS / WebRTC / QUIC 隔离</td><td><span class="badge teal">完整支持（启动自动验 ip.net.coffee）</span></td><td><span class="badge teal">完整支持</span></td></tr>
+            <tr><td>独立 Cookie 与注册失败一键清零重来</td><td><span class="badge teal">独立 browser-data + 一键清空换新指纹</span></td><td><span class="badge teal">每环境独立</span></td></tr>
+            <tr><td>时区 / 语言 / 坐标与出口 IP 对齐</td><td><span class="badge teal">Blink 原生 Emulation 覆盖（免改系统时区）</span></td><td><span class="badge teal">完整支持</span></td></tr>
+            <tr><td>系统自适应 WebGL / Canvas / Audio / 屏幕</td><td><span class="badge teal">Win配真Win · Mac配真Mac（持久种子）</span></td><td><span class="badge teal">C++ 内核级深度编译</span></td></tr>
+            <tr><td>推荐场景</td><td>单号、注册测验与轻中度多开（开箱即用）</td><td><strong>极高价值主力号 / 大规模严肃多开仍推荐</strong></td></tr>
           </tbody>
         </table>
       </div>
@@ -1891,10 +1894,177 @@ async function openDataRootDir() {
   try { await api("/api/env/open_data_dir", { method: "POST", body: "{}" }); toast("已打开 SBClaude 数据根目录 📁"); }
   catch (e) { toast(e.message, true); }
 }
+let _fpModalState = { slotId: "", info: null, pendingResetMode: "" };
+
 async function openIsolatedBrowser(sid) {
-  toast("正在校验专属出口并启动轻量隔离浏览器...");
-  try { const r = await api("/api/slot/open_browser", { method: "POST", body: JSON.stringify({ slot_id: sid, url: "https://claude.ai" }) }); toast(r.message || "已启动隔离浏览器 ✅"); refreshAll(); }
-  catch (e) { toast(e.message, true); }
+  toast("正在校验专属出口、配置系统自适应指纹并打开 ip.net.coffee...");
+  try {
+    const r = await api("/api/slot/open_browser", {
+      method: "POST",
+      body: JSON.stringify({ slot_id: sid, url: "https://ip.net.coffee" }),
+    });
+    toast(r.message || "已启动指纹浏览器并打开 ip.net.coffee ✅");
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function openFingerprintModal(sid) {
+  _fpModalState = { slotId: sid, info: null, pendingResetMode: "" };
+  const body = document.getElementById("fpProfileBody");
+  if (body) body.innerHTML = `<div class="card-sub" style="padding:18px 0">正在读取本账号指纹档案...</div>`;
+  openModal("fpModal");
+  await reloadFingerprintModal();
+}
+
+async function reloadFingerprintModal() {
+  const sid = _fpModalState.slotId;
+  if (!sid) return;
+  try {
+    const info = await api("/api/slot/fingerprint?slot_id=" + encodeURIComponent(sid));
+    _fpModalState.info = info;
+    renderFingerprintModal();
+  } catch (e) {
+    const body = document.getElementById("fpProfileBody");
+    if (body) body.innerHTML = `<div class="callout err">读取指纹档案失败：${esc(e.message)}</div>`;
+  }
+}
+
+function renderFingerprintModal() {
+  const info = _fpModalState.info;
+  const body = document.getElementById("fpProfileBody");
+  if (!info || !body) return;
+  const fp = info.fingerprint || {};
+  const browsers = info.available_browsers || [];
+  const curPref = fp.browser_pref || "auto";
+  const pending = _fpModalState.pendingResetMode;
+
+  document.getElementById("fpModalTitle").textContent = `🛡️ 指纹浏览器档案 · ${info.slot_name || info.slot_id}`;
+  document.getElementById("fpModalSub").textContent = `绑定出口 ${info.expected_exit_ip} · 启动仅打开 ip.net.coffee 验收，不自动打开 claude.ai`;
+
+  const browserOpts = [
+    `<option value="auto" ${curPref === "auto" ? "selected" : ""}>自动推荐（优先 Chrome / Edge）</option>`,
+    ...browsers.map(b => `<option value="${esc(b.id)}" ${curPref === b.id ? "selected" : ""}>${esc(b.label)}（独立沙箱，不串日常配置）</option>`),
+  ].join("");
+
+  body.innerHTML = `
+    <div class="callout info" style="margin-bottom:12px">
+      <div><strong>系统自适应已启用（${esc(fp.os_label || fp.os_kind)}）：</strong>仅在当前真实系统体系内生成一致硬件参数，绝不做跨系统伪装；启动时自动通过 Blink 原生时区/语言/坐标覆盖对齐出口 IP，电脑保持北京时间也能安心使用。</div>
+    </div>
+
+    <div class="fp-grid">
+      <div class="fp-kv">
+        <div class="fp-k">宿主机自适应平台</div>
+        <div class="fp-v">${esc(fp.os_label || "")} <span class="mono" style="color:var(--muted)">(${esc(fp.platform || "")})</span></div>
+      </div>
+      <div class="fp-kv">
+        <div class="fp-k">持久化指纹种子 / 数据占用</div>
+        <div class="fp-v mono">#${esc(fp.seed_hex || "")} · browser-data ${Number(info.browser_data_mb || 0).toFixed(1)} MB ${info.browser_running ? `<span class="badge teal">运行中</span>` : ""}</div>
+      </div>
+      <div class="fp-kv wide">
+        <div class="fp-k">独立 WebGL 渲染显卡（同系统真实显卡池）</div>
+        <div class="fp-v mono" style="font-size:11.5px">${esc(fp.webgl_renderer || "")}</div>
+      </div>
+      <div class="fp-kv">
+        <div class="fp-k">逻辑分辨率 / DPR / CPU · 内存</div>
+        <div class="fp-v mono">${fp.screen_width}×${fp.screen_height} @${fp.device_pixel_ratio}x · ${fp.hardware_concurrency}核 / ${fp.device_memory}GB</div>
+      </div>
+      <div class="fp-kv">
+        <div class="fp-k">出口对齐时区 · 语言 · 城市坐标</div>
+        <div class="fp-v mono" style="font-size:11.5px">${esc(fp.timezone || "")} · ${esc(fp.locale || "")} (${fp.latitude}, ${fp.longitude})</div>
+      </div>
+    </div>
+
+    <div class="form-grid-2" style="align-items:end">
+      <div class="field" style="margin-bottom:0">
+        <label>本槽位选用的本机浏览器内核（平时用 Chrome 可选 Edge 方便区分窗口）</label>
+        <select id="fFpBrowserPref" onchange="saveFpBrowserPref(this.value)">${browserOpts}</select>
+      </div>
+      <div class="action-bar" style="justify-content:flex-end">
+        <button type="button" class="btn sm soft" onclick="regenerateFpSeedOnly()">🎲 仅重摇新指纹种子</button>
+      </div>
+    </div>
+
+    <div class="fp-reset-box">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div>
+          <strong style="font-size:13px;color:var(--claude-deep)">🧹 注册失败一键清空重来</strong>
+          <div class="card-sub">精准关闭本槽位浏览器、清空全部 Cookie/缓存/LocalStorage 并重摇一套全新同系统指纹（绝不碰你的日常浏览器和其他账号）。如怀疑原 IP 已被拉黑，建议换新 IP 建新槽位后再试。</div>
+        </div>
+      </div>
+      <div class="action-bar" style="margin-top:10px">
+        <button type="button" class="btn sm danger-soft" onclick="askFpResetConfirm('wipe')">🧹 一键清空数据并换新指纹</button>
+        <button type="button" class="btn sm blue" onclick="askFpResetConfirm('relaunch')">🔄 清空换新并立即打开 ip.net.coffee</button>
+      </div>
+      ${pending ? `<div class="fp-reset-confirm">
+        <div><strong>二次确认：</strong>将精准关闭本槽位指纹浏览器，彻底清空 <code>slots/${esc(info.slot_id)}/browser-data/</code> 并重新生成一套全新同系统指纹${pending === "relaunch" ? "，随后立即启动并打开 ip.net.coffee" : ""}。不会触碰你的日常 Chrome/Edge 或其他槽位。</div>
+        <div class="action-bar">
+          <button type="button" class="btn xs danger-soft" id="btnConfirmFpReset" onclick="executeFpReset(${pending === "relaunch" ? "true" : "false"})">确认${pending === "relaunch" ? "清空并重启" : "清空并换新指纹"}</button>
+          <button type="button" class="btn xs ghost" onclick="cancelFpResetConfirm()">取消</button>
+        </div>
+      </div>` : ""}
+    </div>
+  `;
+}
+
+function askFpResetConfirm(mode) { _fpModalState.pendingResetMode = mode; renderFingerprintModal(); }
+function cancelFpResetConfirm() { _fpModalState.pendingResetMode = ""; renderFingerprintModal(); }
+
+async function saveFpBrowserPref(pref) {
+  if (!_fpModalState.slotId) return;
+  try {
+    const r = await api("/api/slot/fingerprint/update", {
+      method: "POST",
+      body: JSON.stringify({ slot_id: _fpModalState.slotId, browser_pref: pref }),
+    });
+    toast(r.message || "已保存浏览器内核偏好 ✅");
+    await reloadFingerprintModal();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function regenerateFpSeedOnly() {
+  if (!_fpModalState.slotId) return;
+  try {
+    const r = await api("/api/slot/fingerprint/update", {
+      method: "POST",
+      body: JSON.stringify({ slot_id: _fpModalState.slotId, regenerate: true }),
+    });
+    toast(r.message || "已生成全新同系统指纹 ✅");
+    await reloadFingerprintModal();
+    refreshAll(true);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function executeFpReset(relaunch) {
+  const sid = _fpModalState.slotId;
+  if (!sid) return;
+  const btn = document.getElementById("btnConfirmFpReset");
+  if (btn) { btn.disabled = true; btn.textContent = relaunch ? "清空中并启动..." : "正在清空..."; }
+  try {
+    const r = await api("/api/slot/fingerprint/reset", {
+      method: "POST",
+      body: JSON.stringify({ slot_id: sid, relaunch: Boolean(relaunch) }),
+    });
+    _fpModalState.pendingResetMode = "";
+    toast(r.message || "已清空并换新指纹 ✅");
+    await reloadFingerprintModal();
+    refreshAll(true);
+  } catch (e) {
+    toast("清空重来失败：" + e.message, true);
+    if (btn) { btn.disabled = false; btn.textContent = "重试确认"; }
+  }
+}
+
+async function launchFpFromModal() {
+  const sid = _fpModalState.slotId;
+  if (!sid) return;
+  const btn = document.getElementById("btnFpLaunch");
+  if (btn) btn.disabled = true;
+  try {
+    await openIsolatedBrowser(sid);
+    await reloadFingerprintModal();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 async function openAdsPower(sid) {
   try { const r = await api("/api/slot/open_adspower", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); if (r.proxy) navigator.clipboard.writeText(r.proxy).catch(() => {}); toast(r.message || "已触发 AdsPower"); }

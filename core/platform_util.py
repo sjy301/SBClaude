@@ -272,29 +272,69 @@ def open_app_window(url: str, *, prefer_browser: bool = False) -> bool:
     return True
 
 
-def find_chromium_browser_exe() -> str:
-    """Locate a Chromium-based browser (Chrome / Edge / Brave) for lightweight per-slot isolated login."""
+def list_installed_chromium_browsers() -> list[dict[str, str]]:
+    """Enumerate installed Chromium-based browsers on the host OS for per-slot fingerprint selection."""
     if IS_WINDOWS:
-        candidates = [
-            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Google", "Chrome", "Application", "chrome.exe"),
-            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Google", "Chrome", "Application", "chrome.exe"),
-            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Google", "Chrome", "Application", "chrome.exe"),
-            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Microsoft", "Edge", "Application", "msedge.exe"),
-            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Microsoft", "Edge", "Application", "msedge.exe"),
-            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        lad = os.environ.get("LOCALAPPDATA", "")
+        groups = [
+            ("edge", "Microsoft Edge", [
+                os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+            ]),
+            ("chrome", "Google Chrome", [
+                os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(lad, "Google", "Chrome", "Application", "chrome.exe"),
+            ]),
+            ("brave", "Brave Browser", [
+                os.path.join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                os.path.join(lad, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+            ]),
+            ("chromium", "Chromium", [
+                os.path.join(lad, "Chromium", "Application", "chrome.exe"),
+            ]),
         ]
     elif IS_MACOS:
-        candidates = [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        groups = [
+            ("chrome", "Google Chrome", ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]),
+            ("edge", "Microsoft Edge", ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]),
+            ("brave", "Brave Browser", ["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"]),
+            ("chromium", "Chromium", ["/Applications/Chromium.app/Contents/MacOS/Chromium"]),
         ]
     else:
-        candidates = [shutil.which("google-chrome") or "", shutil.which("chromium") or "", shutil.which("microsoft-edge") or ""]
-    for exe in candidates:
-        if exe and os.path.isfile(exe):
-            return exe
+        groups = [
+            ("chrome", "Google Chrome", [shutil.which("google-chrome") or ""]),
+            ("chromium", "Chromium", [shutil.which("chromium") or "", shutil.which("chromium-browser") or ""]),
+            ("edge", "Microsoft Edge", [shutil.which("microsoft-edge") or ""]),
+            ("brave", "Brave Browser", [shutil.which("brave-browser") or ""]),
+        ]
+
+    found: list[dict[str, str]] = []
+    for bid, label, paths in groups:
+        for exe in paths:
+            if exe and os.path.isfile(exe):
+                found.append({"id": bid, "label": label, "exe": exe})
+                break
+    return found
+
+
+def find_chromium_browser_exe(preferred: str = "auto") -> str:
+    """Locate a Chromium-based browser (Edge / Chrome / Brave / Chromium) honoring optional user preference."""
+    installed = list_installed_chromium_browsers()
+    pref = str(preferred or "auto").strip().lower()
+    if pref and pref != "auto":
+        for item in installed:
+            if item["id"] == pref:
+                return item["exe"]
+    if installed:
+        # On Windows prefer Chrome if installed, otherwise Edge/Brave; or first available
+        for want in ("chrome", "edge", "brave", "chromium"):
+            for item in installed:
+                if item["id"] == want:
+                    return item["exe"]
+        return installed[0]["exe"]
     return ""
 
 
