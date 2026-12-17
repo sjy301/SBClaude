@@ -931,6 +931,39 @@ def _cleanup_stale_orphan_mihomo(slot_id: str, slots_dir: str) -> bool:
     return False
 
 
+def _read_watchdog_state_dict(paths: dict[str, str]) -> dict:
+    try:
+        if os.path.isfile(paths["watchdog_state_path"]):
+            with open(paths["watchdog_state_path"], "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _classify_existing_watchdog(
+    other_wd_pids: list[int],
+    wd_state: dict | None,
+    *,
+    guard_only: bool,
+    port_open: bool,
+) -> str:
+    """Classify concurrent watchdog launch into 'fresh', 'reuse_guard', or 'duplicate'.
+
+    Prevents rapid double-clicks on 'Start Desktop' from misidentifying an in-flight
+    desktop watchdog as a guard-only proxy and spawning a duplicate watchdog that later
+    triggers a false Fail-Closed lock when the first exits.
+    """
+    if not other_wd_pids:
+        return "fresh"
+    st = wd_state if isinstance(wd_state, dict) else {}
+    if (not guard_only) and port_open and bool(st.get("guard_only")):
+        return "reuse_guard"
+    return "duplicate"
+
+
 def run_slot_watchdog(
     slot_id: str,
     *,
@@ -965,19 +998,23 @@ def run_slot_watchdog(
     mihomo_runner: slot_mihomo.ManagedMihomoProcess | None = None
     immediate_ip_check = threading.Event()
     reused_guard_proxy = False
-    existing_wd_state: dict = {}
+    existing_wd_state = _read_watchdog_state_dict(paths)
 
-    if mode in ("mihomo", "bridge") and slot_guard.is_local_port_open(port, timeout=0.4):
-        if (not guard_only) and rt_now["watchdog_alive"]:
+    other_wd_pids = [p for p in _list_slot_pids(sid, slots_dir).get("watchdog", []) if p != os.getpid()]
+    port_open_now = slot_guard.is_local_port_open(port, timeout=0.4)
+    wd_action = _classify_existing_watchdog(other_wd_pids, existing_wd_state, guard_only=guard_only, port_open=port_open_now)
+    if wd_action == "duplicate":
+        slot_guard.append_slot_log(sid, "[Watchdog] 检测到同槽位守护进程已在启动/运行中，忽略重复拉起", "INFO", slots_dir)
+        if not guard_only and rt_now["running"]:
+            if uri_arg and uri_arg.lower().startswith("claude://"):
+                deliver_claude_uri(slot, uri_arg, slots_dir)
+            else:
+                focus_slot_window(sid, slots_dir)
+        return 0
+
+    if mode in ("mihomo", "bridge") and port_open_now:
+        if wd_action == "reuse_guard":
             # Seamless handoff: slot's own guard-only watchdog (from Fingerprint Browser / CLI) already owns this port!
-            try:
-                if os.path.isfile(paths["watchdog_state_path"]):
-                    with open(paths["watchdog_state_path"], "r", encoding="utf-8") as _ef:
-                        _ed = json.load(_ef)
-                    if isinstance(_ed, dict):
-                        existing_wd_state = _ed
-            except Exception:
-                existing_wd_state = {}
             reused_guard_proxy = True
             slot_guard.append_slot_log(sid, f"[Watchdog] 检测到同槽位浏览器/CLI 守护代理在线，无缝复用 127.0.0.1:{port}", "OK", slots_dir)
         else:

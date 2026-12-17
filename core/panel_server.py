@@ -63,6 +63,7 @@ class PanelState:
         self.sub_store = subscription_store.SubscriptionStore(os.path.join(base_dir, "subscriptions.json"))
         self.lock = threading.Lock()
         self._slot_probe_locks: dict[str, threading.Lock] = {}
+        self.starting_slots: dict[str, float] = {}
         self.last_gates: dict[str, dict] = {}
         self.last_audits: dict[str, dict] = {}
         self.last_purities: dict[str, dict] = {}
@@ -597,24 +598,40 @@ def _start_slot_desktop(state: PanelState, slot: dict) -> dict:
     if lk["locked"]:
         raise RuntimeError(f"Fail-Closed 拦截：槽位已拉闸锁定（{lk['reason']}），请先复检解锁")
 
+    now = time.monotonic()
+    with state.lock:
+        prev_start = state.starting_slots.get(sid, 0.0)
+        if prev_start and (now - prev_start) < 20.0:
+            return {"ok": True, "starting": True, "message": "守护进程正在完成出口体检并启动窗口，请稍候，无需重复点击"}
+        state.starting_slots[sid] = now
+
     kwargs: dict = {"cwd": config.REPO_ROOT}
     if platform_util.IS_WINDOWS:
         kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    proc = subprocess.Popen(
-        platform_util.build_internal_cmd("slot_watchdog", ["--slot", sid, "--slots-json", state.slots_json, "--slots-dir", state.slots_dir]),
-        **kwargs,
-    )
+    try:
+        proc = subprocess.Popen(
+            platform_util.build_internal_cmd("slot_watchdog", ["--slot", sid, "--slots-json", state.slots_json, "--slots-dir", state.slots_dir]),
+            **kwargs,
+        )
+    except Exception:
+        with state.lock:
+            state.starting_slots.pop(sid, None)
+        raise
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
+            with state.lock:
+                state.starting_slots.pop(sid, None)
             logs = _read_tail_logs(sid, state.slots_dir, 6)
             last_err = next((x for x in reversed(logs) if "[ERROR]" in x), logs[-1] if logs else f"退出码 {rc}")
             raise RuntimeError(f"启动门禁拦截：{last_err}")
         if slot_watchdog.is_slot_running(sid, state.slots_dir)["running"]:
+            with state.lock:
+                state.starting_slots.pop(sid, None)
             return {"ok": True, "message": f"槽位 {sid} 已通过 6 维门禁并受保护启动"}
         time.sleep(0.35)
-    return {"ok": True, "message": "守护进程正在完成出口体检并启动窗口，请稍候 2 秒"}
+    return {"ok": True, "starting": True, "message": "守护进程正在完成出口体检并启动窗口，请稍候 2 秒"}
 
 
 def _rogue_hunter_loop(state: PanelState) -> None:
@@ -1265,6 +1282,8 @@ def make_handler(state: PanelState):
 
                 if path == "/api/slot/stop":
                     sid = config.validate_slot_id(str(body.get("slot_id") or ""))
+                    with state.lock:
+                        state.starting_slots.pop(sid, None)
                     res = slot_watchdog.stop_slot_processes(sid, state.slots_dir)
                     self._send_json(200, res)
                     return

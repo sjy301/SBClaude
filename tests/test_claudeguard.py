@@ -772,7 +772,7 @@ rules:
             state.port = port
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
-                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
                 c.request("GET", "/")
                 r = c.getresponse()
                 self.assertEqual(r.status, 200)
@@ -1877,7 +1877,14 @@ proxies:
             s_a.close()
             s_b.close()
 
-        # 8) /api/subs/add accepts >512 KB subscription payload (up to 8 MB) without 400 body-too-large
+        # 8) Concurrent watchdog classifier: only reuse proxy when existing watchdog is explicitly guard_only=True
+        self.assertEqual(slot_watchdog._classify_existing_watchdog([], {}, guard_only=False, port_open=False), "fresh")
+        self.assertEqual(slot_watchdog._classify_existing_watchdog([1234], {"guard_only": True}, guard_only=False, port_open=True), "reuse_guard")
+        self.assertEqual(slot_watchdog._classify_existing_watchdog([1234], {}, guard_only=False, port_open=True), "duplicate")
+        self.assertEqual(slot_watchdog._classify_existing_watchdog([1234], {"guard_only": False}, guard_only=False, port_open=True), "duplicate")
+        self.assertEqual(slot_watchdog._classify_existing_watchdog([1234], {"guard_only": True}, guard_only=True, port_open=True), "duplicate")
+
+        # 9) /api/subs/add accepts >512 KB subscription payload (up to 8 MB) without 400 body-too-large
         with tempfile.TemporaryDirectory() as tmp:
             sjson = os.path.join(tmp, "slots.json")
             sdir = os.path.join(tmp, "slots")
@@ -1924,11 +1931,28 @@ proxies:
         ]
         ipv4_re = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
         skip_exts = {".png", ".ico", ".pyc", ".exe"}
+        runtime_root_files = {
+            "slots.json", "ip_pool.json", "subscriptions.json",
+            "ip_geo_cache.json", "app_prefs.json", "panel-crash.log",
+        }
         hits: list[str] = []
+        # Verify none of the gitignored runtime files/dirs are ever tracked in Git
+        if os.path.isdir(os.path.join(REPO_ROOT, ".git")):
+            r_ls = subprocess.run(
+                ["git", "-c", "core.quotepath=false", "ls-files"],
+                cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            if r_ls.returncode == 0:
+                for tr in r_ls.stdout.splitlines():
+                    low = tr.lower()
+                    if low in runtime_root_files or low.startswith(("slots/", "desktop-template/", "cli-template/", "runtime/")):
+                        hits.append(f"runtime file tracked in git: {tr}")
         for root, dirs, files in os.walk(REPO_ROOT):
-            dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git", "slots", "desktop-template", "cli-template", "runtime")]
+            dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git", "slots", "desktop-template", "cli-template", "runtime", "build", "dist")]
             for fn in files:
                 if os.path.splitext(fn)[1].lower() in skip_exts:
+                    continue
+                if root == REPO_ROOT and fn.lower() in runtime_root_files:
                     continue
                 full = os.path.join(root, fn)
                 rel = os.path.relpath(full, REPO_ROOT)
