@@ -2823,6 +2823,240 @@ async function unlockAndRestartSlot(sid) {
   }
 }
 
+let _launchFailCtx = { slotId: "", actionKind: "desktop", fixAction: "auto_fix", helperAction: "" };
+
+function diagnoseLaunchFailure(rawMsg, slot, actionKind) {
+  const m = String(rawMsg || "未知启动异常").trim();
+  const low = m.toLowerCase();
+  const sName = slot ? slot.name : "当前槽位";
+  const actionLabel = actionKind === "browser" ? "指纹浏览器" : (actionKind === "cli" ? "付费 CLI 终端" : "Claude 桌面端");
+
+  if (/尚未下载|桌面模板|官方桌面模板|cli 模板|副本尚未|exe_ready/i.test(m)) {
+    return {
+      title: `⚠️ ${actionLabel}启动失败：客户端模板尚未就绪`,
+      reason: `「${sName}」还未准备好官方受保护客户端副本，为防直接运行系统未隔离版本，保护台已拦截本次启动。`,
+      solution: "通过当前槽位代理安全下载官方母版并自动同步隔离副本（仅需首次执行一次）。",
+      fixAction: actionKind === "cli" ? "download_cli" : "auto_prepare",
+      fixPlan: actionKind === "cli"
+        ? "经专属代理下载官方 Claude Code CLI 母版并同步到当前槽位"
+        : "自动下载/同步官方桌面端隔离副本、自愈防封配置并衔接防火墙死锁",
+      helperLabel: "",
+      helperAction: "",
+    };
+  }
+  if (/防火墙|死锁|firewall/i.test(m)) {
+    return {
+      title: `⚠️ ${actionLabel}启动被拦截：防火墙死锁未就绪`,
+      reason: `「${sName}」的内核级数学补集防火墙规则尚未施加完整，Fail-Closed 安全机制禁止在无锁墙状态下放行客户端。`,
+      solution: "点击「一键修复 → 确认」将弹出系统管理员授权（Windows UAC / macOS 密码）施加专属防火墙规则，仅锁定本槽位程序。",
+      fixAction: "apply_firewall",
+      fixPlan: "弹出系统管理员授权施加当前槽位独立防火墙死锁规则，完成后自动续跑启动",
+      helperLabel: "",
+      helperAction: "",
+    };
+  }
+  if (/拉闸|锁定|locked/i.test(m)) {
+    return {
+      title: `⚠️ ${actionLabel}启动被拦截：槽位处于 Fail-Closed 拉闸锁定`,
+      reason: `「${sName}」此前因出口 IP 漂移、代理中断或异常退出触发了紧急拉闸，在复检全绿前禁止直接启动。`,
+      solution: "执行「一键复检解锁并重启」：自动通过当前代理实测 6 维门禁，确认出口 IP 一致且无泄露后自动解锁并拉起。",
+      fixAction: "unlock_restart",
+      fixPlan: "对本槽位执行 6 维门禁实测，全部通过后自动解除拉闸锁定并重试启动",
+      helperLabel: "✏️ 更换节点/编辑线路",
+      helperAction: "edit_slot",
+    };
+  }
+  if (/端口.*占用|address already in use|端口.*被占用/i.test(m)) {
+    return {
+      title: `⚠️ ${actionLabel}启动失败：本地专属端口被占用`,
+      reason: `「${sName}」专属本地端口（127.0.0.1:${slot ? slot.local_port : "?"}）正被残留进程或其他程序占用，独立代理无法监听。`,
+      solution: "先安全清理本槽位残留进程并释放端口，然后重新拉起；若仍被其他软件占用，可在编辑中更换本地端口。",
+      fixAction: "stop_and_retry",
+      fixPlan: "停止本槽位全部残留进程、释放本地监听端口，然后自动重新尝试启动",
+      helperLabel: "✏️ 修改槽位端口",
+      helperAction: "edit_slot",
+    };
+  }
+  if (/unexpected_eof|deadline exceeded|超时|timeout|探测失败|漂移|出口|proxy|mihomo|connection|代理|节点/i.test(low)) {
+    return {
+      title: `⚠️ ${actionLabel}启动失败：代理链路不通或出口校验未通过`,
+      reason: "通过本槽位专属代理访问测速/出口接口时连接中断、超过 5 秒超时，或实测出口 IP 与绑定 IP 不一致。",
+      solution: "建议先点击「一键修复」刷新本机 DNS 缓存、自愈防封配置并重新复检；若仍超时，通常是当前中转节点抖动或住宅代理离线，请在「编辑槽位」换一个亚太近端低延迟节点（如日本/香港中转）。",
+      fixAction: "auto_fix_recheck",
+      fixPlan: "刷新本机 DNS 缓存、清理本槽位残留代理、自愈防封配置并重新执行 6 维出口复检",
+      helperLabel: "✏️ 更换中转节点/线路",
+      helperAction: "edit_slot",
+    };
+  }
+  if (/残留|时区|严格/i.test(m)) {
+    return {
+      title: `⚠️ ${actionLabel}启动被严格模式拦截：环境残留或时区不一致`,
+      reason: "当前开启了严格拦截模式，检测到本机存在历史 Claude 残留或系统时区与出口归属地不一致。",
+      solution: "点击「一键修复」自动自愈配置并刷新 DNS，或点击「前往环境清理」将本机旧残留安全归档。",
+      fixAction: "auto_fix_recheck",
+      fixPlan: "自愈本槽位防封配置、刷新本机 DNS 缓存并重新检查防护状态",
+      helperLabel: "🧹 前往环境清理",
+      helperAction: "goto_cleanup",
+    };
+  }
+  if (/未找到.*浏览器|chromium|chrome|edge|brave/i.test(low)) {
+    return {
+      title: "⚠️ 指纹浏览器启动失败：未检测到 Chromium 浏览器内核",
+      reason: "本机未找到 Chrome / Edge / Brave 内核，内置指纹浏览器需要依托上述任一 Chromium 内核运行。",
+      solution: "请先安装 Chrome / Edge / Brave，或在「指纹档案设置」中手动切换可用内核。",
+      fixAction: "open_fp_settings",
+      fixPlan: "打开本槽位指纹档案配置窗口查看并切换可用浏览器内核",
+      helperLabel: "",
+      helperAction: "",
+    };
+  }
+  return {
+    title: `⚠️ ${actionLabel}启动失败`,
+    reason: `「${sName}」未能通过启动前检查或守护进程异常退出，详情可展开下方原始报错。`,
+    solution: "建议先执行「一键修复」自动清理残留进程、自愈防封配置、刷新 DNS 并重新检查，必要时可检查线路配置。",
+    fixAction: "auto_fix_recheck",
+    fixPlan: "安全停止残留进程、自愈防封配置、刷新本机 DNS 缓存并重新检测本槽位",
+    helperLabel: "✏️ 编辑槽位配置",
+    helperAction: "edit_slot",
+  };
+}
+
+function openLaunchFailureModal(sid, actionKind, rawError) {
+  const slot = findSlotById(sid);
+  const diag = diagnoseLaunchFailure(rawError, slot, actionKind);
+  _launchFailCtx = {
+    slotId: sid,
+    actionKind: actionKind || "desktop",
+    fixAction: diag.fixAction,
+    helperAction: diag.helperAction || "",
+    fixPlan: diag.fixPlan,
+  };
+  document.getElementById("launchFailTitle").textContent = diag.title;
+  document.getElementById("launchFailSub").textContent = slot
+    ? `槽位：${slot.name}（127.0.0.1:${slot.local_port} · 绑定出口 ${slot.expected_exit_ip}）`
+    : "已自动定位失败原因并匹配一键修复方案";
+  document.getElementById("launchFailReason").textContent = diag.reason;
+  document.getElementById("launchFailRaw").textContent = String(rawError || "");
+  document.getElementById("launchFailSolution").textContent = diag.solution;
+  document.getElementById("launchFailConfirmMsg").innerHTML = `<strong>确认执行一键修复？</strong><br/>即将执行：${esc(diag.fixPlan)}（安全无破坏，不会删除你的个人数据或账号目录）。`;
+
+  const helperBtn = document.getElementById("btnLaunchFailHelper");
+  if (diag.helperLabel && diag.helperAction) {
+    helperBtn.style.display = "";
+    helperBtn.textContent = diag.helperLabel;
+  } else {
+    helperBtn.style.display = "none";
+  }
+
+  toggleLaunchFixConfirm(false);
+  openModal("launchFailModal");
+}
+
+function toggleLaunchFixConfirm(show) {
+  const box = document.getElementById("launchFailConfirmBox");
+  const foot = document.getElementById("launchFailFoot");
+  const execBtn = document.getElementById("btnExecLaunchFix");
+  if (execBtn) {
+    execBtn.disabled = false;
+    execBtn.classList.remove("is-busy");
+    execBtn.textContent = "确认";
+  }
+  if (box) box.style.display = show ? "block" : "none";
+  if (foot) foot.style.display = show ? "none" : "flex";
+}
+
+function runLaunchFailHelper() {
+  const sid = _launchFailCtx.slotId;
+  const h = _launchFailCtx.helperAction;
+  closeModal("launchFailModal");
+  if (h === "edit_slot" && sid) openSlotModal(sid);
+  else if (h === "goto_cleanup") jumpToSlotCleanup(sid, "host");
+}
+
+async function execLaunchFailureFix() {
+  const { slotId: sid, actionKind, fixAction } = _launchFailCtx;
+  if (!sid) return;
+  const execBtn = document.getElementById("btnExecLaunchFix");
+  const cancelBtn = document.getElementById("btnCancelLaunchFix");
+  if (execBtn) {
+    execBtn.disabled = true;
+    execBtn.classList.add("is-busy");
+    execBtn.innerHTML = `<span class="btn-spin"></span><span>修复中…</span>`;
+  }
+  if (cancelBtn) cancelBtn.disabled = true;
+
+  try {
+    if (fixAction === "apply_firewall") {
+      closeModal("launchFailModal");
+      const slot = findSlotById(sid);
+      const isMac = Boolean(STATE.data && STATE.data.platform === "macos");
+      openFirewallPrompt(sid, {
+        reason: `「${slot ? slot.name : sid}」需要先施加独立防火墙死锁。确认允许 ${isMac ? "macOS 管理员授权" : "Windows UAC"} 后将自动续跑启动。`,
+        nextAction: actionKind === "cli" ? "launch_cli" : "start_desktop",
+      });
+      return;
+    }
+    if (fixAction === "auto_prepare") {
+      closeModal("launchFailModal");
+      await runAutoPrepareSlot(sid);
+      return;
+    }
+    if (fixAction === "download_cli") {
+      closeModal("launchFailModal");
+      await downloadCliTemplate();
+      return;
+    }
+    if (fixAction === "unlock_restart") {
+      closeModal("launchFailModal");
+      await unlockAndRestartSlot(sid);
+      return;
+    }
+    if (fixAction === "open_fp_settings") {
+      closeModal("launchFailModal");
+      await openFingerprintModal(sid);
+      return;
+    }
+    if (fixAction === "stop_and_retry") {
+      await api("/api/slot/stop", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
+      await refreshAll();
+      closeModal("launchFailModal");
+      toast("已释放残留端口，正在重新尝试启动…");
+      if (actionKind === "browser") await openIsolatedBrowser(sid);
+      else if (actionKind === "desktop") await startDesktop(sid, false);
+      else if (actionKind === "cli") launchCliPrompt(sid, false);
+      return;
+    }
+
+    // Default safe repair: stop stale slot procs -> auto_fix (heal settings + flush DNS + unlock non-leak lock) -> 6-dim check
+    await api("/api/slot/stop", { method: "POST", body: JSON.stringify({ slot_id: sid }) }).catch(() => {});
+    const af = await api("/api/slot/auto_fix", {
+      method: "POST",
+      body: JSON.stringify({ slot_id: sid, fix_firewall: false, fix_tz: false, flush_dns: true }),
+    });
+    const chk = await api("/api/slot/check", { method: "POST", body: JSON.stringify({ slot_id: sid, unlock: false }) }).catch(() => null);
+    await refreshAll();
+    const g = chk && chk.gate;
+    if (g && g.ok) {
+      closeModal("launchFailModal");
+      toast(`一键修复完成且 6 维门禁已全绿 (${g.passed}/${g.total}) ✅，正在重新启动…`);
+      if (actionKind === "browser") await openIsolatedBrowser(sid);
+      else if (actionKind === "desktop") await startDesktop(sid, false);
+      else if (actionKind === "cli") launchCliPrompt(sid, false);
+    } else {
+      const fixedCnt = (af && af.fixed ? af.fixed.length : 0);
+      const failSummary = g && g.dims ? g.dims.filter(d => !d.ok).map(d => `${d.title}: ${d.summary}`).join("；") : ((af && af.errors && af.errors[0]) || "请检查节点是否连通");
+      toast(`已修复 ${fixedCnt} 项，但仍有未通过项：${failSummary}`, true);
+      document.getElementById("launchFailRaw").textContent = failSummary;
+      toggleLaunchFixConfirm(false);
+    }
+  } catch (e) {
+    toast("一键修复执行失败：" + e.message, true);
+    toggleLaunchFixConfirm(false);
+  } finally {
+    if (cancelBtn) cancelBtn.disabled = false;
+  }
+}
+
 async function startDesktop(sid, skipFwPrompt = false) {
   const s = findSlotById(sid);
   if (getSlotBusy(s)) return;
@@ -2844,6 +3078,7 @@ async function startDesktop(sid, skipFwPrompt = false) {
   } catch (e) {
     setSlotBusy(sid, null);
     toast(e.message, true);
+    openLaunchFailureModal(sid, "desktop", e.message);
   }
 }
 async function stopSlot(sid) {
@@ -2892,7 +3127,11 @@ async function submitCliLaunchModal() {
     closeModal("cliModal");
     toast(`已启动受保护 CLI 终端（${r.cli_exe}）✅`);
     await refreshAll();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) {
+    closeModal("cliModal");
+    toast(e.message, true);
+    openLaunchFailureModal(sid, "cli", e.message);
+  }
   finally {
     btn.disabled = false;
     btn.classList.remove("is-busy");
@@ -2917,7 +3156,10 @@ async function openIsolatedBrowser(sid) {
     });
     toast(r.message || "已启动指纹浏览器并打开 ip.net.coffee ✅");
     await refreshAll();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) {
+    toast(e.message, true);
+    openLaunchFailureModal(sid, "browser", e.message);
+  }
   finally { setSlotBusy(sid, null); }
 }
 

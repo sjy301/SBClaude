@@ -410,6 +410,47 @@
   </div>
 </div>
 
+<!-- Launch Failure Diagnosis & One-Click Fix Modal -->
+<div class="modal-backdrop" id="launchFailModal" onclick="if(event.target===this)closeModal('launchFailModal')">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div>
+        <h3 id="launchFailTitle">⚠️ 启动失败 / 被安全门禁拦截</h3>
+        <div class="modal-sub" id="launchFailSub">已自动诊断具体原因与对应解决方案</div>
+      </div>
+      <button class="icon-close" onclick="closeModal('launchFailModal')" aria-label="关闭">&times;</button>
+    </div>
+
+    <div class="fail-box err">
+      <div class="fail-box-label">具体原因</div>
+      <div class="fail-box-text" id="launchFailReason"></div>
+      <details class="fail-raw-wrap">
+        <summary>查看原始报错详情</summary>
+        <div class="fail-raw mono" id="launchFailRaw"></div>
+      </details>
+    </div>
+
+    <div class="fail-box sol">
+      <div class="fail-box-label">建议解决方案</div>
+      <div class="fail-box-text" id="launchFailSolution"></div>
+    </div>
+
+    <div class="fail-confirm-strip" id="launchFailConfirmBox" style="display:none">
+      <div class="fail-confirm-msg" id="launchFailConfirmMsg"></div>
+      <div class="action-bar" style="justify-content:flex-end;margin-top:8px">
+        <button type="button" class="btn sm ghost" id="btnCancelLaunchFix" onclick="toggleLaunchFixConfirm(false)">取消</button>
+        <button type="button" class="btn sm primary" id="btnExecLaunchFix" onclick="execLaunchFailureFix()">确认</button>
+      </div>
+    </div>
+
+    <div class="modal-foot" id="launchFailFoot">
+      <button type="button" class="btn ghost" onclick="closeModal('launchFailModal')">关闭</button>
+      <button type="button" class="btn soft" id="btnLaunchFailHelper" style="display:none" onclick="runLaunchFailHelper()"></button>
+      <button type="button" class="btn blue" id="btnOpenLaunchFixConfirm" onclick="toggleLaunchFixConfirm(true)">⚡ 一键修复</button>
+    </div>
+  </div>
+</div>
+
 <!-- Clash Rule Template Viewer Modal -->
 <div class="modal-backdrop" id="clashTplModal" onclick="if(event.target===this)closeModal('clashTplModal')">
   <div class="modal-card modal-lg">

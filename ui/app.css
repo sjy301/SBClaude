@@ -662,6 +662,32 @@ body:not(.scene-off) .callout.err { background: rgba(254, 242, 242, 0.78); }
   background: var(--surface-tint); border: 1px dashed var(--border-strong); color: var(--ink-2);
 }
 
+/* Launch Failure Diagnosis & One-Click Fix Modal */
+.fail-box {
+  border-radius: 13px; padding: 12px 14px; margin-bottom: 11px;
+  border: 1px solid var(--border); background: var(--surface-tint);
+}
+.fail-box.err { background: #FEF2F2; border-color: #FECACA; }
+.fail-box.sol { background: #F0FDF4; border-color: #BBF7D0; }
+.fail-box-label { font-size: 11.5px; font-weight: 800; letter-spacing: 0.02em; margin-bottom: 4px; color: var(--ink-2); }
+.fail-box.err .fail-box-label { color: #991B1B; }
+.fail-box.sol .fail-box-label { color: #065F46; }
+.fail-box-text { font-size: 13px; line-height: 1.6; color: var(--ink); }
+.fail-raw-wrap { margin-top: 8px; font-size: 11.5px; color: #991B1B; }
+.fail-raw-wrap > summary { cursor: pointer; font-weight: 700; opacity: 0.85; }
+.fail-raw {
+  margin-top: 6px; padding: 8px 10px; border-radius: 8px;
+  background: rgba(255, 255, 255, 0.78); border: 1px solid #FECACA;
+  font-size: 11.5px; color: #7F1D1D; word-break: break-word; white-space: pre-wrap;
+}
+.fail-confirm-strip {
+  margin-top: 10px; padding: 12px 14px; border-radius: 13px;
+  background: var(--blue-soft); border: 1px solid #93C5FD;
+  color: #1E3A8A; font-size: 12.5px; line-height: 1.55;
+  animation: viewFade 0.16s ease;
+}
+.fail-confirm-msg strong { color: #1D4ED8; }
+
 /* Light Editorial Audit Feed (Replaces ugly black console!) */
 .light-log-feed {
   max-height: 368px;
