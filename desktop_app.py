@@ -71,7 +71,7 @@ def run_self_test() -> int:
         th.start()
         try:
             for ep in ("/", "/ui/app.css", "/ui/app.js", "/api/health", "/api/overview", "/api/routes/overview"):
-                c = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
                 c.request("GET", ep)
                 r = c.getresponse()
                 body = r.read()

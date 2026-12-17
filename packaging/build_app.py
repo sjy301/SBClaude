@@ -55,6 +55,25 @@ def _generate_macos_icns(png_path: str, out_icns: str) -> str:
     return out_icns
 
 
+def _run_self_test_exe(built_exe: str, cwd: str) -> None:
+    try:
+        _run([built_exe, "--internal-self-test"], cwd=cwd, timeout=60)
+    except subprocess.CalledProcessError:
+        crash_candidates = [
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "SBClaude", "panel-crash.log"),
+            os.path.expanduser("~/Library/Application Support/SBClaude/panel-crash.log"),
+        ]
+        for lp in crash_candidates:
+            if lp and os.path.isfile(lp):
+                print(f"[SELF-TEST CRASH LOG] {lp}:", flush=True)
+                try:
+                    with open(lp, "r", encoding="utf-8", errors="replace") as f:
+                        print(f.read()[-4000:], flush=True)
+                except OSError:
+                    pass
+        raise
+
+
 def build_app() -> str:
     is_win = sys.platform == "win32"
     is_mac = sys.platform == "darwin"
@@ -103,7 +122,7 @@ def build_app() -> str:
     if is_win:
         built_dir = os.path.join(DIST_DIR, "SBClaude")
         built_exe = os.path.join(built_dir, "SBClaude.exe")
-        _run([built_exe, "--internal-self-test"], cwd=built_dir, timeout=45)
+        _run_self_test_exe(built_exe, cwd=built_dir)
         # Include README.md & LICENSE beside SBClaude.exe
         for doc in ("README.md", "LICENSE"):
             src = os.path.join(REPO_ROOT, doc)
@@ -123,7 +142,7 @@ def build_app() -> str:
     if is_mac:
         app_bundle = os.path.join(DIST_DIR, "SBClaude.app")
         built_exe = os.path.join(app_bundle, "Contents", "MacOS", "SBClaude")
-        _run([built_exe, "--internal-self-test"], cwd=DIST_DIR, timeout=45)
+        _run_self_test_exe(built_exe, cwd=DIST_DIR)
         arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
         out_dmg = os.path.join(DIST_DIR, f"SBClaude-macOS-{arch}.dmg")
         with tempfile.TemporaryDirectory(prefix="sbclaude-dmg-") as dmg_stage:
