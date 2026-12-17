@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Hardened macOS Packet Filter (PF) anchor lock for a SBClaude slot.
-# Blocks direct unproxied outbound traffic to Anthropic IPv4/IPv6 ranges,
-# QUIC UDP/443, and WebRTC STUN/TURN UDP ports while keeping local proxy loopback intact.
+# Blocks direct unproxied outbound traffic to Anthropic IPv4/IPv6 ranges while keeping
+# local proxy loopback and unrelated host video calls (Zoom/Teams/FaceTime STUN) intact.
 #
 # Usage:
 #   sudo bash apply_pf_lock.sh <slot_id> <allowed_port>
@@ -54,15 +54,14 @@ fi
 
 mkdir -p /etc/pf.anchors
 cat > "$ANCHOR_FILE" <<EOF
-# SBClaude PF anchor for slot ${SLOT_ID}
+# SBClaude PF anchor active for slot ${SLOT_ID}
 # 1) Always allow local loopback proxy 127.0.0.1:${ALLOWED_PORT}
 pass out quick on lo0 proto tcp to 127.0.0.1 port ${ALLOWED_PORT}
-# 2) Block direct unproxied connections to Anthropic dedicated IPv4 & IPv6 CIDRs (proxy server traffic is unaffected)
+# 2) Block direct unproxied connections (TCP + QUIC UDP/443) to Anthropic dedicated IPv4 & IPv6 CIDRs
+#    (Host-wide STUN UDP ports are NOT blocked here so Zoom/Teams/FaceTime stay unaffected;
+#     per-slot WebRTC UDP is blocked at Chromium + Mihomo + 4.5s live socket guard layers.)
 block out quick inet to { 160.79.104.0/21, 153.61.208.0/20, 153.61.224.0/22, 34.50.145.103/32 }
 block out quick inet6 to 2607:6bc0::/48
-# 3) Block common WebRTC STUN/TURN UDP ports (Anthropic UDP/443 is already blocked by rules #2 above;
-#    avoid blocking host-wide UDP/443 so Hysteria2/TUIC proxies and video calls stay unaffected)
-block out quick proto udp to any port { 3478, 3479, 5349, 19302, 19305 }
 EOF
 
 LOAD_LINE="load anchor \"${ANCHOR}\" from \"${ANCHOR_FILE}\""
@@ -73,4 +72,4 @@ fi
 
 pfctl -a "$ANCHOR" -f "$ANCHOR_FILE"
 pfctl -e >/dev/null 2>&1 || true
-echo "[OK] Loaded macOS PF anchor $ANCHOR -> allowing 127.0.0.1:${ALLOWED_PORT}, blocking direct Anthropic IPv4/IPv6 + QUIC + WebRTC STUN UDP."
+echo "[OK] Loaded macOS PF anchor $ANCHOR -> allowing 127.0.0.1:${ALLOWED_PORT}, blocking direct Anthropic IPv4/IPv6 CIDRs."

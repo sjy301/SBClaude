@@ -86,7 +86,7 @@ SLOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
 IP_POOL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 SLOT_NAME_RE = re.compile(r"^[\w\u4e00-\u9fff .\-()\[\]+/@&]{1,32}$")
 _VALID_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
-STORE_LOCK = threading.Lock()
+STORE_LOCK = threading.RLock()
 
 
 def is_public_ipv4(ip: str) -> bool:
@@ -280,14 +280,23 @@ def load_prefs(path: str = PREFS_JSON) -> dict:
 
 
 def save_prefs(updates: dict, path: str = PREFS_JSON) -> dict:
-    cur = load_prefs(path)
-    cur.update(updates)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.{uuid.uuid4().hex[:6]}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cur, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
-    return cur
+    with STORE_LOCK:
+        cur = load_prefs(path)
+        cur.update(updates)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{uuid.uuid4().hex[:6]}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cur, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        return cur
 
 
 def _preserve_yaml_edges(raw: str) -> str:
@@ -352,12 +361,20 @@ class SlotStore:
     def _commit(self, items: list[dict]) -> None:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         tmp = f"{self.path}.{uuid.uuid4().hex}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(items, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.path)
-        self._items = items
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(items, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+            self._items = items
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     def upsert(
         self,
@@ -392,6 +409,7 @@ class SlotStore:
             raise ValueError("预期出口 IP 必须是公网 IPv4 地址")
 
         with STORE_LOCK:
+            self.reload()
             current = list(self._items)
             existing = next((x for x in current if x.get("id") == sid), None)
             others = [x for x in current if x.get("id") != sid]
@@ -514,6 +532,7 @@ class SlotStore:
         """Remove slot entry from slots.json ONLY (never deletes slot directory on disk)."""
         sid = validate_slot_id(slot_id)
         with STORE_LOCK:
+            self.reload()
             new_items = [x for x in self._items if x.get("id") != sid]
             if len(new_items) == len(self._items):
                 return False
@@ -555,12 +574,20 @@ class IpPoolStore:
     def _commit(self, items: list[dict]) -> None:
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         tmp = f"{self.path}.{uuid.uuid4().hex}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(items, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.path)
-        self._items = items
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(items, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+            self._items = items
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     def upsert(
         self,
@@ -590,6 +617,7 @@ class IpPoolStore:
             raise ValueError("到期日期格式需为 YYYY-MM-DD")
 
         with STORE_LOCK:
+            self.reload()
             current = list(self._items)
             existing = next((x for x in current if x.get("id") == iid), None)
             others = [x for x in current if x.get("id") != iid]
@@ -642,6 +670,7 @@ class IpPoolStore:
     def remove(self, item_id: str) -> bool:
         iid = str(item_id or "").strip()
         with STORE_LOCK:
+            self.reload()
             new_items = [x for x in self._items if x.get("id") != iid]
             if len(new_items) == len(self._items):
                 return False

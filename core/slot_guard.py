@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import http.client
+import ipaddress
 import json
 import os
 import shutil
@@ -131,28 +132,91 @@ POISONING_HOST_ENV_KEYS = (
     "SSH_AUTH_SOCK",
 )
 
-COWORK_DISABLE_PREFS = {
-    "coworkTabEnabled": False,
+# Pure cross-environment / leak-surface security keys (never interfere with v19.28495.1+ merged Chat/WebSearch)
+COWORK_SECURITY_PREFS = {
     "coworkBrowserToolsEnabled": False,
+    "chromeExtensionEnabled": False,
+    "claudeInChromeEnabled": False,
+    "coworkVmIpv6Enabled": False,
+}
+
+# Default Cowork/VM/background-task lock keys: 4 pure security keys + local-device VM lock + 6 scheduled/remote bypass keys.
+# Verified against v19.28495.1 app.asar: coworkLocalTasksOff ONLY denies local "device" execution on cowork/coworkRoutines
+# (keeps cloud & merged Chat intact), while coworkTabEnabled / coworkWebSearchEnabled are excluded to preserve Chat & WebSearch.
+COWORK_DISABLE_PREFS = {
+    **COWORK_SECURITY_PREFS,
+    "coworkLocalTasksOff": True,
     "coworkScheduledTasksEnabled": False,
     "coworkRemoteScheduledTasksEnabled": False,
-    "coworkWebSearchEnabled": False,
-    "coworkVmIpv6Enabled": False,
-    "coworkLocalTasksOff": True,
     "coworkNewLocalScheduledTasksOff": True,
     "coworkDispatchOff": True,
     "coworkRemoteControlOff": True,
     "ccdScheduledTasksEnabled": False,
-    "chromeExtensionEnabled": False,
-    "claudeInChromeEnabled": False,
 }
+
+
+def seed_desktop_chromium_prefs(user_data_dir: str) -> str:
+    """Pre-seed desktop-data/Preferences to disable Chromium DNS prefetching & non-proxied WebRTC UDP."""
+    os.makedirs(user_data_dir, exist_ok=True)
+    pref_path = os.path.join(user_data_dir, "Preferences")
+    prefs: dict = {}
+    if os.path.isfile(pref_path):
+        try:
+            with open(pref_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                prefs = loaded
+        except Exception:
+            prefs = {}
+    changed = False
+    dp = prefs.get("dns_prefetching")
+    if not isinstance(dp, dict):
+        dp = {}
+        prefs["dns_prefetching"] = dp
+    if dp.get("enabled") is not False:
+        dp["enabled"] = False
+        changed = True
+    net_cfg = prefs.get("net")
+    if not isinstance(net_cfg, dict):
+        net_cfg = {}
+        prefs["net"] = net_cfg
+    if net_cfg.get("network_prediction_options") != 2:
+        net_cfg["network_prediction_options"] = 2
+        changed = True
+    wrtc = prefs.get("webrtc")
+    if not isinstance(wrtc, dict):
+        wrtc = {}
+        prefs["webrtc"] = wrtc
+    for wk, wv in (
+        ("ip_handling_policy", "disable_non_proxied_udp"),
+        ("multiple_routes_enabled", False),
+        ("nonproxied_udp_enabled", False),
+    ):
+        if wrtc.get(wk) != wv:
+            wrtc[wk] = wv
+            changed = True
+    if changed or not os.path.isfile(pref_path):
+        tmp = f"{pref_path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(prefs, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, pref_path)
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+    return pref_path
 
 
 def required_slot_env(slot: dict, slots_dir: str = config.SLOTS_DIR, blocker_script: str = config.BLOCKER_SCRIPT) -> dict[str, str]:
     paths = config.slot_paths(slot["id"], slots_dir)
     proxy_url = f"http://127.0.0.1:{int(slot['local_port'])}"
     posix_loc = _locale_to_posix_utf8(str(slot.get("lang") or "en-US"))
-    git_ssh_block = 'cmd /c "echo [SBClaude] Raw SSH port 22 blocked to prevent host IP leak >&2 & exit /b 1"' if platform_util.IS_WINDOWS else "sh -c 'echo \"[SBClaude] Raw SSH port 22 blocked\" >&2; exit 1'"
+    # Git on both Windows (Git for Windows MSYS2 sh) and macOS runs GIT_SSH_COMMAND via sh;
+    # using `cmd /c` on Windows gets rewritten by MSYS2 to `C:/` and hangs git.
+    git_ssh_block = "sh -c 'echo \"[SBClaude] Raw SSH port 22 blocked to prevent host IP leak\" >&2; exit 1'"
     return {
         "HTTP_PROXY": proxy_url,
         "HTTPS_PROXY": proxy_url,
@@ -291,19 +355,35 @@ def heal_slot_desktop_config(
     dis_cowork = is_disable_cowork_enabled(prefs_path) if disable_cowork is None else bool(disable_cowork)
     changed: list[str] = []
     prefs = cfg.get("preferences") if isinstance(cfg.get("preferences"), dict) else {}
+    # Auto-heal legacy v2.7.0 forced Chat/WebSearch-breaking keys without touching user customizations
+    if prefs.get("coworkTabEnabled") is False and prefs.get("coworkWebSearchEnabled") is False:
+        for legacy_k in ("coworkTabEnabled", "coworkWebSearchEnabled"):
+            prefs.pop(legacy_k, None)
+            changed.append(f"pref:cleanup_{legacy_k}")
     if dis_cowork:
         for pk, pv in COWORK_DISABLE_PREFS.items():
             if prefs.get(pk) is not pv:
                 prefs[pk] = pv
                 changed.append(f"pref:{pk}")
     else:
+        for pk, pv in COWORK_DISABLE_PREFS.items():
+            if prefs.get(pk) is pv:
+                prefs.pop(pk, None)
+                changed.append(f"pref:revert_{pk}")
         if prefs.get("coworkTabEnabled") is False:
-            prefs["coworkTabEnabled"] = True
-            changed.append("pref:coworkTabEnabled=True")
-        if prefs.get("coworkLocalTasksOff") is True:
-            prefs["coworkLocalTasksOff"] = False
-            changed.append("pref:coworkLocalTasksOff=False")
+            prefs.pop("coworkTabEnabled", None)
+            changed.append("pref:cleanup_coworkTabEnabled")
     cfg["preferences"] = prefs
+
+    # Isolate coworkUserFilesPath per slot so sibling accounts never share %USERPROFILE%/Claude
+    slot_cowork_files = os.path.join(paths["env_dir"], "cowork-files")
+    os.makedirs(slot_cowork_files, exist_ok=True)
+    if cfg.get("coworkUserFilesPath") != slot_cowork_files:
+        cfg["coworkUserFilesPath"] = slot_cowork_files
+        changed.append("coworkUserFilesPath")
+
+    # Pre-seed desktop-data/Preferences to disable Chromium DNS prefetching & non-proxied WebRTC UDP
+    seed_desktop_chromium_prefs(paths["user_data_dir"])
 
     # Inject slot proxy & isolation env into every stdio MCP server so MCP SDK cannot strip them
     proxy_url = f"http://127.0.0.1:{int(slot['local_port'])}"
@@ -415,12 +495,16 @@ def ensure_claude_code_blocker_file(
       (archived to `cowork-disabled-archive-*` if any directory exists)."""
     os.makedirs(user_data_dir, exist_ok=True)
     slot_root = os.path.dirname(os.path.abspath(user_data_dir))
-    blocker, _ = _place_readonly_blocker(
-        os.path.join(user_data_dir, "claude-code"),
-        "SBClaude read-only placeholder: built-in desktop claude-code unpacking locked; use slots/<id>/bin/ protected CLI instead",
-        archive_base_dir=slot_root,
-        archive_prefix="claude-code-archive",
-    )
+    blocker = ""
+    for cc_name in ("claude-code", "claude-code-fixed"):
+        bpath, _ = _place_readonly_blocker(
+            os.path.join(user_data_dir, cc_name),
+            f"SBClaude read-only placeholder: built-in desktop {cc_name} unpacking locked; use slots/<id>/bin/ protected CLI instead",
+            archive_base_dir=slot_root,
+            archive_prefix="claude-code-archive",
+        )
+        if cc_name == "claude-code":
+            blocker = bpath
     dis_cowork = is_disable_cowork_enabled(prefs_path) if disable_cowork is None else bool(disable_cowork)
     if dis_cowork:
         for name in ("claude-code-vm", "vm_bundles", "ssh-cli-cache"):
@@ -690,10 +774,10 @@ def probe_exit_ip_via_local_port(
 
     ms = int((time.monotonic() - t0) * 1000)
     if ip1 != ip2:
-        return {"ok": False, "ip": None, "ms": ms, "error": f"双接口出口不一致 ({[ip1, ip2]})，疑似分流或 IPv6 泄露"}
+        return {"ok": False, "ip": None, "ms": ms, "drift_detected": True, "error": f"双接口出口不一致 ({[ip1, ip2]})，疑似分流或 IPv6 泄露"}
     if not allow_non_public and not config.is_public_ipv4(ip1):
-        return {"ok": False, "ip": ip1, "ms": ms, "error": f"实测结果不是公网 IPv4: {ip1}"}
-    return {"ok": True, "ip": ip1, "ms": ms, "fallback": used_fallback, "error": ""}
+        return {"ok": False, "ip": ip1, "ms": ms, "drift_detected": True, "error": f"实测结果不是公网 IPv4: {ip1}"}
+    return {"ok": True, "ip": ip1, "ms": ms, "fallback": used_fallback, "drift_detected": False, "error": ""}
 
 
 def assess_ip_purity(entry: dict) -> dict:
@@ -764,9 +848,6 @@ def _fetch_geo_via_ipwho(local_port: int, clean_ip: str, timeout: float = 8.0) -
             "as": f"AS{asn}" if asn else "",
             "lat": data.get("latitude"),
             "lon": data.get("longitude"),
-            "hosting": False,
-            "proxy": False,
-            "mobile": False,
             "geo_source": "ipwho",
             "summary": f"{cc} · {region}/{city} · {isp}".strip(" ·/"),
             "ts": time.time(),
@@ -1072,7 +1153,17 @@ def validate_fw_rule_fields(
     if suffix == "PublicIPv4":
         return {"0.0.0.0-126.255.255.255", "128.0.0.0-255.255.255.255"}.issubset(addr_set)
     if suffix == "AllIPv6":
-        return bool(addr_set & {"::/0", "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "0:0:0:0:0:0:0:0-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"})
+        if addr_set & {"::/0", "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "0:0:0:0:0:0:0:0-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}:
+            return True
+        for tok in addr_set:
+            if "-" in tok:
+                lo, hi = tok.split("-", 1)
+                try:
+                    if int(ipaddress.IPv6Address(lo.strip())) == 0 and int(ipaddress.IPv6Address(hi.strip())) == (1 << 128) - 1:
+                        return True
+                except ValueError:
+                    pass
+        return False
     if suffix == "LoopbackUDP":
         return proto == "UDP" and loopback_ok
     if suffix == "LoopbackOtherPorts":
@@ -1087,18 +1178,41 @@ def check_slot_firewall(slot_id: str, allowed_port: int, slots_dir: str = config
         return {"ok": False, "summary": "待下载桌面模板", "detail": "请先下载独立官方桌面端模板并初始化槽位", "covered": 0, "total": 0}
 
     if not platform_util.IS_WINDOWS:
-        # macOS PF anchor check: MUST verify kernel PF is actually enabled AND anchor has loaded rules (never trust stale file!)
+        # macOS PF anchor check: inspect kernel PF when permitted; on non-root Permission denied, verify anchor & pf.conf installation
         pf_enabled = False
+        pf_perm_denied = False
         if platform_util.IS_MACOS:
             info_res = platform_util.run_quiet(["pfctl", "-s", "info"], timeout=5)
-            pf_enabled = (info_res.returncode == 0) and ("status: enabled" in (info_res.stdout + info_res.stderr).lower())
+            info_txt = (info_res.stdout + info_res.stderr).lower()
+            pf_enabled = (info_res.returncode == 0) and ("status: enabled" in info_txt)
+            pf_perm_denied = (info_res.returncode != 0) and ("permission denied" in info_txt or "operation not permitted" in info_txt)
         res = platform_util.run_quiet(["pfctl", "-a", f"sbclaude/{sid}", "-sr"], timeout=5)
+        res_txt = (res.stdout + res.stderr).lower()
+        if res.returncode != 0 and ("permission denied" in res_txt or "operation not permitted" in res_txt):
+            pf_perm_denied = True
         pf_active = pf_enabled and (res.returncode == 0) and bool(res.stdout.strip())
+        pf_configured = False
+        if not pf_active and pf_perm_denied and platform_util.IS_MACOS:
+            anchor_file = f"/etc/pf.anchors/sbclaude.{sid}"
+            pf_conf = "/etc/pf.conf"
+            try:
+                if os.path.isfile(anchor_file):
+                    atxt = open(anchor_file, "r", encoding="utf-8", errors="ignore").read()
+                    if ("# disabled" not in atxt.lower()) and ("block out quick" in atxt):
+                        ctext = open(pf_conf, "r", encoding="utf-8", errors="ignore").read() if os.path.isfile(pf_conf) else ""
+                        if f'load anchor "sbclaude/{sid}"' in ctext:
+                            pf_configured = True
+            except OSError:
+                pass
+        effective_pf = pf_active or pf_configured
         return {
-            "ok": True,  # On macOS, PF anchor is optional unless strict_mode requires pf_active
-            "pf_active": pf_active,
-            "summary": "PF 锚点已内核激活" if pf_active else "进程代理+lsof强锁 (PF 未激活)",
-            "detail": f"macOS 槽位二进制 {len(exes)} 个 | 内核 PF={'已启用' if pf_active else '未启用/需运行 apply_pf_lock.sh'}",
+            "ok": True,
+            "pf_active": effective_pf,
+            "summary": (
+                "PF 锚点已内核激活" if pf_active
+                else ("PF 锚点已安装（非 root 无法读 /dev/pf 实况）" if pf_configured else "进程代理+lsof强锁 (PF 未激活)")
+            ),
+            "detail": f"macOS 槽位二进制 {len(exes)} 个 | PF={'内核已激活' if pf_active else ('已写入锚点/需root读实况' if pf_configured else '未安装/请运行 apply_pf_lock.sh')}",
             "covered": len(exes),
             "total": len(exes),
         }

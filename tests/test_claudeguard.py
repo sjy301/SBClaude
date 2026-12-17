@@ -470,15 +470,27 @@ rules:
                 platform_util.resolve_target_os_tz("America/New_York; id")
 
     def test_slot_guard_fw_validation_dual_probe_settings_cli_reset(self):
-        # 1) Full-attribute firewall field validation (including Windows 127.0.0.0/255.0.0.0 & strict ::/0 + Direction + Profile)
+        # 1) Full-attribute firewall field validation (Windows full-range IPv6 ::-ffff:..., ::/0 compat, Direction + Profile)
+        full_ipv6 = "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
         self.assertTrue(slot_guard.validate_fw_rule_fields("PublicIPv4", "Any", "Any", "0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255", 18101))
+        self.assertTrue(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", full_ipv6, 18101))
+        self.assertTrue(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", "0:0:0:0:0:0:0:0-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 18101))
+        self.assertTrue(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", "0000:0000:0000:0000:0000:0000:0000:0000-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 18101))
         self.assertTrue(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", "::/0", 18101))
         self.assertFalse(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 18101))
+        self.assertFalse(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", full_ipv6, 18101, direction="Inbound"))
+        self.assertFalse(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", full_ipv6, 18101, profile="Public"))
         self.assertFalse(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", "::/0", 18101, direction="Inbound"))
         self.assertFalse(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", "::/0", 18101, profile="Public"))
         self.assertTrue(slot_guard.validate_fw_rule_fields("LoopbackUDP", "UDP", "Any", "127.0.0.0/255.0.0.0", 18101))
         self.assertTrue(slot_guard.validate_fw_rule_fields("LoopbackOtherPorts", "TCP", "1-18100,18102-65535", "127.0.0.0/255.0.0.0", 18101))
         self.assertFalse(slot_guard.validate_fw_rule_fields("LoopbackOtherPorts", "TCP", "1-18101,18103-65535", "127.0.0.0/255.0.0.0", 18101))
+        # Ensure Windows Apply-Firewall-Lock.ps1 never uses '::/0' (rejected by Win11 fwbase.dll FwVerifyAddresses 0x00100046)
+        ps1_path = os.path.join(REPO_ROOT, "scripts", "windows", "Apply-Firewall-Lock.ps1")
+        with open(ps1_path, "r", encoding="utf-8-sig") as f:
+            ps1_text = f.read()
+        self.assertIn(full_ipv6, ps1_text)
+        self.assertNotIn("::/0", ps1_text)
 
         # 2) Dual-probe fallback when primary probe fails
         class _ProbeSrv(BaseHTTPRequestHandler):
@@ -779,6 +791,7 @@ rules:
                 c.request("GET", "/")
                 r = c.getresponse()
                 self.assertEqual(r.status, 200)
+                self.assertEqual((r.getheader("Cache-Control") or "").lower(), "no-store")
                 idx_body = r.read().decode("utf-8")
                 self.assertIn("SBClaude", idx_body)
                 m_tok = re.search(r'<meta\s+name="sbclaude-token"\s+content="([a-f0-9]+)"', idx_body)
@@ -796,12 +809,12 @@ rules:
                 h = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(h["ok"])
                 self.assertEqual(h["app"], "SBClaude")
-                self.assertEqual(h["version"], "2.7.0")
+                self.assertEqual(h["version"], "2.7.1")
 
                 c.request("GET", "/api/overview")
                 ov = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(ov["ok"])
-                self.assertEqual(ov["version"], "2.7.0")
+                self.assertEqual(ov["version"], "2.7.1")
                 self.assertIsInstance(ov["shortcuts_ready"], bool)
                 self.assertTrue(ov["disable_cowork"])
                 self.assertIsInstance(ov["host_tun_detected"], bool)
@@ -849,6 +862,11 @@ rules:
                 r_rebind = c.getresponse()
                 r_rebind.read()
                 self.assertEqual(r_rebind.status, 403)
+
+                c.request("POST", "/api/slot/save", body="{}", headers={"Host": "evil.example", "Content-Type": "application/json", "X-SBClaude-Token": api_tok})
+                r_rebind_post = c.getresponse()
+                r_rebind_post.read()
+                self.assertEqual(r_rebind_post.status, 403)
 
                 # Save a slot and verify Fail-Closed rejects start without desktop/firewall
                 payload = json.dumps({
@@ -1973,9 +1991,9 @@ proxies:
             with open(cfg_path, "w", encoding="utf-8") as f:
                 json.dump({"mcpServers": {"ext-mcp": {"command": "node", "args": ["index.js"]}}}, f)
 
-            # 1) Separate archives (claude-code-archive-* vs cowork-disabled-archive-*) + 13 Cowork disable flags + 20-var MCP env injection
+            # 1) Separate archives (claude-code-archive-* vs cowork-disabled-archive-*) + claude-code-fixed + Cowork flags + coworkUserFilesPath + desktop Preferences + 20-var MCP env injection
             slot_guard.ensure_claude_code_blocker_file(paths["user_data_dir"], disable_cowork=True)
-            for bname in ("claude-code", "claude-code-vm", "vm_bundles", "ssh-cli-cache"):
+            for bname in ("claude-code", "claude-code-fixed", "claude-code-vm", "vm_bundles", "ssh-cli-cache"):
                 self.assertTrue(os.path.isfile(os.path.join(paths["user_data_dir"], bname)), bname)
             root_entries = os.listdir(paths["root"])
             self.assertTrue(any(e.startswith("claude-code-archive-") for e in root_entries))
@@ -1989,11 +2007,39 @@ proxies:
                 cfg_after = json.load(f)
             for k, v in slot_guard.COWORK_DISABLE_PREFS.items():
                 self.assertEqual(cfg_after["preferences"][k], v)
+            for k, v in slot_guard.COWORK_SECURITY_PREFS.items():
+                self.assertEqual(cfg_after["preferences"][k], v)
+            self.assertTrue(cfg_after["preferences"]["coworkLocalTasksOff"])
+            self.assertTrue(str(cfg_after.get("coworkUserFilesPath") or "").startswith(paths["env_dir"]))
+            # desktop-data/Preferences pre-seeded against DNS prefetch & non-proxied WebRTC UDP
+            with open(os.path.join(paths["user_data_dir"], "Preferences"), "r", encoding="utf-8") as f:
+                dprefs = json.load(f)
+            self.assertFalse(dprefs["dns_prefetching"]["enabled"])
+            self.assertEqual(dprefs["net"]["network_prediction_options"], 2)
+            self.assertEqual(dprefs["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp")
+            # v19.28495.1+ compatibility: do NOT force-disable merged Chat long-task / web-search keys
+            for chat_k in ("coworkTabEnabled", "coworkWebSearchEnabled"):
+                self.assertNotIn(chat_k, cfg_after["preferences"])
+            # Legacy v2.7.0 forced Chat/WebSearch signature is auto-cleaned without breaking custom user prefs
+            cfg_after["preferences"].update({"coworkTabEnabled": False, "coworkWebSearchEnabled": False})
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg_after, f)
+            slot_guard.heal_slot_desktop_config(slot, slots_dir=sdir, disable_cowork=True)
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg_healed = json.load(f)
+            for chat_k in ("coworkTabEnabled", "coworkWebSearchEnabled"):
+                self.assertNotIn(chat_k, cfg_healed["preferences"])
+            # Toggling disable_cowork=False cleanly reverts managed Cowork keys (non-sticky)
+            slot_guard.heal_slot_desktop_config(slot, slots_dir=sdir, disable_cowork=False)
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg_reverted = json.load(f)
+            self.assertNotIn("coworkScheduledTasksEnabled", cfg_reverted["preferences"])
+            self.assertNotIn("coworkLocalTasksOff", cfg_reverted["preferences"])
             mcp_env = cfg_after["mcpServers"]["ext-mcp"]["env"]
             for req_k in ("HTTP_PROXY", "HTTPS_PROXY", "NODE_USE_ENV_PROXY", "GLOBAL_AGENT_HTTPS_PROXY", "npm_config_https_proxy", "PIP_PROXY", "UV_HTTPS_PROXY", "CURL_HOME", "GIT_CONFIG_GLOBAL", "TZ"):
                 self.assertIn(req_k, mcp_env)
 
-            # 2) Poisoning host env vars stripped + desktop args contain localhost-safe --host-resolver-rules
+            # 2) Poisoning host env vars stripped + desktop args MUST NOT pass --host-resolver-rules (v19.28495.1+ Vde blacklist)
             orig_base = os.environ.get("ANTHROPIC_BASE_URL")
             orig_node_opts = os.environ.get("NODE_OPTIONS")
             os.environ["ANTHROPIC_BASE_URL"] = "https://poison.example"
@@ -2003,7 +2049,7 @@ proxies:
                 self.assertNotIn("ANTHROPIC_BASE_URL", penv)
                 self.assertNotIn("NODE_OPTIONS", penv)
                 self.assertIn("CURL_HOME", penv)
-                self.assertIn("GIT_SSH_COMMAND", penv)
+                self.assertTrue(penv["GIT_SSH_COMMAND"].startswith("sh -c "))
             finally:
                 if orig_base is None:
                     os.environ.pop("ANTHROPIC_BASE_URL", None)
@@ -2014,7 +2060,9 @@ proxies:
                 else:
                     os.environ["NODE_OPTIONS"] = orig_node_opts
             dargs = slot_watchdog.build_desktop_args(slot, slots_dir=sdir)
-            self.assertIn("--host-resolver-rules=MAP localhost 127.0.0.1 , MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", dargs)
+            self.assertFalse(any(a.startswith("--host-resolver-rules") for a in dargs))
+            self.assertIn("--proxy-bypass-list=127.0.0.1", dargs)
+            self.assertIn("--disable-features=AsyncDns,DnsOverHttps,MediaRouter,DialMediaRouteProvider,WebRtcHideLocalIpsWithMdns", dargs)
             self.assertIn("--disable-background-networking", dargs)
 
             # 3) Cross-process OS file lock prevents concurrent watchdog double-start
@@ -2073,6 +2121,8 @@ proxies:
             self.assertIn("IP-CIDR,153.61.208.0/20,CLAUDE-DEDICATED,no-resolve", ym_27)
             self.assertIn("IP-CIDR,34.50.145.103/32,CLAUDE-DEDICATED,no-resolve", ym_27)
             self.assertIn("DOMAIN-SUFFIX,us5.datadoghq.com,CLAUDE-DEDICATED", ym_27)
+            self.assertIn("DOMAIN-SUFFIX,browser-intake-us5-datadoghq.com,CLAUDE-DEDICATED", ym_27)
+            self.assertIn("DOMAIN-SUFFIX,api.interface.feedback,CLAUDE-DEDICATED", ym_27)
             self.assertIn("DOMAIN-SUFFIX,withpersona.com,CLAUDE-DEDICATED", ym_27)
             with self.assertRaises(ValueError):
                 slot_mihomo.normalize_and_extract_proxy_names("- {name: Leak, type: direct}")
@@ -2183,6 +2233,198 @@ proxies:
             self.assertIn("127.0.0.1", red)
             self.assertTrue(panel_server._is_host_tun_fake_ip("198.18.0.1"))
             self.assertFalse(panel_server._is_host_tun_fake_ip("192.168.1.5"))
+
+    def test_v271_upgrade_backups_risk_hardening_and_stability(self):
+        """Regression suite for v2.7.1: upgrade backup discovery/rollback/allowlisted delete, Keychain rc!=44 guard,
+        ipwho unknown purity, dual-probe drift_detected 1st-strike, secret redaction, live runtime-config wipe, and PS1 atomic swap."""
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = os.path.join(tmp, "slots")
+            slot = {"id": "slot-b1", "name": "BackupSlot", "mode": "external", "local_port": 18279, "expected_exit_ip": "8.8.8.8", "tz": "America/Los_Angeles"}
+            paths = config.slot_paths("slot-b1", sdir)
+            os.makedirs(paths["desktop_dir"], exist_ok=True)
+            os.makedirs(paths["user_data_dir"], exist_ok=True)
+            os.makedirs(paths["bin_dir"], exist_ok=True)
+            with open(os.path.join(paths["desktop_dir"], "slot-version.json"), "w", encoding="utf-8") as f:
+                json.dump({"version": "2.0.0"}, f)
+            with open(paths["exe_path"], "wb") as f:
+                f.write(b"MZ-new-desktop")
+
+            # Seed live templates + all 4 upgrade backup kinds + non-upgrade archives (reset & cleanup)
+            live_tpl = os.path.join(tmp, "desktop-template")
+            os.makedirs(live_tpl, exist_ok=True)
+            with open(os.path.join(live_tpl, "template-meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"version": "2.0.0"}, f)
+
+            old_tpl = os.path.join(tmp, "template-archive-20261217-100000-abc123")
+            os.makedirs(old_tpl, exist_ok=True)
+            with open(os.path.join(old_tpl, "template-meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"version": "1.9.0"}, f)
+            with open(os.path.join(old_tpl, "blob.bin"), "wb") as f:
+                f.write(b"x" * 204800)
+
+            old_cli_tpl = os.path.join(tmp, "cli-template-archive-20261217-100000-def456")
+            os.makedirs(old_cli_tpl, exist_ok=True)
+            with open(os.path.join(old_cli_tpl, "cli-template-meta.json"), "w", encoding="utf-8") as f:
+                json.dump({"version": "1.0.50"}, f)
+
+            old_slot_desk = os.path.join(paths["root"], "desktop-archive-20261217-100000")
+            os.makedirs(old_slot_desk, exist_ok=True)
+            with open(os.path.join(old_slot_desk, "slot-version.json"), "w", encoding="utf-8") as f:
+                json.dump({"version": "1.9.0"}, f)
+            with open(os.path.join(old_slot_desk, paths["exe_name"]), "wb") as f:
+                f.write(b"MZ-old-desktop")
+
+            old_slot_cli = os.path.join(paths["root"], "cli-archive-20261217-100000")
+            with open(old_slot_cli, "wb") as f:
+                f.write(b"MZ-old-cli" * 1024)
+
+            reset_arch = os.path.join(paths["root"], "reset-archive-20261217-100000")
+            os.makedirs(reset_arch, exist_ok=True)
+            cleanup_arch = os.path.join(tmp, "cleanup-archive-20261217-100000")
+            os.makedirs(cleanup_arch, exist_ok=True)
+
+            # 1) Discovery finds all 4 upgrade backup kinds (incl. single-file cli-archive-*) + extracts versions
+            inv = slot_account.scan_disk_and_archives([slot], slots_dir=sdir, repo_root=tmp)
+            self.assertEqual(len(inv["upgrade_backups"]), 4)
+            self.assertEqual(len(inv["other_archives"]), 2)
+            by_kind = {it["kind"]: it for it in inv["upgrade_backups"]}
+            self.assertEqual(by_kind["desktop_template"]["version"], "1.9.0")
+            self.assertEqual(by_kind["cli_template"]["version"], "1.0.50")
+            self.assertEqual(by_kind["slot_desktop"]["version"], "1.9.0")
+            self.assertTrue(by_kind["slot_cli"]["is_file"])
+
+            # 2) Strict allowlist rejects active directories, account reset archives, cleanup archives, and traversal
+            for forbidden in (paths["desktop_dir"], paths["user_data_dir"], live_tpl, reset_arch, cleanup_arch, os.path.join(tmp, "..", "outside")):
+                with self.assertRaises(ValueError):
+                    slot_account.delete_upgrade_backups([forbidden], slots_dir=sdir, data_root=tmp)
+            self.assertTrue(os.path.isdir(reset_arch))
+            self.assertTrue(os.path.isdir(cleanup_arch))
+            self.assertTrue(os.path.isdir(paths["desktop_dir"]))
+
+            # 3) Rollback restores old template (v1.9.0) and archives current (v2.0.0) safely
+            rb = slot_account.restore_upgrade_backup(old_tpl, slots_dir=sdir, data_root=tmp)
+            self.assertTrue(rb["ok"])
+            self.assertEqual(rb["version"], "1.9.0")
+            self.assertTrue(os.path.isdir(rb["archived_current"]))
+            with open(os.path.join(live_tpl, "template-meta.json"), "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["version"], "1.9.0")
+
+            # 4) Delete single & delete_all remove ONLY upgrade backups while leaving reset/cleanup/live intact
+            d1 = slot_account.delete_upgrade_backups([old_slot_cli], slots_dir=sdir, data_root=tmp)
+            self.assertEqual(d1["count"], 1)
+            self.assertFalse(os.path.exists(old_slot_cli))
+            d_all = slot_account.delete_upgrade_backups(slots_dir=sdir, data_root=tmp, delete_all=True, slots=[slot])
+            self.assertGreaterEqual(d_all["count"], 3)
+            self.assertTrue(os.path.isdir(reset_arch))
+            self.assertTrue(os.path.isdir(cleanup_arch))
+            self.assertTrue(os.path.isdir(live_tpl))
+            self.assertEqual(len(slot_account.scan_disk_and_archives([slot], slots_dir=sdir, repo_root=tmp)["upgrade_backups"]), 0)
+
+            # 5) macOS Keychain master key MUST NOT overwrite on locked/denied (rc=36/128), ONLY create on rc=44 + create_if_missing=True
+            class _FakeRes:
+                def __init__(self, rc, out="", err=""):
+                    self.returncode, self.stdout, self.stderr = rc, out, err
+
+            with patch.object(platform_util, "run_quiet", return_value=_FakeRes(36, "", "User interaction is not allowed")):
+                with patch.object(secret_store, "_macos_keychain_set") as mock_set:
+                    with self.assertRaises(RuntimeError):
+                        secret_store._get_or_create_macos_master_key(create_if_missing=True)
+                    with self.assertRaises(RuntimeError):
+                        secret_store._get_or_create_macos_master_key(create_if_missing=False)
+                    mock_set.assert_not_called()
+            with patch.object(platform_util, "run_quiet", return_value=_FakeRes(44, "", "not found")):
+                with patch.object(secret_store, "_macos_keychain_set") as mock_set:
+                    with self.assertRaises(RuntimeError):
+                        secret_store._get_or_create_macos_master_key(create_if_missing=False)
+                    mock_set.assert_not_called()
+                    k_new = secret_store._get_or_create_macos_master_key(create_if_missing=True)
+                    self.assertEqual(len(k_new), 64)
+                    mock_set.assert_called_once()
+
+            # 6) ipwho fallback without hosting/proxy stays 'unknown' (never falsely cached as '住宅纯净')
+            ipwho_entry = slot_guard.assess_ip_purity({"ok": True, "blocked": False, "ip": "8.8.8.8", "countryCode": "US", "geo_source": "ipwho"})
+            self.assertEqual(ipwho_entry["purity"], "unknown")
+            self.assertNotEqual(ipwho_entry["purity_label"], "住宅纯净")
+
+            # 7) Dual-probe mismatch sets drift_detected=True for immediate 1st-strike Fail-Closed
+            with patch.object(slot_guard, "_fetch_single_probe_ip", side_effect=[("8.8.8.8", ""), ("1.1.1.1", "")]):
+                pr_drift = slot_guard.probe_exit_ip_via_local_port(18279, fallback_ipv4_url="", fallback_dual_url="")
+                self.assertFalse(pr_drift["ok"])
+                self.assertTrue(pr_drift.get("drift_detected"))
+
+            # 8) Enhanced redaction scrubs passwords, UUIDs, Bearer tokens, URI creds, claude:// callbacks, and drive cwd paths
+            dirty = (
+                "password: MySecret123 secret=\"abc\" Bearer eyJhbGciOi token=xyz "
+                "http://usr:pwd@1.2.3.4:8080 claude://claude.ai/login?code=secret999 cwd=D:\\PrivateProj\\app"
+            )
+            cleaned = panel_server._redact_public_ips(dirty)
+            for leaked in ("MySecret123", "eyJhbGciOi", "usr:pwd@", "secret999", "PrivateProj"):
+                self.assertNotIn(leaked, cleaned)
+
+            # 9) Live ManagedMihomoProcess wipes runtime-config.yaml immediately once listening (zero plaintext secrets at rest!)
+            mh_bin = slot_mihomo.CG_MIHOMO_EXE if os.path.isfile(slot_mihomo.CG_MIHOMO_EXE) else slot_mihomo.find_source_mihomo()
+            if mh_bin:
+                mh_work = os.path.join(tmp, "mh-wipe")
+                mh_port = slot_mihomo.pick_ephemeral_port()
+                runner = slot_mihomo.ManagedMihomoProcess(
+                    mh_port,
+                    '- {name: WipeTestHop, type: http, server: 1.2.3.4, port: 8080, username: u, password: supersecretpassword}',
+                    mh_work,
+                    mihomo_exe=mh_bin,
+                )
+                try:
+                    runner.start(wait_timeout=8.0)
+                    # While Mihomo is STILL RUNNING, runtime-config.yaml must already have its plaintext password wiped!
+                    self.assertIsNotNone(runner.proc)
+                    self.assertIsNone(runner.proc.poll())
+                    with open(runner.config_path, "r", encoding="utf-8") as cf:
+                        on_disk = cf.read()
+                    self.assertNotIn("supersecretpassword", on_disk)
+                finally:
+                    runner.stop()
+
+            # 10) Apply-Firewall-Lock.ps1 atomic generation swap & legacy regex guard
+            ps1_path = os.path.join(REPO_ROOT, "scripts", "windows", "Apply-Firewall-Lock.ps1")
+            with open(ps1_path, "r", encoding="utf-8-sig") as f:
+                ps1_src = f.read()
+            self.assertIn("$createdNames", ps1_src)
+            self.assertIn(r"\d+(_|$)", ps1_src)
+            self.assertNotIn("::/0", ps1_src)
+
+            # 11) Panel HTTP /api/slot/save strips upstream_enc & rejects malformed Content-Length with 400
+            s_json = os.path.join(tmp, "slots.json")
+            st = panel_server.PanelState(s_json, sdir, 0)
+            srv = panel_server._DaemonThreadingHTTPServer(("127.0.0.1", 0), panel_server.make_handler(st))
+            pport = srv.server_address[1]
+            st.port = pport
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", pport, timeout=10)
+                c.request(
+                    "POST",
+                    "/api/slot/save",
+                    body=json.dumps({"id": "slot-clean", "name": "Clean", "mode": "external", "local_port": 18290, "expected_exit_ip": "8.8.8.8"}),
+                    headers={"Content-Type": "application/json", "X-SBClaude-Token": st.api_token},
+                )
+                r_sv = c.getresponse()
+                d_sv = json.loads(r_sv.read().decode("utf-8"))
+                self.assertEqual(r_sv.status, 200)
+                self.assertNotIn("upstream_enc", d_sv["slot"])
+                c.request(
+                    "POST",
+                    "/api/disk/delete_upgrade_backups",
+                    body=json.dumps({"paths": [reset_arch]}),
+                    headers={"Content-Type": "application/json", "X-SBClaude-Token": st.api_token},
+                )
+                r_forb = c.getresponse()
+                r_forb.read()
+                self.assertEqual(r_forb.status, 400)
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
     def test_repo_privacy_sanitization(self):
         """Assert ZERO real secrets, private keys, personal paths, or non-allowlisted public IPs exist anywhere in the repo."""

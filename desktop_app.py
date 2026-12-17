@@ -132,7 +132,7 @@ def launch_desktop_gui() -> int:
         state = panel_server.PanelState(config.SLOTS_JSON, config.SLOTS_DIR, port)
         threading.Thread(target=panel_server._rogue_hunter_loop, args=(state,), daemon=True).start()
         threading.Thread(target=panel_server._periodic_audit_loop, args=(state,), daemon=True).start()
-        server = ThreadingHTTPServer((host, port), panel_server.make_handler(state))
+        server = panel_server._DaemonThreadingHTTPServer((host, port), panel_server.make_handler(state))
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
         deadline = time.monotonic() + 5.0
@@ -143,7 +143,7 @@ def launch_desktop_gui() -> int:
 
     try:
         import webview  # type: ignore[import-not-found]
-        webview.create_window(
+        win = webview.create_window(
             "SBClaude · 本地安全网络工作台",
             url=url,
             width=1340,
@@ -151,6 +151,54 @@ def launch_desktop_gui() -> int:
             min_size=(960, 660),
             background_color="#F5F7FA",
         )
+
+        def _confirm_close_if_busy():
+            if state is None:
+                return True
+            with state.lock:
+                busy_job = bool(state.dl_state.get("running") or state.cli_dl_state.get("running") or state.upgrade_state.get("running"))
+            running_slots = []
+            try:
+                for s in state.store.list_slots():
+                    if slot_watchdog.is_slot_running(s["id"], state.slots_dir).get("any_running"):
+                        running_slots.append(s.get("name") or s["id"])
+            except Exception:
+                pass
+            if not busy_job and not running_slots:
+                return True
+            reasons = []
+            if busy_job:
+                reasons.append("客户端安全下载/升级任务仍在进行中")
+            if running_slots:
+                reasons.append(f"仍有 {len(running_slots)} 个隔离槽位运行中（关闭窗口将停止后台游离进程猎手）")
+            prompt = "确定退出 SBClaude 保护台？\n\n• " + "\n• ".join(reasons)
+            if platform_util.IS_WINDOWS:
+                import ctypes
+                # MB_YESNO (0x04) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100) -> IDYES == 6
+                return ctypes.windll.user32.MessageBoxW(None, prompt, "确认退出 SBClaude", 0x134) == 6
+            if platform_util.IS_MACOS:
+                try:
+                    res = subprocess.run(
+                        [
+                            "osascript",
+                            "-e", "on run argv",
+                            "-e", 'display dialog (item 1 of argv) buttons {"取消", "仍要退出"} default button "取消" with icon caution with title "确认退出 SBClaude"',
+                            "-e", "end run",
+                            "--", prompt,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    return res.returncode == 0 and "仍要退出" in (res.stdout or "")
+                except Exception:
+                    return True
+            return True
+
+        try:
+            win.events.closing += _confirm_close_if_busy
+        except Exception:
+            pass
         webview.start(private_mode=False)
     except Exception:
         # Graceful fallback if OS WebView2/WKWebView runtime is unavailable: hand off cleanly to background panel + browser

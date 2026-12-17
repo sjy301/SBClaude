@@ -16,7 +16,9 @@ import http.client
 import json
 import os
 import re
+import shutil
 import ssl
+import stat
 import sys
 import threading
 import time
@@ -24,6 +26,7 @@ import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
+import platform_util
 import slot_guard
 import slot_mihomo
 
@@ -380,12 +383,21 @@ def _query_mihomo_live_connections(ctrl_port: int, ctrl_secret: str) -> list[dic
                 pass
 
 
-def _parse_mihomo_log_hits(log_path: str, max_lines: int = 240) -> list[dict]:
+def _parse_mihomo_log_hits(log_path: str, max_lines: int = 240, max_tail_bytes: int = 131072) -> list[dict]:
     if not os.path.isfile(log_path):
         return []
     try:
-        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()[-max_lines:]
+        fsize = os.path.getsize(log_path)
+        with open(log_path, "rb") as f:
+            if fsize > max_tail_bytes:
+                f.seek(fsize - max_tail_bytes)
+                raw = f.read()
+                nl = raw.find(b"\n")
+                if nl >= 0:
+                    raw = raw[nl + 1 :]
+            else:
+                raw = f.read()
+        lines = raw.decode("utf-8", errors="replace").splitlines()[-max_lines:]
     except OSError:
         return []
     out: list[dict] = []
@@ -498,16 +510,231 @@ def get_slot_route_hits(slot: dict, slots_dir: str = config.SLOTS_DIR, limit: in
     }
 
 
+_UPGRADE_ROOT_PREFIXES = ("template-archive-", "cli-template-archive-")
+_UPGRADE_SLOT_PREFIXES = ("desktop-archive-", "cli-archive-")
+_SAFE_ARCHIVE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _read_backup_version(path: str) -> str:
+    if not os.path.isdir(path):
+        return ""
+    for meta_fn in ("template-meta.json", "cli-template-meta.json", "slot-version.json"):
+        meta = _read_json_safe(os.path.join(path, meta_fn))
+        if meta and meta.get("version"):
+            return str(meta["version"]).strip()
+    return ""
+
+
+def _classify_archive_entry(name: str, scope: str) -> tuple[str, str, str]:
+    if scope == "global":
+        if name.startswith("template-archive-"):
+            return "upgrade_backup", "desktop_template", "官方桌面端旧母版"
+        if name.startswith("cli-template-archive-"):
+            return "upgrade_backup", "cli_template", "官方 CLI 旧母版"
+        if name.startswith("cleanup-archive-"):
+            return "other_archive", "cleanup", "旧残留归档"
+        return "other_archive", "other", "历史备份"
+    if name.startswith("desktop-archive-"):
+        return "upgrade_backup", "slot_desktop", f"槽位 {scope} 旧桌面副本"
+    if name.startswith("cli-archive-"):
+        return "upgrade_backup", "slot_cli", f"槽位 {scope} 旧 CLI 副本"
+    if name.startswith("reset-archive-"):
+        return "other_archive", "reset", f"槽位 {scope} 换号重置备份"
+    if name.startswith("claude-code-archive-"):
+        return "other_archive", "claude_code", f"槽位 {scope} 内置 Code 归档"
+    if name.startswith("cowork-disabled-archive-"):
+        return "other_archive", "cowork", f"槽位 {scope} Cowork 归档"
+    return "other_archive", "other", f"槽位 {scope} 历史归档"
+
+
+def _validate_upgrade_backup_path(raw_path: str, slots_dir: str, data_root: str) -> tuple[str, str, str]:
+    """Strictly validate that `raw_path` is one of the 4 allowed upgrade backup entries.
+
+    Returns `(abs_path, kind, scope)` or raises ValueError. Refuses symlinks, path traversal,
+    active runtime directories, and account reset/cleanup archives.
+    """
+    p = str(raw_path or "").strip()
+    if not p or "\x00" in p:
+        raise ValueError("无效的旧版备份路径")
+    abs_p = os.path.abspath(p)
+    if os.path.islink(abs_p) or not os.path.exists(abs_p):
+        raise ValueError(f"旧版备份不存在或为非法符号链接: {os.path.basename(abs_p)}")
+
+    name = os.path.basename(abs_p)
+    if not _SAFE_ARCHIVE_NAME_RE.match(name):
+        raise ValueError(f"备份目录名称非法: {name}")
+
+    parent_real = os.path.normcase(os.path.realpath(os.path.dirname(abs_p)))
+    data_real = os.path.normcase(os.path.realpath(os.path.abspath(data_root)))
+    slots_real = os.path.normcase(os.path.realpath(os.path.abspath(slots_dir)))
+
+    if parent_real == data_real:
+        if name.startswith("template-archive-") and os.path.isdir(abs_p):
+            return abs_p, "desktop_template", "global"
+        if name.startswith("cli-template-archive-") and os.path.isdir(abs_p):
+            return abs_p, "cli_template", "global"
+        raise ValueError(f"出于安全红线，禁止删除非升级旧版备份目录: {name}")
+
+    grand_parent_real = os.path.normcase(os.path.realpath(os.path.dirname(os.path.dirname(abs_p))))
+    slot_dir_name = os.path.basename(os.path.dirname(abs_p))
+    if grand_parent_real == slots_real:
+        try:
+            sid = config.validate_slot_id(slot_dir_name)
+        except ValueError as exc:
+            raise ValueError(f"非法槽位目录: {slot_dir_name}") from exc
+        if name.startswith("desktop-archive-") and os.path.isdir(abs_p):
+            return abs_p, "slot_desktop", sid
+        if name.startswith("cli-archive-") and (os.path.isfile(abs_p) or os.path.isdir(abs_p)):
+            return abs_p, "slot_cli", sid
+        raise ValueError(f"出于安全红线，禁止删除活跃目录或账号归档: {slot_dir_name}/{name}")
+
+    raise ValueError("路径不在允许的 SBClaude 升级旧版备份白名单目录内")
+
+
+def _force_clear_readonly(path: str) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(path) else 0))
+    except OSError:
+        pass
+    if platform_util.IS_WINDOWS:
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetFileAttributesW(path, 0x80)  # FILE_ATTRIBUTE_NORMAL
+        except Exception:
+            pass
+
+
+def _remove_backup_entry(abs_path: str) -> None:
+    if os.path.isfile(abs_path):
+        _force_clear_readonly(abs_path)
+        os.remove(abs_path)
+        return
+
+    def _on_err(func, p, _exc_info):
+        _force_clear_readonly(p)
+        func(p)
+
+    shutil.rmtree(abs_path, onerror=_on_err)
+
+
+def delete_upgrade_backups(
+    target_paths: list[str] | None = None,
+    *,
+    slots_dir: str = config.SLOTS_DIR,
+    data_root: str = config.DATA_ROOT,
+    delete_all: bool = False,
+    slots: list[dict] | None = None,
+) -> dict:
+    """User-confirmed deletion of ONLY allowlisted Claude upgrade backup folders/files."""
+    candidates: list[str] = []
+    if delete_all:
+        inv = scan_disk_and_archives(slots or [], slots_dir=slots_dir, repo_root=data_root)
+        candidates = [it["path"] for it in inv.get("upgrade_backups", [])]
+    else:
+        for p in (target_paths or []):
+            if isinstance(p, str) and p.strip():
+                candidates.append(p.strip())
+    if not candidates:
+        return {"ok": True, "deleted": [], "count": 0, "freed_mb": 0.0}
+
+    validated: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for raw_p in candidates:
+        abs_p, kind, scope = _validate_upgrade_backup_path(raw_p, slots_dir, data_root)
+        key = os.path.normcase(abs_p)
+        if key not in seen:
+            seen.add(key)
+            validated.append((abs_p, kind, scope))
+
+    deleted: list[dict] = []
+    freed_bytes = 0
+    for abs_p, kind, scope in validated:
+        sz = _dir_size_bytes(abs_p, use_cache=False)
+        _remove_backup_entry(abs_p)
+        freed_bytes += sz
+        deleted.append({"path": abs_p, "name": os.path.basename(abs_p), "kind": kind, "scope": scope, "size_mb": _bytes_to_mb(sz)})
+        if scope != "global":
+            slot_guard.append_slot_log(scope, f"[Disk] 用户已确认删除升级旧版备份 {os.path.basename(abs_p)} (释放 {_bytes_to_mb(sz)} MB)", "INFO", slots_dir)
+    return {"ok": True, "deleted": deleted, "count": len(deleted), "freed_mb": _bytes_to_mb(freed_bytes)}
+
+
+def restore_upgrade_backup(
+    backup_path: str,
+    *,
+    slots_dir: str = config.SLOTS_DIR,
+    data_root: str = config.DATA_ROOT,
+) -> dict:
+    """Roll back an upgraded desktop/CLI template or slot binary to a verified upgrade backup."""
+    abs_p, kind, scope = _validate_upgrade_backup_path(backup_path, slots_dir, data_root)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    tag = f"{stamp}-pre-rollback-{uuid.uuid4().hex[:6]}"
+    restored_ver = _read_backup_version(abs_p)
+
+    def _swap_target(live_path: str, prev_backup_path: str) -> str:
+        archived_cur = ""
+        if os.path.exists(live_path):
+            slot_guard._move_with_retry(live_path, prev_backup_path)
+            archived_cur = prev_backup_path
+        try:
+            slot_guard._move_with_retry(abs_p, live_path)
+        except Exception:
+            if archived_cur and os.path.exists(archived_cur) and not os.path.exists(live_path):
+                try:
+                    slot_guard._move_with_retry(archived_cur, live_path)
+                except Exception:
+                    pass
+            raise
+        return archived_cur
+
+    if kind == "desktop_template":
+        live = os.path.join(data_root, "desktop-template")
+        prev = os.path.join(data_root, f"template-archive-{tag}")
+        archived_cur = _swap_target(live, prev)
+        return {"ok": True, "kind": kind, "scope": "global", "version": restored_ver, "restored_to": live, "archived_current": archived_cur, "needs_firewall_refresh": False}
+
+    if kind == "cli_template":
+        live = os.path.join(data_root, "cli-template")
+        prev = os.path.join(data_root, f"cli-template-archive-{tag}")
+        archived_cur = _swap_target(live, prev)
+        return {"ok": True, "kind": kind, "scope": "global", "version": restored_ver, "restored_to": live, "archived_current": archived_cur, "needs_firewall_refresh": False}
+
+    import slot_watchdog
+    slot_watchdog.stop_slot_processes(scope, slots_dir)
+    paths = config.slot_paths(scope, slots_dir)
+
+    if kind == "slot_desktop":
+        live = paths["desktop_dir"]
+        prev = os.path.join(paths["root"], f"desktop-archive-{tag}")
+        archived_cur = _swap_target(live, prev)
+        slot_guard.append_slot_log(scope, f"[Rollback] 已回滚桌面端至旧版备份 {os.path.basename(abs_p)} (v{restored_ver or 'unknown'})", "WARN", slots_dir)
+        return {"ok": True, "kind": kind, "scope": scope, "slot_id": scope, "version": restored_ver, "restored_to": live, "archived_current": archived_cur, "needs_firewall_refresh": platform_util.IS_WINDOWS}
+
+    if kind == "slot_cli":
+        live = paths["cli_exe_path"]
+        os.makedirs(os.path.dirname(live), exist_ok=True)
+        prev = os.path.join(paths["root"], f"cli-archive-{tag}")
+        archived_cur = _swap_target(live, prev)
+        if not platform_util.IS_WINDOWS and os.path.isfile(live):
+            os.chmod(live, 0o755)
+        slot_guard.append_slot_log(scope, f"[Rollback] 已回滚 CLI 至旧版备份 {os.path.basename(abs_p)}", "WARN", slots_dir)
+        return {"ok": True, "kind": kind, "scope": scope, "slot_id": scope, "version": restored_ver, "restored_to": live, "archived_current": archived_cur, "needs_firewall_refresh": platform_util.IS_WINDOWS}
+
+    raise ValueError(f"不支持回滚的备份类型: {kind}")
+
+
 def scan_disk_and_archives(
     slots: list[dict],
     slots_dir: str = config.SLOTS_DIR,
-    repo_root: str = config.REPO_ROOT,
+    repo_root: str = config.DATA_ROOT,
 ) -> dict:
-    """Transparent white-box disk & archive inventory (NEVER deletes anything)."""
+    """Transparent white-box disk & archive inventory (read-only; NEVER auto-deletes anything)."""
     slot_rows: list[dict] = []
     total_slots_bytes = 0
     archives: list[dict] = []
+    upgrade_backups: list[dict] = []
+    other_archives: list[dict] = []
     total_archive_bytes = 0
+    total_upgrade_backup_bytes = 0
 
     for s in slots:
         sid = s["id"]
@@ -516,17 +743,36 @@ def scan_disk_and_archives(
         if not os.path.isdir(root):
             slot_rows.append({"slot_id": sid, "name": s["name"], "path": root, "size_mb": 0.0, "exists": False, "breakdown": {}})
             continue
-        # Discover per-slot historical archive folders first so we don't double-count them in total_slots_bytes
+        # Discover per-slot historical archive folders AND cli-archive-* single files so they aren't double-counted
         slot_archive_bytes = 0
         try:
             for nm in sorted(os.listdir(root), reverse=True):
-                if "-archive-" in nm:
-                    full = os.path.join(root, nm)
-                    if os.path.isdir(full):
-                        asz = _dir_size_bytes(full, use_cache=False)
-                        slot_archive_bytes += asz
-                        total_archive_bytes += asz
-                        archives.append({"label": f"槽位 {sid} · {nm}", "scope": sid, "path": full, "size_mb": _bytes_to_mb(asz)})
+                if "-archive-" not in nm:
+                    continue
+                full = os.path.join(root, nm)
+                is_cli_file = nm.startswith("cli-archive-") and os.path.isfile(full)
+                if os.path.isdir(full) or is_cli_file:
+                    asz = _dir_size_bytes(full, use_cache=False)
+                    slot_archive_bytes += asz
+                    total_archive_bytes += asz
+                    cat, kind, kind_label = _classify_archive_entry(nm, sid)
+                    rec = {
+                        "label": f"槽位 {sid} · {nm}",
+                        "scope": sid,
+                        "path": full,
+                        "size_mb": _bytes_to_mb(asz),
+                        "category": cat,
+                        "kind": kind,
+                        "kind_label": kind_label,
+                        "version": _read_backup_version(full),
+                        "is_file": is_cli_file,
+                    }
+                    archives.append(rec)
+                    if cat == "upgrade_backup":
+                        total_upgrade_backup_bytes += asz
+                        upgrade_backups.append(rec)
+                    else:
+                        other_archives.append(rec)
         except OSError:
             pass
 
@@ -562,7 +808,24 @@ def scan_disk_and_archives(
                     if os.path.isdir(full):
                         asz = _dir_size_bytes(full, use_cache=False)
                         total_archive_bytes += asz
-                        archives.append({"label": nm, "scope": "global", "path": full, "size_mb": _bytes_to_mb(asz)})
+                        cat, kind, kind_label = _classify_archive_entry(nm, "global")
+                        rec = {
+                            "label": nm,
+                            "scope": "global",
+                            "path": full,
+                            "size_mb": _bytes_to_mb(asz),
+                            "category": cat,
+                            "kind": kind,
+                            "kind_label": kind_label,
+                            "version": _read_backup_version(full),
+                            "is_file": False,
+                        }
+                        archives.append(rec)
+                        if cat == "upgrade_backup":
+                            total_upgrade_backup_bytes += asz
+                            upgrade_backups.append(rec)
+                        else:
+                            other_archives.append(rec)
         except OSError:
             pass
 
@@ -573,7 +836,11 @@ def scan_disk_and_archives(
         "slots_mb": _bytes_to_mb(total_slots_bytes),
         "templates_mb": _bytes_to_mb(total_tpl_bytes),
         "archives_mb": _bytes_to_mb(total_archive_bytes),
+        "upgrade_backups_mb": _bytes_to_mb(total_upgrade_backup_bytes),
+        "other_archives_mb": _bytes_to_mb(max(0, total_archive_bytes - total_upgrade_backup_bytes)),
         "slots": slot_rows,
         "templates": template_rows,
         "archives": archives,
+        "upgrade_backups": upgrade_backups,
+        "other_archives": other_archives,
     }

@@ -257,7 +257,7 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                     srv.register_socket(upstream_sock)
                     out_lines = [f"{method} {target} {version}"]
                     for ln in lines[1:]:
-                        if not ln or ln.lower().startswith(("proxy-authorization:", "proxy-connection:")):
+                        if not ln or ln.lower().startswith(("proxy-authorization:", "proxy-connection:", "connection:", "keep-alive:")):
                             continue
                         out_lines.append(ln)
                     user, pwd = srv.upstream.get("username") or "", srv.upstream.get("password") or ""
@@ -278,13 +278,14 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                     out_lines = [f"{method} {rel_path} {version}"]
                     has_host = False
                     for ln in lines[1:]:
-                        if not ln or ln.lower().startswith("proxy-"):
+                        if not ln or ln.lower().startswith(("proxy-", "connection:", "keep-alive:")):
                             continue
                         if ln.lower().startswith("host:"):
                             has_host = True
                         out_lines.append(ln)
                     if not has_host:
                         out_lines.append(f"Host: {host if port == 80 else f'{host}:{port}'}")
+                    out_lines.append("Connection: close")
                     upstream_sock.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1"))
                     if body_prefix:
                         upstream_sock.sendall(body_prefix)

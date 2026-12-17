@@ -84,16 +84,23 @@ def _macos_keychain_set(service: str, account: str, secret: str) -> None:
         raise RuntimeError(f"macOS Keychain 保存凭据失败: {err}")
 
 
-def _get_or_create_macos_master_key() -> str:
+def _get_or_create_macos_master_key(*, create_if_missing: bool = False) -> str:
     res = platform_util.run_quiet(
         ["security", "find-generic-password", "-s", KEYCHAIN_MASTER_SERVICE, "-a", KEYCHAIN_MASTER_ACCOUNT, "-w"],
         timeout=10,
     )
     if res.returncode == 0 and res.stdout.strip():
         return res.stdout.strip()
-    key = secrets.token_hex(32)
-    _macos_keychain_set(KEYCHAIN_MASTER_SERVICE, KEYCHAIN_MASTER_ACCOUNT, key)
-    return key
+    # macOS Security.framework errSecItemNotFound is strictly exit code 44; never overwrite on lock/deny/transient error!
+    if create_if_missing and res.returncode == 44:
+        key = secrets.token_hex(32)
+        _macos_keychain_set(KEYCHAIN_MASTER_SERVICE, KEYCHAIN_MASTER_ACCOUNT, key)
+        return key
+    err_detail = (res.stderr or res.stdout or "").strip()[:160]
+    raise RuntimeError(
+        f"macOS Keychain 无法读取主密钥 (rc={res.returncode}: {err_detail or '钥匙串未解锁或访问被拒绝'})，"
+        "已中止操作以防覆盖损毁历史加密凭据"
+    )
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -135,7 +142,7 @@ def encrypt_secret(plaintext: str, key_hint: str = "default") -> str:
         if len(encoded) > 2048:
             # Large payloads (e.g. full Clash subscriptions) bypass CLI ARG_MAX / Keychain item size limits
             # using a Keychain-backed master key with pure-stdlib authenticated encryption (LibreSSL-safe).
-            mkey = _get_or_create_macos_master_key()
+            mkey = _get_or_create_macos_master_key(create_if_missing=True)
             return _seal_with_master_key(mkey, raw_bytes)
         acct = "slot-" + hashlib.sha256(key_hint.encode("utf-8")).hexdigest()[:16]
         _macos_keychain_set(KEYCHAIN_SERVICE, acct, encoded)
@@ -174,13 +181,13 @@ def decrypt_secret(payload: str) -> str:
     if payload.startswith("kcaes2:"):
         if not platform_util.IS_MACOS:
             raise RuntimeError("Keychain 凭据仅支持在 macOS 解密")
-        mkey = _get_or_create_macos_master_key()
+        mkey = _get_or_create_macos_master_key(create_if_missing=False)
         return _open_with_master_key(mkey, payload).decode("utf-8")
 
     if payload.startswith("kcaes:"):
         if not platform_util.IS_MACOS:
             raise RuntimeError("Keychain 凭据仅支持在 macOS 解密")
-        mkey = _get_or_create_macos_master_key()
+        mkey = _get_or_create_macos_master_key(create_if_missing=False)
         env = dict(os.environ, SBCLAUDE_KC_KEY=mkey)
         cipher = base64.b64decode(payload[len("kcaes:"):].encode("ascii"))
         last_err = ""

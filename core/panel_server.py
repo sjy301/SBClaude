@@ -54,6 +54,11 @@ import subscription_store
 import template_downloader
 
 
+class _DaemonThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 class PanelState:
     def __init__(self, slots_json: str, slots_dir: str, port: int):
         self.slots_json = slots_json
@@ -65,8 +70,7 @@ class PanelState:
         self.ip_pool = config.IpPoolStore(os.path.join(base_dir, "ip_pool.json"))
         self.sub_store = subscription_store.SubscriptionStore(os.path.join(base_dir, "subscriptions.json"))
         self.lock = threading.Lock()
-        self._slot_probe_locks: dict[str, threading.Lock] = {}
-        self._slot_start_locks: dict[str, threading.Lock] = {}
+        self._slot_op_locks: dict[str, threading.RLock] = {}
         self.api_token = secrets.token_hex(24)
         self.starting_slots: dict[str, float] = {}
         self.last_gates: dict[str, dict] = {}
@@ -87,21 +91,17 @@ class PanelState:
     def is_disable_cowork(self) -> bool:
         return slot_guard.is_disable_cowork_enabled(self.prefs_json)
 
-    def get_slot_probe_lock(self, slot_id: str) -> threading.Lock:
+    def get_slot_probe_lock(self, slot_id: str) -> threading.RLock:
         with self.lock:
-            lk = self._slot_probe_locks.get(slot_id)
+            lk = self._slot_op_locks.get(slot_id)
             if lk is None:
-                lk = threading.Lock()
-                self._slot_probe_locks[slot_id] = lk
+                lk = threading.RLock()
+                self._slot_op_locks[slot_id] = lk
             return lk
 
-    def get_slot_start_lock(self, slot_id: str) -> threading.Lock:
-        with self.lock:
-            lk = self._slot_start_locks.get(slot_id)
-            if lk is None:
-                lk = threading.Lock()
-                self._slot_start_locks[slot_id] = lk
-            return lk
+    def get_slot_start_lock(self, slot_id: str) -> threading.RLock:
+        # Share the same per-slot reentrant lock so Start / Check / Audit / Browser / CLI / Route-Probe never collide on local_port
+        return self.get_slot_probe_lock(slot_id)
 
     def invalidate_slot_gate(self, slot_id: str | None = None) -> None:
         with self.lock:
@@ -317,6 +317,15 @@ def _redact_public_ips(text: str) -> str:
     s = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[REDACTED_EMAIL]", s)
     s = re.sub(r"(?i)([A-Z]:[\\/]+Users[\\/]+)[^\\/\s\"'`]+", r"\1[USER]", s)
     s = re.sub(r"(/(?:Users|home)/)[^/\s\"'`]+", r"\1[USER]", s)
+    s = re.sub(
+        r"(?i)(\b(?:password|passwd|secret|uuid|token|obfs-password|public-key|short-id)\b\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,}\]\r\n]+)",
+        r"\1[REDACTED]",
+        s,
+    )
+    s = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", s)
+    s = re.sub(r"://[^/\s:@]+:[^/\s@]+@", "://[REDACTED]@", s)
+    s = re.sub(r"(?i)claude://[^\s\"'<>]+", "claude://[REDACTED_URI]", s)
+    s = re.sub(r"(?i)(cwd=)[A-Z]:[\\/][^\s,)\r\n]+", r"\1[REDACTED_PATH]", s)
     return s
 
 
@@ -386,9 +395,23 @@ def build_overview(state: PanelState) -> dict:
         upg_st = dict(state.upgrade_state)
 
     host_route_ip = platform_util.get_local_route_ip()
+    upg_backup_cnt = 0
+    try:
+        if os.path.isdir(config.DATA_ROOT):
+            for nm in os.listdir(config.DATA_ROOT):
+                if nm.startswith(("template-archive-", "cli-template-archive-")) and os.path.isdir(os.path.join(config.DATA_ROOT, nm)):
+                    upg_backup_cnt += 1
+        for s_it in slots:
+            sroot = config.slot_paths(s_it["id"], state.slots_dir)["root"]
+            if os.path.isdir(sroot):
+                for nm in os.listdir(sroot):
+                    if nm.startswith(("desktop-archive-", "cli-archive-")):
+                        upg_backup_cnt += 1
+    except OSError:
+        pass
     return {
         "ok": True,
-        "version": "2.7.0",
+        "version": "2.7.1",
         "edition": "app" if config.IS_FROZEN else "lite",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
         "host_os_kind": slot_browser_fp.current_host_os_kind(),
@@ -398,6 +421,7 @@ def build_overview(state: PanelState) -> dict:
         "panel_url": f"http://{config.PANEL_HOST}:{state.port}/",
         "host_route_ip": host_route_ip,
         "host_tun_detected": _is_host_tun_fake_ip(host_route_ip),
+        "upgrade_backups_count": upg_backup_cnt,
         "autostart_enabled": platform_util.get_autostart_enabled(),
         "strict_mode": state.is_strict_mode(),
         "disable_cowork": state.is_disable_cowork(),
@@ -975,7 +999,7 @@ def make_handler(state: PanelState):
                     self._send_json(200, {
                         "ok": True,
                         "app": "SBClaude",
-                        "version": "2.7.0",
+                        "version": "2.7.1",
                         "edition": "app" if config.IS_FROZEN else "lite",
                         "pid": os.getpid(),
                         "port": state.port,
@@ -1065,7 +1089,7 @@ def make_handler(state: PanelState):
                     })
                     return
                 if path == "/api/disk/overview":
-                    self._send_json(200, slot_account.scan_disk_and_archives(state.store.list_slots(), state.slots_dir, config.REPO_ROOT))
+                    self._send_json(200, slot_account.scan_disk_and_archives(state.store.list_slots(), state.slots_dir, config.DATA_ROOT))
                     return
                 if path == "/api/routes/overview":
                     self._send_json(200, build_routes_overview(state))
@@ -1116,7 +1140,13 @@ def make_handler(state: PanelState):
             if not self._check_api_token():
                 self._send_json(403, {"ok": False, "error": "Missing or invalid X-SBClaude-Token"})
                 return
-            cl_raw = int(self.headers.get("Content-Length") or "0")
+            try:
+                cl_raw = int(self.headers.get("Content-Length") or "0")
+                if cl_raw < 0:
+                    raise ValueError("negative")
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "Invalid Content-Length header"})
+                return
             if cl_raw > 0:
                 ctype = (self.headers.get("Content-Type") or "").lower()
                 if "application/json" not in ctype:
@@ -1301,7 +1331,8 @@ def make_handler(state: PanelState):
                         config.save_prefs({"default_slot_id": rec["id"]}, path=state.prefs_json)
                     state.invalidate_fw_cache(rec["id"])
                     state.invalidate_slot_gate(rec["id"])
-                    self._send_json(200, {"ok": True, "slot": rec})
+                    safe_rec = {k: v for k, v in rec.items() if k != "upstream_enc"}
+                    self._send_json(200, {"ok": True, "slot": safe_rec})
                     return
 
                 if path == "/api/slot/set_default":
@@ -1337,13 +1368,52 @@ def make_handler(state: PanelState):
                     archive_path = str(body.get("archive_path") or "").strip()
                     if archive_path:
                         if not (
-                            _is_path_within(archive_path, config.REPO_ROOT)
+                            _is_path_within(archive_path, config.DATA_ROOT)
+                            or _is_path_within(archive_path, config.REPO_ROOT)
                             or _is_path_within(archive_path, state.slots_dir)
                         ):
                             raise ValueError("禁止打开 SBClaude 目录范围之外的任意路径")
-                        platform_util.open_folder_in_file_manager(archive_path)
-                        self._send_json(200, {"ok": True, "path": os.path.abspath(archive_path)})
+                        open_target = os.path.dirname(archive_path) if os.path.isfile(archive_path) else archive_path
+                        platform_util.open_folder_in_file_manager(open_target)
+                        self._send_json(200, {"ok": True, "path": os.path.abspath(open_target)})
                         return
+
+                if path == "/api/disk/delete_upgrade_backups":
+                    del_all = bool(body.get("delete_all") or body.get("delete_all_upgrade_backups"))
+                    raw_paths = body.get("paths")
+                    if not del_all and (not isinstance(raw_paths, list) or not raw_paths):
+                        raise ValueError("请选择要删除的升级旧版备份目录")
+                    res = slot_account.delete_upgrade_backups(
+                        raw_paths if isinstance(raw_paths, list) else None,
+                        slots_dir=state.slots_dir,
+                        data_root=config.DATA_ROOT,
+                        delete_all=del_all,
+                        slots=state.store.list_slots(),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/disk/restore_upgrade_backup":
+                    bpath = str(body.get("path") or "").strip()
+                    if not bpath:
+                        raise ValueError("请指定要回滚的升级旧版备份路径")
+                    res = slot_account.restore_upgrade_backup(
+                        bpath,
+                        slots_dir=state.slots_dir,
+                        data_root=config.DATA_ROOT,
+                    )
+                    re_sid = str(res.get("slot_id") or "")
+                    if re_sid:
+                        state.invalidate_fw_cache(re_sid)
+                        state.invalidate_slot_gate(re_sid)
+                        if res.get("needs_firewall_refresh") and bool(body.get("apply_firewall", False)):
+                            slot_obj = state.store.get(re_sid)
+                            if slot_obj:
+                                _apply_slot_firewall(slot_obj, state.slots_dir, remove_only=False)
+                                state.invalidate_fw_cache(re_sid)
+                                res["firewall_refreshed"] = True
+                    self._send_json(200, res)
+                    return
 
                     sid = config.validate_slot_id(str(body.get("slot_id") or ""))
                     paths = config.slot_paths(sid, state.slots_dir)
@@ -1430,7 +1500,8 @@ def make_handler(state: PanelState):
                     slot = state.store.get(str(body.get("slot_id") or ""))
                     if not slot:
                         raise ValueError("未找到槽位")
-                    res = slot_watchdog.launch_slot_cli_terminal(slot, str(body.get("cwd") or ""), slots_json=state.slots_json, slots_dir=state.slots_dir)
+                    with state.get_slot_probe_lock(slot["id"]):
+                        res = slot_watchdog.launch_slot_cli_terminal(slot, str(body.get("cwd") or ""), slots_json=state.slots_json, slots_dir=state.slots_dir)
                     self._send_json(200, res)
                     return
 
@@ -1478,13 +1549,14 @@ def make_handler(state: PanelState):
                         raise ValueError("未找到槽位")
                     url = str(body.get("url") or slot_browser_fp.DEFAULT_CHECK_URL).strip() or slot_browser_fp.DEFAULT_CHECK_URL
                     bpref = body.get("browser_pref")
-                    res = slot_watchdog.launch_slot_isolated_browser(
-                        slot,
-                        url=url,
-                        slots_json=state.slots_json,
-                        slots_dir=state.slots_dir,
-                        browser_pref=str(bpref) if bpref else None,
-                    )
+                    with state.get_slot_probe_lock(slot["id"]):
+                        res = slot_watchdog.launch_slot_isolated_browser(
+                            slot,
+                            url=url,
+                            slots_json=state.slots_json,
+                            slots_dir=state.slots_dir,
+                            browser_pref=str(bpref) if bpref else None,
+                        )
                     self._send_json(200, res)
                     return
 
@@ -1661,15 +1733,16 @@ def make_handler(state: PanelState):
                         if not slot:
                             raise ValueError("未找到槽位")
                         port = int(slot["local_port"])
-                        if slot_guard.is_local_port_open(port, timeout=0.4):
-                            res = slot_guard.probe_exit_ip_via_local_port(port)
-                            if res.get("ok") and res.get("ip"):
-                                res["geo"] = slot_guard.fetch_exit_ip_geo(port, res["ip"])
-                        else:
-                            mode, raw, _ = _resolve_proxy_source(state, {"slot_id": slot_id})
-                            if mode == "external":
-                                raise RuntimeError(f"外部端口 127.0.0.1:{port} 未监听")
-                            res = slot_guard.detect_mihomo_exit_ip(raw) if mode == "mihomo" else slot_guard.detect_upstream_exit_ip(raw)
+                        with state.get_slot_probe_lock(slot["id"]):
+                            if slot_guard.is_local_port_open(port, timeout=0.4):
+                                res = slot_guard.probe_exit_ip_via_local_port(port)
+                                if res.get("ok") and res.get("ip"):
+                                    res["geo"] = slot_guard.fetch_exit_ip_geo(port, res["ip"])
+                            else:
+                                mode, raw, _ = _resolve_proxy_source(state, {"slot_id": slot_id})
+                                if mode == "external":
+                                    raise RuntimeError(f"外部端口 127.0.0.1:{port} 未监听")
+                                res = slot_guard.detect_mihomo_exit_ip(raw) if mode == "mihomo" else slot_guard.detect_upstream_exit_ip(raw)
                         self._send_json(200, {"ok": bool(res.get("ok")), "slot_id": slot_id, "matched": res.get("ip") == slot["expected_exit_ip"], **res})
                         return
                     raise ValueError("请指定 pool_id 或 slot_id")
@@ -2021,7 +2094,7 @@ def main() -> int:
         threading.Thread(target=_rogue_hunter_loop, args=(state,), daemon=True).start()
         threading.Thread(target=_periodic_audit_loop, args=(state,), daemon=True).start()
 
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
+    server = _DaemonThreadingHTTPServer((args.host, args.port), make_handler(state))
     if not args.no_browser:
         threading.Timer(0.4, lambda: platform_util.open_app_window(url, prefer_browser=bool(args.browser))).start()
     try:

@@ -102,7 +102,11 @@ def verify_code_signature(target_path: str) -> tuple[bool, str]:
         )
         res = platform_util.run_quiet(["powershell.exe", "-NoProfile", "-Command", ps], timeout=20)
         out = (res.stdout or "").strip()
-        return (out.startswith("Valid|") and ("Anthropic" in out)), out
+        trusted_win = any(
+            pat in out
+            for pat in ("CN=Anthropic, PBC", 'CN="Anthropic, PBC"', "O=Anthropic, PBC", 'O="Anthropic, PBC"')
+        )
+        return (out.startswith("Valid|") and trusted_win), out
 
     if platform_util.IS_MACOS:
         v_res = platform_util.run_quiet(["codesign", "--verify", "--deep", "--strict", target_path], timeout=20)
@@ -392,7 +396,7 @@ def download_official_template(
                 raise RuntimeError(f"SHA-1 校验失败 (实测={got_sha1[:10]}, 期望={rel['sha1'][:10]})")
 
             _emit("extracting", f"SHA-1 通过，正在绿色解压 v{ver}...", 88, ver)
-            stage_extract = os.path.join(os.path.dirname(os.path.abspath(template_dir)), f".staging-tpl-{int(time.time())}")
+            stage_extract = os.path.join(os.path.dirname(os.path.abspath(template_dir)), f".staging-tpl-{int(time.time())}-{uuid.uuid4().hex[:6]}")
             core_exe = _safe_extract_nupkg(nupkg_path, stage_extract)
             _emit("verifying", "正在校验 Anthropic 官方数字签名...", 93, ver)
             sig_ok, sig_info = signature_verifier(core_exe)
@@ -416,7 +420,15 @@ def download_official_template(
             stamp = time.strftime("%Y%m%d-%H%M%S")
             archived_prev = os.path.join(os.path.dirname(os.path.abspath(template_dir)), f"template-archive-{stamp}-{uuid.uuid4().hex[:6]}")
             shutil.move(template_dir, archived_prev)
-        shutil.move(stage_extract, template_dir)
+        try:
+            shutil.move(stage_extract, template_dir)
+        except Exception:
+            if archived_prev and os.path.exists(archived_prev) and not os.path.exists(template_dir):
+                try:
+                    shutil.move(archived_prev, template_dir)
+                except OSError:
+                    pass
+            raise
 
         _emit("done", f"官方桌面端模板 v{ver} 已就绪", 100, ver, ok=True)
         return {"ok": True, "version": ver, "template_dir": template_dir, "exit_ip": exit_ip, "archived_previous": archived_prev}
@@ -585,7 +597,15 @@ def download_official_cli_template(
             stamp = time.strftime("%Y%m%d-%H%M%S")
             archived_prev = os.path.join(os.path.dirname(os.path.abspath(cli_dir)), f"cli-template-archive-{stamp}-{uuid.uuid4().hex[:6]}")
             shutil.move(cli_dir, archived_prev)
-        shutil.move(stage_dir, cli_dir)
+        try:
+            shutil.move(stage_dir, cli_dir)
+        except Exception:
+            if archived_prev and os.path.exists(archived_prev) and not os.path.exists(cli_dir):
+                try:
+                    shutil.move(archived_prev, cli_dir)
+                except OSError:
+                    pass
+            raise
 
         _emit("done", f"官方 Claude Code CLI v{ver} 已就绪", 100, ver, ok=True)
         return {"ok": True, "version": ver, "cli_dir": cli_dir, "exit_ip": exit_ip, "archived_previous": archived_prev}

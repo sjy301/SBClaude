@@ -32,7 +32,7 @@ import config
 import secret_store
 import slot_mihomo
 
-_SUB_LOCK = threading.Lock()
+_SUB_LOCK = threading.RLock()
 MAX_SUB_BYTES = 8 * 1024 * 1024
 
 _REGION_RULES = (
@@ -1162,11 +1162,20 @@ class SubscriptionStore:
         nodes = self.decrypt_nodes(sub_id)
         lat_map = test_nodes_latency(nodes, timeout=timeout, allow_loopback=allow_loopback)
         with _SUB_LOCK:
+            self.reload()
             new_items = []
             for it in self._items:
                 if it.get("id") == sub_id:
                     updated = dict(it)
-                    updated["nodes_meta"] = _public_nodes_meta(nodes, lat_map)
+                    cur_meta = updated.get("nodes_meta") or []
+                    if cur_meta:
+                        merged = []
+                        for m in cur_meta:
+                            nm = m.get("name")
+                            merged.append({**m, "latency_ms": lat_map[nm]} if nm in lat_map else dict(m))
+                        updated["nodes_meta"] = merged
+                    else:
+                        updated["nodes_meta"] = _public_nodes_meta(nodes, lat_map)
                     new_items.append(updated)
                 else:
                     new_items.append(it)

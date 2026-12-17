@@ -412,7 +412,8 @@ CLAUDE_CORE_SUFFIXES = (
     "claude.app", "claude.dev", "claude.new", "claude.site", "claudemcpclient.com",
     "claudemcpcontent.com", "claudestudio.com", "claudepages.dev", "claudeacademy.com",
     "chatbotclaude.com", "statsigapi.net", "statsig.com", "sentry.io", "datadoghq.com",
-    "us5.datadoghq.com", "segment.io", "segment.com", "withpersona.com", "yoti.com",
+    "us5.datadoghq.com", "browser-intake-us5-datadoghq.com", "api.interface.feedback",
+    "segment.io", "segment.com", "withpersona.com", "yoti.com",
     "siftscience.com", "usefathom.com", "challenges.cloudflare.com", "hcaptcha.com",
     "intercom.io", "intercomcdn.com", "intercomassets.com", "intercom-messenger.com",
     "anthropic.auth0.com", "servd-anthropic-website.b-cdn.net", "anthropic-com.ghost.io",
@@ -594,7 +595,13 @@ class ManagedMihomoProcess:
         ok, msg = test_mihomo_config_syntax(self.config_path, self.work_dir, self.mihomo_exe)
         if not ok:
             self._wipe_runtime_config()
-            raise ValueError(f"Mihomo 节点配置校验失败: {msg[:240]}")
+            safe_msg = re.sub(
+                r"(?i)(\b(?:password|passwd|secret|uuid|username|token|obfs-password|public-key|short-id)\b\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,}\]]+)",
+                r"\1[REDACTED]",
+                str(msg or ""),
+            )
+            safe_msg = re.sub(r"://[^/\s:@]+:[^/\s@]+@", "://[REDACTED]@", safe_msg)
+            raise ValueError(f"Mihomo 节点配置校验失败: {safe_msg[:240]}")
 
         self._log_fp = open(self.log_path, "wb")
         kwargs: dict = {"cwd": self.work_dir, "stdout": self._log_fp, "stderr": subprocess.STDOUT}
@@ -612,6 +619,8 @@ class ManagedMihomoProcess:
                 raise RuntimeError("独立 Mihomo 启动后立即退出，请检查节点配置")
             try:
                 with socket.create_connection(("127.0.0.1", self.local_port), timeout=0.3):
+                    # Mihomo holds parsed config in memory once listening; wipe plaintext secrets from disk immediately
+                    self._wipe_runtime_config()
                     return
             except OSError:
                 time.sleep(0.15)

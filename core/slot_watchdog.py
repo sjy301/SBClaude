@@ -76,15 +76,22 @@ def bind_claude_uri_to_default_slot() -> tuple[bool, str]:
 
 
 def _restore_claude_uri_if_needed(original_val: str | None, slot_root: str, slot_id: str, slots_dir: str) -> None:
-    if not platform_util.IS_WINDOWS or original_val is None:
+    if not platform_util.IS_WINDOWS:
         return
     cur = read_claude_uri_reg() or ""
+    if not cur:
+        return
     if os.path.normcase(os.path.abspath(slot_root)) in os.path.normcase(cur):
         import winreg
         try:
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CLAUDE_URI_REG_PATH) as k:
-                winreg.SetValueEx(k, "", 0, winreg.REG_SZ, original_val)
-            slot_guard.append_slot_log(slot_id, "[ProtocolGuard] 已恢复 claude:// 协议指向防槽位抢占", "INFO", slots_dir)
+            if original_val is not None:
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CLAUDE_URI_REG_PATH) as k:
+                    winreg.SetValueEx(k, "", 0, winreg.REG_SZ, original_val)
+                slot_guard.append_slot_log(slot_id, "[ProtocolGuard] 已恢复 claude:// 协议指向防槽位抢占", "INFO", slots_dir)
+            else:
+                # Fresh Windows machine had no claude:// key before Electron registered its bare unshielded .exe -> bind safely to SBClaude!
+                ensure_claude_uri_bound_to_sbclaude()
+                slot_guard.append_slot_log(slot_id, "[ProtocolGuard] 检测到新机 claude:// 被槽位裸路径抢占，已自动改绑为 SBClaude 安全入口", "INFO", slots_dir)
         except OSError:
             pass
 
@@ -174,11 +181,21 @@ def _expand_process_tree(roots: list[int], children_map: dict[int, list[int]], s
     return out
 
 
-def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
-    paths = config.slot_paths(slot_id, slots_dir)
-    out: dict = {"app": [], "cli": [], "browser": [], "fp_guardian": [], "watchdog": [], "pid_names": {}}
-    proc_rows: list[tuple[int, int, str, str]] = []
+_PROC_CACHE_LOCK = threading.Lock()
+_PROC_CACHE_TS = 0.0
+_PROC_CACHE_ROWS: list[tuple[int, int, str, str]] = []
+_PROC_CACHE_TTL = 1.5
 
+
+def _get_os_proc_rows(*, force_refresh: bool = False) -> list[tuple[int, int, str, str]]:
+    """Fetch OS process table once and share across sibling slot inspections within a 1.5s TTL."""
+    global _PROC_CACHE_TS, _PROC_CACHE_ROWS
+    now = time.monotonic()
+    if not force_refresh:
+        with _PROC_CACHE_LOCK:
+            if _PROC_CACHE_ROWS and (now - _PROC_CACHE_TS) < _PROC_CACHE_TTL:
+                return list(_PROC_CACHE_ROWS)
+    rows: list[tuple[int, int, str, str]] = []
     if platform_util.IS_WINDOWS:
         ps = (
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
@@ -194,9 +211,9 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
                 parts = ln.split("\t", 3)
                 if len(parts) < 4 or not parts[0].isdigit() or not parts[1].isdigit():
                     continue
-                proc_rows.append((int(parts[0]), int(parts[1]), parts[2].strip(), parts[3]))
+                rows.append((int(parts[0]), int(parts[1]), parts[2].strip(), parts[3]))
         except Exception:
-            return out
+            return []
     else:
         try:
             res = platform_util.run_quiet(["ps", "-axo", "pid=,ppid=,command="], timeout=5)
@@ -206,9 +223,21 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
                     continue
                 cmd = parts[2]
                 pname = os.path.basename(cmd.split(None, 1)[0])
-                proc_rows.append((int(parts[0]), int(parts[1]), pname, cmd))
+                rows.append((int(parts[0]), int(parts[1]), pname, cmd))
         except Exception:
-            return out
+            return []
+    with _PROC_CACHE_LOCK:
+        _PROC_CACHE_TS = time.monotonic()
+        _PROC_CACHE_ROWS = rows
+    return list(rows)
+
+
+def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR, *, force_refresh: bool = False) -> dict:
+    paths = config.slot_paths(slot_id, slots_dir)
+    out: dict = {"app": [], "cli": [], "browser": [], "fp_guardian": [], "watchdog": [], "pid_names": {}}
+    proc_rows = _get_os_proc_rows(force_refresh=force_refresh)
+    if not proc_rows:
+        return out
 
     children_map: dict[int, list[int]] = {}
     pid_names: dict[int, str] = {}
@@ -256,7 +285,7 @@ def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
             continue
 
         if platform_util.IS_WINDOWS:
-            if pname_l == exe_name_l or (desk_dir_l in cmd_l and pname_l not in ("powershell.exe", "pwsh.exe", "cmd.exe", "explorer.exe")):
+            if pname_l == exe_name_l or ((desk_dir_l in cmd_l or udata_dir_l in cmd_l) and pname_l not in ("powershell.exe", "pwsh.exe", "cmd.exe", "explorer.exe")):
                 app_roots.append(pid)
             elif pname_l == cli_name_l or (cli_path_l in cmd_l and pname_l not in ("powershell.exe", "pwsh.exe", "cmd.exe")):
                 cli_roots.append(pid)
@@ -454,8 +483,8 @@ def build_desktop_args(slot: dict, slots_dir: str = config.SLOTS_DIR, extra_args
         paths["exe_path"],
         f"--user-data-dir={paths['user_data_dir']}",
         f"--proxy-server=http://127.0.0.1:{port}",
-        "--proxy-bypass-list=127.0.0.1;localhost",
-        "--host-resolver-rules=MAP localhost 127.0.0.1 , MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+        "--proxy-bypass-list=127.0.0.1",
+        # Do NOT pass --host-resolver-rules to Claude Desktop: v19.28495.1+ app.asar switch blacklist (Vde) refuses to start (Exit=1)
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         "--enforce-webrtc-ip-permission-check",
         "--disable-quic",
@@ -526,6 +555,16 @@ def _start_power_watcher(on_suspend_cb, on_resume_cb=None):
 
         cb = WNDPROC(_proc)
         try:
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+            user32.RegisterClassW.argtypes = [ctypes.c_void_p]
+            user32.RegisterClassW.restype = wintypes.ATOM
+            user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.HWND, wintypes.HMENU, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            user32.CreateWindowExW.restype = wintypes.HWND
             hinst = kernel32.GetModuleHandleW(None)
             cls = f"SBClaudePower_{os.getpid()}"
             wc = WNDCLASSW()
@@ -786,6 +825,15 @@ def launch_slot_isolated_browser(
                     pass
                 break
             time.sleep(0.15)
+        if not cdp_attached:
+            # Fail-Closed: never leave an uncloaked browser running with real host timezone/WebRTC!
+            try:
+                platform_util.kill_pid_tree(br_proc.pid)
+            except Exception:
+                pass
+            stop_slot_browser_processes(sid, slots_dir)
+            slot_guard.append_slot_log(sid, "[BrowserFP] CDP 隐匿注入超时，已按 Fail-Closed 关闭未伪装浏览器", "ERROR", slots_dir)
+            raise RuntimeError("指纹浏览器安全 CDP 注入超时（未完成时区/WebRTC 伪装），已按 Fail-Closed 自动关闭防泄露；请关闭残留窗口后重试")
 
     slot_guard.append_slot_log(
         sid,
@@ -928,9 +976,10 @@ def swap_unlogged_slot_ip_and_retry(
         geo=slot_guard.get_cached_geo(updated["expected_exit_ip"]),
         relaunch=relaunch,
     )
+    safe_slot = {k: v for k, v in updated.items() if k != "upstream_enc"}
     return {
         "ok": True,
-        "slot": updated,
+        "slot": safe_slot,
         "old_ip": old_ip,
         "new_ip": updated["expected_exit_ip"],
         **{k: v for k, v in rst.items() if k != "ok"},
@@ -997,15 +1046,16 @@ def launch_slot_cli_terminal(slot: dict, cwd: str, *, slots_json: str = config.S
             )
         subprocess.Popen(f'cmd.exe /k ""{helper_cmd}""', cwd=work_dir, env=env, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10))
     else:
-        # macOS Terminal.app launch with safely quoted isolated env script (prepend slot bin to PATH)
+        # macOS Terminal.app launch with safely quoted isolated env script (unset host poison vars + prepend slot bin to PATH)
         helper = os.path.join(paths["temp_dir"], "open-cli.command")
         mac_env_map = dict(slot_guard.required_slot_env(slot, slots_dir=slots_dir))
         mac_env_map["TMPDIR"] = paths["temp_dir"]
         mac_env_map["XDG_CONFIG_HOME"] = paths["profile_dir"]
+        unsets = " ".join(slot_guard.POISONING_HOST_ENV_KEYS)
         exports = "\n".join(f"export {k}={shlex.quote(str(v))}" for k, v in mac_env_map.items())
         with open(helper, "w", encoding="utf-8", newline="\n") as f:
             f.write(
-                f"#!/usr/bin/env bash\n{exports}\n"
+                f"#!/usr/bin/env bash\nunset {unsets}\n{exports}\n"
                 f"export PATH={shlex.quote(paths['bin_dir'])}:\"$PATH\"\n"
                 f"cd {shlex.quote(work_dir)}\nexec {shlex.quote(paths['cli_exe_path'])}\n"
             )
@@ -1308,13 +1358,27 @@ def run_slot_watchdog(
                         last_route_ip = cur_route
 
                     if proc is not None and proc.poll() is not None:
-                        st_after = _list_slot_pids(sid, slots_dir)
-                        if not st_after["app"] and not st_after["cli"] and not st_after["browser"]:
-                            slot_guard.append_slot_log(sid, f"[Watchdog] 桌面端已退出 (Exit={proc.returncode})", "INFO", slots_dir)
-                            break
-                        proc = None
-                        guard_only = True
-                        _write_wd_state(None)
+                        st_after = _list_slot_pids(sid, slots_dir, force_refresh=True)
+                        if not st_after["app"]:
+                            if reused_guard_proxy:
+                                # Proxy is owned by the sibling guard_only watchdog; exit cleanly so it restores watchdog_state and never races!
+                                slot_guard.append_slot_log(sid, f"[Watchdog] 桌面端已退出 (Exit={proc.returncode})，由在运守卫代理继续守护浏览器/CLI", "INFO", slots_dir)
+                                break
+                            if not st_after["cli"] and not st_after["browser"]:
+                                slot_guard.append_slot_log(sid, f"[Watchdog] 桌面端已退出 (Exit={proc.returncode})", "INFO", slots_dir)
+                                break
+                            # Desktop exited while Browser/CLI remain open: hand off lock from desktop.lock -> guard.lock so Desktop can be restarted!
+                            proc = None
+                            guard_only = True
+                            _write_wd_state(None)
+                            new_g_fp = _acquire_slot_lock(os.path.join(paths["root"], "guard.lock"))
+                            if new_g_fp is not None:
+                                _release_slot_lock(lock_fp)
+                                lock_fp = new_g_fp
+                        else:
+                            proc = None
+                            guard_only = True
+                            _write_wd_state(None)
 
                     if guard_only and tick > 10:
                         st_chk = _list_slot_pids(sid, slots_dir)
@@ -1352,9 +1416,11 @@ def run_slot_watchdog(
                             got_ip = probe.get("ip")
                             if probe.get("ok") and got_ip == slot["expected_exit_ip"]:
                                 ip_fail = 0
-                            elif got_ip and got_ip != slot["expected_exit_ip"]:
-                                # Confirmed real exit IP drift -> immediate 1st-strike Fail-Closed shutdown!
-                                _emergency(f"实测出口 IP 漂移 ({got_ip} != 绑定 {slot['expected_exit_ip']})")
+                            elif probe.get("drift_detected") or (got_ip and got_ip != slot["expected_exit_ip"]):
+                                # Confirmed real exit IP drift or dual-stack split-tunnel leak -> immediate 1st-strike Fail-Closed shutdown!
+                                exp_ip = slot["expected_exit_ip"]
+                                detail_msg = probe.get("error") or f"{got_ip} != 绑定 {exp_ip}"
+                                _emergency(f"实测出口异常/分流泄露 ({detail_msg})")
                                 break
                             else:
                                 # Transient timeout/TLS hiccup -> tolerate brief residential jitter (3 strikes ~9s)
@@ -1418,7 +1484,7 @@ def main() -> int:
     parser.add_argument("--browser-guard", action="store_true")
     parser.add_argument("--launch-cli", action="store_true")
     parser.add_argument("--cwd", default="")
-    args = parser.parse_args()
+    args, _extra_cli = parser.parse_known_args()
 
     if args.launch_default:
         # Pin trusted local config paths for URI/shortcut entry so `%1` arguments cannot redirect to untrusted files
@@ -1428,8 +1494,8 @@ def main() -> int:
     store = config.SlotStore(args.slots_json)
     sid = args.slot
     if args.launch_default or not sid:
-        default_slot = store.get_default_slot()
-        if not default_slot:
+        all_s = store.list_slots()
+        if not all_s:
             # No slots configured yet -> open the control panel cleanly instead of failing silently
             url = f"http://{config.PANEL_HOST}:{config.PANEL_PORT}/"
             if not slot_guard.is_local_port_open(config.PANEL_PORT, timeout=0.4):
@@ -1437,7 +1503,20 @@ def main() -> int:
             else:
                 platform_util.open_app_window(url)
             return 0
-        sid = default_slot["id"]
+        # Prevent cross-account OAuth linkage when clicking claude:// on a multi-slot setup
+        if args.uri and args.uri.lower().startswith("claude://") and len(all_s) > 1:
+            running_slots = [s["id"] for s in all_s if is_slot_running(s["id"], args.slots_dir)["running"]]
+            if len(running_slots) == 1:
+                sid = running_slots[0]
+            else:
+                _notify_user_and_open_panel(
+                    "SBClaude 防串号拦截 (claude:// 回调)",
+                    "检测到多个账号槽位且当前未唯一运行单个桌面端，已拦截自动投递以防 OAuth 串号。\n\n请在打开的 SBClaude 保护台中选择目标槽位并粘贴/定向投递登录链接。",
+                )
+                return 0
+        else:
+            default_slot = store.get_default_slot()
+            sid = default_slot["id"] if default_slot else all_s[0]["id"]
 
     if args.launch_cli:
         slot = store.get(sid)

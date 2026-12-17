@@ -165,13 +165,16 @@ def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str 
                 lp = int(lp_s) if lp_s.isdigit() else 0
                 rh, rp_s = rem.rsplit(":", 1) if ":" in rem else (rem, "0")
                 rp = int(rp_s) if rp_s.isdigit() else 0
+                lh = lh.strip("[]")
+                rh = rh.strip("[]")
+                st_tok = parts[9].strip("()") if len(parts) >= 10 else "ESTABLISHED"
                 extra_ports = browser_extra_ports if role == "Browser" else ()
-                safe, label = classify_tcp_connection(rh, rp, "ESTABLISHED", allowed_port, local_addr=lh, local_port=lp, extra_loopback_ports=extra_ports)
+                safe, label = classify_tcp_connection(rh, rp, st_tok, allowed_port, local_addr=lh, local_port=lp, extra_loopback_ports=extra_ports)
                 if safe:
                     established_safe += 1
                 else:
                     unsafe_count += 1
-                conns.append({"pid": pid, "role": role, "process": _proc_label(pid, role), "proto": "TCP", "local": loc, "remote": rem, "state": "ESTABLISHED", "safe": safe, "label": label})
+                conns.append({"pid": pid, "role": role, "process": _proc_label(pid, role), "proto": "TCP", "local": loc, "remote": rem, "state": st_tok, "safe": safe, "label": label})
 
     conns.sort(key=lambda x: (x["safe"], x["role"], x["remote"]))
     return {

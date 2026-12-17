@@ -855,6 +855,7 @@ class SimpleWebSocketClient:
             raise ConnectionError(f"CDP WebSocket 握手被拒绝: {head_text.splitlines()[0]}")
         self.sock = sock
         self._buf = extra
+        self._fragments: list[bytes] = []
 
     def send_text(self, text: str) -> None:
         if not self.sock:
@@ -864,14 +865,16 @@ class SimpleWebSocketClient:
     def recv_text(self, timeout: float = 0.5) -> str | None:
         if not self.sock:
             return None
+        if not hasattr(self, "_fragments"):
+            self._fragments = []
         self.sock.settimeout(timeout)
-        fragments: list[bytes] = []
         while True:
             parsed = _decode_ws_frame_full(self._buf)
             if parsed is not None:
                 fin, opcode, payload, rest = parsed
                 self._buf = rest
                 if opcode == 0x8:  # Close
+                    self._fragments.clear()
                     self.close()
                     return None
                 if opcode == 0x9:  # Ping -> Pong
@@ -881,9 +884,13 @@ class SimpleWebSocketClient:
                         pass
                     continue
                 if opcode in (0x1, 0x0):
-                    fragments.append(payload)
+                    if opcode == 0x1 and self._fragments:
+                        self._fragments.clear()
+                    self._fragments.append(payload)
                     if fin:
-                        return b"".join(fragments).decode("utf-8", errors="replace")
+                        msg = b"".join(self._fragments).decode("utf-8", errors="replace")
+                        self._fragments.clear()
+                        return msg
                     continue
                 continue
             try:
@@ -891,6 +898,7 @@ class SimpleWebSocketClient:
             except socket.timeout:
                 return ""
             if not chunk:
+                self._fragments.clear()
                 self.close()
                 return None
             self._buf += chunk
@@ -961,17 +969,23 @@ def _is_pid_alive(pid: int) -> bool:
     if platform_util.IS_WINDOWS:
         try:
             import ctypes
-            from ctypes import wintypes
-            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            k32.GetExitCodeProcess.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            h = k32.OpenProcess(0x1000, 0, int(pid))
             if not h:
-                return False
+                return ctypes.get_last_error() == 5
             try:
-                code = wintypes.DWORD(0)
-                if ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                code = ctypes.c_uint32(0)
+                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
                     return code.value == 259  # STILL_ACTIVE
                 return False
             finally:
-                ctypes.windll.kernel32.CloseHandle(h)
+                k32.CloseHandle(h)
         except Exception:
             return False
     try:
@@ -1066,8 +1080,8 @@ def run_cdp_guardian(
 
     try:
         # Pause new tabs/popups/workers at creation until stealth overrides are installed (zero first-frame race!)
+        # Do NOT also manually attach on Target.targetCreated (would double-attach & double-inject every target).
         _send("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True})
-        _send("Target.setDiscoverTargets", {"discover": True})
 
         # Also query existing page targets in case initial about:blank tab already existed
         get_targets_id = _send("Target.getTargets", {})
@@ -1108,13 +1122,8 @@ def run_cdp_guardian(
                         except OSError:
                             pass
 
-                elif method == "Target.targetCreated":
-                    tinfo = params.get("targetInfo") or {}
-                    if tinfo.get("type") in ("page", "worker", "shared_worker", "service_worker") and tinfo.get("targetId"):
-                        _send("Target.attachToTarget", {"targetId": tinfo["targetId"], "flatten": True})
-
-            # Fallback mark ready after 2.5s if attached
-            if (not ready_written) and ready_file and (time.monotonic() - start_mono > 2.5):
+            # Only write fallback ready marker when at least one CDP session has actually been configured
+            if (not ready_written) and ready_file and configured_sessions and (time.monotonic() - start_mono > 2.5):
                 try:
                     with open(ready_file, "w", encoding="utf-8") as rf:
                         json.dump({"ok": True, "cdp_port": cdp_port, "ts": time.time()}, rf)

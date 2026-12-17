@@ -118,7 +118,7 @@ const BUILTIN_RULES_PREVIEW = [
   { group: "REJECT", kind: "防 QUIC / 全量 UDP 泄露", rule: "UDP / 443, STUN(3478/3479/5349/19302/19305) & NETWORK,UDP -> REJECT", desc: "全量封死 HTTP/3、WebRTC STUN 与一切裸 UDP 逃逸，强制走 TCP 隧道" },
   { group: "REJECT", kind: "防国内 DoH 绕过", rule: "dns.alidns.com, doh.pub, doh.360.cn, dns.pub -> REJECT", desc: "阻断应用内嵌国内 DoH 绕过远端 DNS 解析" },
   { group: "REJECT", kind: "防 IPv6 / CGNAT / 私网穿透", rule: "IP-CIDR6 ::/0, 2607:6bc0::/48, 100.64.0.0/10, RFC1918 -> REJECT", desc: "阻断 IPv6、CGNAT/Tailscale 与局域网私网侧信道回环探测" },
-  { group: "CLAUDE", kind: "Claude 专线域名", rule: "40 个 2026 Anthropic/Claude 核心、风控与遥测域名 -> CLAUDE-DEDICATED", desc: "claude.ai, anthropic.com, claude.app, datadoghq.com, withpersona.com 等全量走专属落地" },
+  { group: "CLAUDE", kind: "Claude 专线域名", rule: "42 个 2026 Anthropic/Claude 核心、风控与遥测域名 -> CLAUDE-DEDICATED", desc: "claude.ai, anthropic.com, claude.app, browser-intake-us5-datadoghq.com, withpersona.com 等全量走专属落地" },
   { group: "CLAUDE", kind: "Anthropic IP 段", rule: "160.79.104.0/21, 153.61.224.0/22, 153.61.208.0/20, 34.50.145.103/32 -> CLAUDE-DEDICATED", desc: "按目标 IPv4 CIDR 兜底，防止直连 IP 逃逸" },
   { group: "PROXY",  kind: "默认全量出口", rule: "MATCH -> SLOT-PROXY", desc: "其余所有常规域名同样锁定在当前槽位出口，杜绝分流不一致" },
 ];
@@ -237,6 +237,20 @@ async function api(url, opts = {}) {
   if (API_TOKEN) mergedHeaders["X-SBClaude-Token"] = API_TOKEN;
   const res = await fetch(url, { ...opts, headers: mergedHeaders });
   const j = await res.json().catch(() => ({}));
+  if (res.status === 403) {
+    const msg = "安全校验未通过或保护台已重启导致页面令牌失效，请重新加载页面。";
+    if (!STATE._reloading403) {
+      STATE._reloading403 = true;
+      setTimeout(() => {
+        if (confirm("保护台安全令牌已过期（可能刚重启过保护台），是否立即重新加载页面恢复连接？")) {
+          window.location.reload();
+        } else {
+          STATE._reloading403 = false;
+        }
+      }, 50);
+    }
+    throw new Error(msg);
+  }
   if (!res.ok || j.ok === false) throw new Error(j.error || `请求失败 (${res.status})`);
   return j;
 }
@@ -351,10 +365,13 @@ function renderProgressBlock(st, titlePrefix) {
 }
 
 async function refreshAll(silent = false) {
+  const mySeq = (STATE._pollSeq = (STATE._pollSeq || 0) + 1);
   try {
     const prevDl = STATE.prevDlRunning;
     const prevCliDl = STATE.prevCliDlRunning;
-    STATE.data = await api("/api/overview");
+    const freshData = await api("/api/overview");
+    if (mySeq < (STATE._pollSeq || 0)) return;
+    STATE.data = freshData;
     if (!STATE.selectedSlotId && STATE.data.slots && STATE.data.slots.length) {
       STATE.selectedSlotId = STATE.data.default_slot_id || STATE.data.slots[0].id;
     }
@@ -377,7 +394,12 @@ async function refreshAll(silent = false) {
     await fetchViewSupplements(silent);
 
     // Resume one-click auto-prepare pipeline OR auto-pop firewall confirmation right after template download finishes
-    const dlJustDone = (prevDl && !dlSt.running && dlSt.ok === true) || (prevCliDl && !cliDlSt.running && cliDlSt.ok === true);
+    const tplReadyNow = Boolean(STATE.data && STATE.data.template && STATE.data.template.ready);
+    const dlJustDone = (
+      (prevDl && !dlSt.running && dlSt.ok === true)
+      || (prevCliDl && !cliDlSt.running && cliDlSt.ok === true)
+      || (Boolean(STATE.autoPrepareSlotId) && !dlSt.running && dlSt.ok === true && tplReadyNow)
+    );
     if (prevDl && !dlSt.running && dlSt.ok === false && STATE.autoPrepareSlotId) {
       STATE.autoPrepareSlotId = null;
     }
@@ -1002,6 +1024,11 @@ function renderOverviewHTML() {
         <div style="flex:1">${renderProgressBlock(d.upgrade_state, "一键安全升级进行中")}</div>
       </div>` : ""}
 
+      ${Number(d.upgrade_backups_count || 0) > 0 ? `<div class="callout info" style="margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div><strong>📦 发现 ${Number(d.upgrade_backups_count)} 份 Claude 升级旧版备份</strong>：升级时已为您自动保留旧版以便随时回滚；确认新版使用稳定后，可前往释放磁盘空间。</div>
+        <button class="btn xs primary" onclick="openCleanupDiskTab()">去管理 / 删除旧版 →</button>
+      </div>` : ""}
+
       <div class="callout warn">
         <div>
           <strong>⚠️ 重要保护说明（必读）：必须通过此处下载和更新官方 Claude 客户端，才能受到 SBClaude 防火墙死锁与防泄露保护！</strong><br/>
@@ -1517,7 +1544,7 @@ function onSubNodeQueryInput(val) {
 
 function renderRoutesRulesTab() {
   return `
-    <div class="card" id="cleanup-host-residue">
+    <div class="card">
       <div class="card-head">
         <div>
           <h3 class="card-title">✦ SBClaude 内置槽位级防护分流规则（自动生效，零配置）</h3>
@@ -1645,7 +1672,7 @@ function renderNetTakeoverTab(s) {
   const cn = STATE.liveConns || { connections: [], safe_count: 0, unsafe_count: 0, udp_count: 0, running: false };
   const conns = cn.connections || [];
   return `
-    <div class="card" id="cleanup-host-residue">
+    <div class="card">
       <div class="card-head">
         <div>
           <h3 class="card-title">实时流量接管与 OS 套接字审计 · ${esc(s.name)}</h3>
@@ -1696,7 +1723,7 @@ function renderNetDefenseTab(s) {
   const fw = s.firewall || {};
   const isWin = d.platform === "windows";
   return `
-    <div class="card" id="cleanup-host-residue">
+    <div class="card">
       <div class="card-head">
         <div>
           <h3 class="card-title">全域防御拦截 · ${esc(s.name)}</h3>
@@ -1929,9 +1956,12 @@ function renderCleanDiskTab(dk) {
   const pSlots = Math.round((Number(dk.slots_mb || 0) / tot) * 100);
   const pTpl = Math.round((Number(dk.templates_mb || 0) / tot) * 100);
   const pArch = Math.max(0, 100 - pSlots - pTpl);
+  const upgList = dk.upgrade_backups || [];
+  const otherList = dk.other_archives || (dk.archives || []).filter(ar => ar.category !== "upgrade_backup");
+  const upgMb = Number(dk.upgrade_backups_mb || 0);
 
   return `
-    <div class="card" id="cleanup-host-residue">
+    <div class="card">
       <div class="card-head">
         <div>
           <h3 class="card-title">磁盘总占用：${Number(dk.total_mb || 0).toFixed(1)} MB</h3>
@@ -1947,8 +1977,42 @@ function renderCleanDiskTab(dk) {
       <div class="action-bar">
         <span class="badge blue">账号沙箱 ${dk.slots_mb} MB</span>
         <span class="badge teal">官方母版与内核 ${dk.templates_mb} MB</span>
-        <span class="badge claude">历史归档备份 ${dk.archives_mb} MB</span>
+        <span class="badge claude">升级旧版备份 ${upgMb.toFixed(1)} MB</span>
+        <span class="badge">其他安全归档 ${Number(dk.other_archives_mb || 0).toFixed(1)} MB</span>
       </div>
+    </div>
+
+    <!-- Dedicated Claude Upgrade Old-Version Backup Manager -->
+    <div class="card" id="cleanup-upgrade-backups">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title">Claude 升级旧版备份（确认新版正常后可删除释放空间 · 支持一键回滚）</h3>
+          <div class="card-sub">每次安全升级会自动保留旧版桌面端/CLI 母版与槽位旧副本；<strong>此处仅管理升级旧版备份，绝不触碰活跃账号数据、登录会话或换号归档</strong></div>
+        </div>
+        <div class="action-bar">
+          <span class="badge claude">${upgList.length} 份 · ${upgMb.toFixed(1)} MB</span>
+          ${upgList.length ? `<button class="btn sm danger-soft" onclick="deleteAllUpgradeBackups()">🗑️ 新版正常，一键清理全部旧版（释放 ${upgMb.toFixed(1)} MB）</button>` : ""}
+        </div>
+      </div>
+      ${!upgList.length
+        ? `<div class="card-sub">当前没有升级产生的旧版备份目录。下次使用「一键安全升级」后，旧版本会自动保留在此处供你验证或回滚。</div>`
+        : upgList.map(ar => `
+          <div class="res-item" style="justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div style="min-width:240px;flex:1">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <strong>${esc(ar.kind_label || ar.label)}</strong>
+                ${ar.version ? `<span class="badge blue">v${esc(ar.version)}</span>` : ""}
+                <span class="badge claude">${ar.size_mb} MB</span>
+              </div>
+              <div class="mono" style="font-size:11px;color:var(--muted);margin-top:2px;word-break:break-all">${esc(ar.path)}</div>
+            </div>
+            <div class="action-bar">
+              <button class="btn xs soft" onclick="openArchiveFolder('${escJs(ar.path)}')">打开</button>
+              <button class="btn xs blue" onclick="restoreUpgradeBackup('${escJs(ar.path)}','${escJs(ar.kind_label || ar.label)}','${escJs(ar.version || "")}')">⏪ 回滚此旧版</button>
+              <button class="btn xs danger-soft" onclick="deleteUpgradeBackup('${escJs(ar.path)}','${escJs(ar.kind_label || ar.label)}',${Number(ar.size_mb || 0)})">🗑️ 删除旧版</button>
+            </div>
+          </div>
+        `).join("")}
     </div>
 
     <div class="grid-2">
@@ -1966,11 +2030,11 @@ function renderCleanDiskTab(dk) {
       </div>
 
       <div class="card">
-        <h3 class="card-title" style="margin-bottom:12px">历史安全归档目录（用户自主处理）</h3>
-        ${!(dk.archives || []).length ? `<div class="card-sub">当前没有任何历史归档备份目录。</div>` : (dk.archives || []).map(ar => `
+        <h3 class="card-title" style="margin-bottom:12px">其他历史安全归档目录（仅白盒查看，不自动删除）</h3>
+        ${!otherList.length ? `<div class="card-sub">当前没有任何账号重置或旧残留归档目录。</div>` : otherList.map(ar => `
           <div class="res-item" style="justify-content:space-between">
             <div>
-              <strong>${esc(ar.label)}</strong> <span class="badge claude">${ar.size_mb} MB</span>
+              <strong>${esc(ar.label)}</strong> <span class="badge">${ar.size_mb} MB</span>
               <div class="mono" style="font-size:11px;color:var(--muted)">${esc(ar.path)}</div>
             </div>
             <button class="btn xs soft" onclick="openArchiveFolder('${escJs(ar.path)}')">打开</button>
@@ -2086,8 +2150,12 @@ function renderGuideHTML() {
         <p>常见封号诱因是「浏览器走了美国住宅 IP，但桌面端或终端 CLI 走了本地直连或另一条节点」，导致毫秒级跨区跳变。SBClaude 通过数学补集防火墙 + 槽位专属本地端口（18101/18102…）+ 注入 CLI 环境变量，确保桌面端、CLI、浏览器与 DNS 走同一条一致路线。</p>
       </details>
       <details class="faq-item">
-        <summary>「环境清理」会直接删除我的旧文件吗？</summary>
-        <p>绝不会永久删除任何文件！所有清理项都会先向你展示完整路径并由你勾选，确认后移动至 <code>cleanup-archive-*</code> 备份目录，随时可打开找回。</p>
+        <summary>「环境清理」会直接删除我的旧文件吗？升级旧版备份怎么释放？</summary>
+        <p>所有旧残留清理与换号重置均<strong>绝不会自动删除</strong>，仅移入可见的 <code>cleanup-archive-*</code> / <code>reset-archive-*</code> 目录；每次升级 Claude 桌面端或 CLI 时也会自动保留旧版备份。确认新版稳定运行后，可在「环境清理 → 磁盘与归档」中查看旧版本号并手动二次确认删除释放空间，新版异常时也可一键回滚旧版。</p>
+      </details>
+      <details class="faq-item">
+        <summary>SBClaude 的隔离边界是什么？（与虚拟机/硬件级设备 ID 的区别）</summary>
+        <p>SBClaude 实现进程级网络、DNS、WebRTC、Cookie、OAuth 凭据、会话目录与 <code>coworkUserFilesPath</code> 的全隔离，同时拦截自动更新与本地 VM/Chrome 桥接。但桌面端仍运行在同一宿主机操作系统上（例如 Windows 内核注册表 <code>MachineGuid</code> 与系统时区无法被进程级伪装），因此：日常多号建议将系统时区与出口对齐（或开启严格模式）；注册/付款等高敏操作仍建议搭配 AdsPower 等内核级指纹浏览器；若遇同卡/同设备硬件级连坐封号，需更换独立虚拟机/设备与新付款方式。</p>
       </details>
     </div>
   `;
@@ -2732,7 +2800,9 @@ async function confirmFirewallPrompt() {
     closeModal("fwPromptModal");
     if (r.manual_cmd) {
       copyText(r.manual_cmd, "已复制 macOS PF 启用命令 ✅");
-      alert(r.message);
+      alert(r.message + "\n\n请先在终端中粘贴执行上述 sudo 命令完成 PF 加固，完成后再点击启动桌面端/CLI。");
+      await refreshAll();
+      return;
     } else {
       toast("内核级防火墙死锁施加完成 ✅");
     }
@@ -3580,6 +3650,63 @@ async function openSlotFolder(sid, subdir = "") {
 async function openArchiveFolder(archivePath) {
   try { await api("/api/slot/open_folder", { method: "POST", body: JSON.stringify({ archive_path: archivePath }) }); toast("已打开归档备份目录 📁"); }
   catch (e) { toast(e.message, true); }
+}
+
+function openCleanupDiskTab() {
+  STATE.cleanSubTab = "disk";
+  switchView("cleanup");
+  setTimeout(() => {
+    const el = document.getElementById("cleanup-upgrade-backups");
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, 180);
+}
+
+async function deleteUpgradeBackup(backupPath, label, sizeMb) {
+  const msg = `确认永久删除以下 Claude 升级旧版备份？\n\n项目：${label}\n释放空间：约 ${Number(sizeMb || 0).toFixed(1)} MB\n路径：${backupPath}\n\n（仅删除该旧版备份，不影响当前已安装的 Claude 与账号登录数据）`;
+  if (!confirm(msg)) return;
+  try {
+    const r = await api("/api/disk/delete_upgrade_backups", { method: "POST", body: JSON.stringify({ paths: [backupPath] }) });
+    toast(`已删除旧版备份，释放 ${Number(r.freed_mb || 0).toFixed(1)} MB ✅`);
+    await fetchViewSupplements(false);
+    await refreshAll(true);
+  } catch (e) {
+    toast("删除失败：" + e.message, true);
+  }
+}
+
+async function deleteAllUpgradeBackups() {
+  const dk = STATE.diskData || {};
+  const list = dk.upgrade_backups || [];
+  if (!list.length) return;
+  const preview = list.slice(0, 8).map(it => `• ${it.kind_label || it.label}${it.version ? " (v" + it.version + ")" : ""} — ${it.size_mb} MB`).join("\n");
+  const extra = list.length > 8 ? `\n... 另有 ${list.length - 8} 项` : "";
+  const msg = `确认新版已使用稳定，永久清理全部 ${list.length} 份升级旧版备份（预计释放 ${Number(dk.upgrade_backups_mb || 0).toFixed(1)} MB）？\n\n${preview}${extra}\n\n（仅清理升级旧版，绝不触碰活跃账号及换号重置/残留归档）`;
+  if (!confirm(msg)) return;
+  try {
+    const r = await api("/api/disk/delete_upgrade_backups", { method: "POST", body: JSON.stringify({ delete_all: true }) });
+    toast(`已清理 ${r.count || 0} 份升级旧版备份，共释放 ${Number(r.freed_mb || 0).toFixed(1)} MB ✅`);
+    await fetchViewSupplements(false);
+    await refreshAll(true);
+  } catch (e) {
+    toast("批量清理失败：" + e.message, true);
+  }
+}
+
+async function restoreUpgradeBackup(backupPath, label, ver) {
+  const verTxt = ver ? ` (v${ver})` : "";
+  const msg = `确认回滚至旧版备份：${label}${verTxt}？\n\n路径：${backupPath}\n\n当前版本会自动转存为新备份（不会丢失）；如回滚的是槽位副本，将先停止该槽位运行，Windows 上回滚后会自动提示刷新防火墙死锁。`;
+  if (!confirm(msg)) return;
+  try {
+    const r = await api("/api/disk/restore_upgrade_backup", { method: "POST", body: JSON.stringify({ path: backupPath, apply_firewall: false }) });
+    toast(`已成功回滚至 ${label}${verTxt} ✅`);
+    await fetchViewSupplements(false);
+    await refreshAll();
+    if (r.needs_firewall_refresh && r.slot_id) {
+      openFirewallPrompt(r.slot_id, { reason: `槽位 ${r.slot_id} 已回滚至旧版程序，请确认重新施加 Windows 防火墙死锁以确保新路径完全上锁。`, nextAction: "" });
+    }
+  } catch (e) {
+    toast("回滚失败：" + e.message, true);
+  }
 }
 async function setDefaultSlot(sid) {
   try { await api("/api/slot/set_default", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast("已设为默认保护槽位 ✅"); refreshAll(); }
