@@ -66,6 +66,24 @@ def _open_with_master_key(master_key: str, payload: str) -> bytes:
     return bytes(out)
 
 
+def _macos_keychain_set(service: str, account: str, secret: str) -> None:
+    """Write Keychain generic password via `security -i` stdin so argv (`ps aux`) never leaks secrets."""
+    def _sq(val: str) -> str:
+        return '"' + str(val).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    cmd_line = f"add-generic-password -U -s {_sq(service)} -a {_sq(account)} -w {_sq(secret)}\n"
+    proc = subprocess.run(
+        ["security", "-i"],
+        input=cmd_line.encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=10,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"macOS Keychain 保存凭据失败: {err}")
+
+
 def _get_or_create_macos_master_key() -> str:
     res = platform_util.run_quiet(
         ["security", "find-generic-password", "-s", KEYCHAIN_MASTER_SERVICE, "-a", KEYCHAIN_MASTER_ACCOUNT, "-w"],
@@ -74,12 +92,7 @@ def _get_or_create_macos_master_key() -> str:
     if res.returncode == 0 and res.stdout.strip():
         return res.stdout.strip()
     key = secrets.token_hex(32)
-    add = platform_util.run_quiet(
-        ["security", "add-generic-password", "-U", "-s", KEYCHAIN_MASTER_SERVICE, "-a", KEYCHAIN_MASTER_ACCOUNT, "-w", key],
-        timeout=10,
-    )
-    if add.returncode != 0:
-        raise RuntimeError(f"macOS Keychain 创建主密钥失败: {add.stderr.strip()}")
+    _macos_keychain_set(KEYCHAIN_MASTER_SERVICE, KEYCHAIN_MASTER_ACCOUNT, key)
     return key
 
 
@@ -125,12 +138,7 @@ def encrypt_secret(plaintext: str, key_hint: str = "default") -> str:
             mkey = _get_or_create_macos_master_key()
             return _seal_with_master_key(mkey, raw_bytes)
         acct = "slot-" + hashlib.sha256(key_hint.encode("utf-8")).hexdigest()[:16]
-        res = platform_util.run_quiet(
-            ["security", "add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", acct, "-w", encoded],
-            timeout=10,
-        )
-        if res.returncode != 0:
-            raise RuntimeError(f"macOS Keychain 保存凭据失败: {res.stderr.strip()}")
+        _macos_keychain_set(KEYCHAIN_SERVICE, acct, encoded)
         return f"keychain:{acct}"
 
     raise RuntimeError("当前操作系统不支持受保护的本地凭据加密库")

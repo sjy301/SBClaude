@@ -25,7 +25,55 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 import slot_mihomo
 
-BLOCKED_DOMAIN_SUFFIXES = ("downloads.claude.ai",) + slot_mihomo.DOMESTIC_DOH_SUFFIXES
+DOWNLOADS_CLAUDE_SUFFIXES = ("downloads.claude.ai",)
+ALWAYS_BLOCKED_DOMAIN_SUFFIXES = slot_mihomo.DOMESTIC_DOH_SUFFIXES
+BLOCKED_DOMAIN_SUFFIXES = DOWNLOADS_CLAUDE_SUFFIXES + ALWAYS_BLOCKED_DOMAIN_SUFFIXES
+
+
+def _try_parse_any_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """Parse canonical AND non-canonical IPv4 forms (127.1, 0177.0.0.1, 0x7f000001, 2130706433)."""
+    try:
+        return ipaddress.IPv4Address(host)
+    except ValueError:
+        pass
+    parts = host.split(".")
+    if 1 <= len(parts) <= 4 and all(p for p in parts):
+        nums: list[int] = []
+        valid_num = True
+        for p in parts:
+            try:
+                if p.startswith(("0x", "0X")):
+                    v = int(p, 16)
+                elif len(p) > 1 and p.startswith("0") and all(c in "01234567" for c in p):
+                    v = int(p, 8)
+                elif p.isdigit():
+                    v = int(p, 10)
+                else:
+                    valid_num = False
+                    break
+                if v < 0:
+                    valid_num = False
+                    break
+                nums.append(v)
+            except ValueError:
+                valid_num = False
+                break
+        if valid_num:
+            try:
+                if len(nums) == 1 and nums[0] <= 0xFFFFFFFF:
+                    return ipaddress.IPv4Address(nums[0])
+                if len(nums) == 2 and nums[0] <= 0xFF and nums[1] <= 0xFFFFFF:
+                    return ipaddress.IPv4Address((nums[0] << 24) | nums[1])
+                if len(nums) == 3 and nums[0] <= 0xFF and nums[1] <= 0xFF and nums[2] <= 0xFFFF:
+                    return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | nums[2])
+                if len(nums) == 4 and all(x <= 0xFF for x in nums):
+                    return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3])
+            except ValueError:
+                pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except OSError:
+        return None
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -58,25 +106,29 @@ def is_target_blocked(
     allow_loopback_targets: bool = False,
     allow_downloads_claude: bool = False,
 ) -> tuple[bool, str]:
-    h = (host or "").strip().lower().rstrip(".")
+    raw_h = str(host or "")
+    if any(ord(c) <= 32 or ord(c) == 127 for c in raw_h.strip()):
+        return True, "InvalidTargetChars"
+    h = raw_h.strip().lower().rstrip(".")
     if not h:
         return True, "EmptyTarget"
     if h.startswith("[") or ":" in h:
         return True, "IPv6TargetBlocked"
+    for suffix in ALWAYS_BLOCKED_DOMAIN_SUFFIXES:
+        if h == suffix or h.endswith("." + suffix):
+            return True, f"BlockedDomain:{suffix}"
     if not allow_downloads_claude:
-        for suffix in BLOCKED_DOMAIN_SUFFIXES:
+        for suffix in DOWNLOADS_CLAUDE_SUFFIXES:
             if h == suffix or h.endswith("." + suffix):
                 return True, f"BlockedDomain:{suffix}"
     if h == "localhost" or h.endswith(".localhost"):
         return (False, "") if allow_loopback_targets else (True, "LoopbackBlocked")
-    try:
-        ip = ipaddress.IPv4Address(h)
+    ip = _try_parse_any_ipv4(h)
+    if ip is not None:
         if ip.is_loopback and allow_loopback_targets:
             return False, ""
-        if not config.is_public_ipv4(h):
+        if not config.is_public_ipv4(str(ip)):
             return True, "PrivateOrReservedIPBlocked"
-    except ValueError:
-        pass
     return False, ""
 
 
@@ -170,6 +222,9 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                 client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
                 return
             method, target, version = req_line[0].upper(), req_line[1], req_line[2]
+            if any(c in target for c in ("\r", "\n", "\x00")) or any(c in version for c in ("\r", "\n", "\x00")):
+                client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                return
 
             if method == "CONNECT":
                 host, port = self._parse_host_port(target, 443)
@@ -269,16 +324,20 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
         upstream.settimeout(1.0)
 
         def _pump(src: socket.socket, dst: socket.socket) -> None:
+            last_active = time.monotonic()
             try:
                 while not stop_event.is_set():
                     try:
                         data = src.recv(65536)
                     except socket.timeout:
+                        if time.monotonic() - last_active > 300.0:
+                            break
                         continue
                     except OSError:
                         break
                     if not data:
                         break
+                    last_active = time.monotonic()
                     try:
                         dst.sendall(data)
                     except OSError:
@@ -344,8 +403,11 @@ class SlotProxyServer(socketserver.ThreadingTCPServer):
                 self._hits_ring = self._hits_ring[-160:]
             try:
                 os.makedirs(os.path.dirname(self.route_hits_path), exist_ok=True)
-                with open(self.route_hits_path, "w", encoding="utf-8") as f:
-                    f.write("\n".join(self._hits_ring) + "\n")
+                with open(self.route_hits_path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                if os.path.getsize(self.route_hits_path) > 65536:
+                    with open(self.route_hits_path, "w", encoding="utf-8") as f:
+                        f.write("\n".join(self._hits_ring) + "\n")
             except OSError:
                 pass
 

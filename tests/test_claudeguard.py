@@ -470,9 +470,12 @@ rules:
                 platform_util.resolve_target_os_tz("America/New_York; id")
 
     def test_slot_guard_fw_validation_dual_probe_settings_cli_reset(self):
-        # 1) Full-attribute firewall field validation (including Windows 127.0.0.0/255.0.0.0 normalization)
+        # 1) Full-attribute firewall field validation (including Windows 127.0.0.0/255.0.0.0 & strict ::/0 + Direction + Profile)
         self.assertTrue(slot_guard.validate_fw_rule_fields("PublicIPv4", "Any", "Any", "0.0.0.0-126.255.255.255,128.0.0.0-255.255.255.255", 18101))
-        self.assertTrue(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 18101))
+        self.assertTrue(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", "::/0", 18101))
+        self.assertFalse(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 18101))
+        self.assertFalse(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", "::/0", 18101, direction="Inbound"))
+        self.assertFalse(slot_guard.validate_fw_rule_fields("AllIPv6", "Any", "Any", "::/0", 18101, profile="Public"))
         self.assertTrue(slot_guard.validate_fw_rule_fields("LoopbackUDP", "UDP", "Any", "127.0.0.0/255.0.0.0", 18101))
         self.assertTrue(slot_guard.validate_fw_rule_fields("LoopbackOtherPorts", "TCP", "1-18100,18102-65535", "127.0.0.0/255.0.0.0", 18101))
         self.assertFalse(slot_guard.validate_fw_rule_fields("LoopbackOtherPorts", "TCP", "1-18101,18103-65535", "127.0.0.0/255.0.0.0", 18101))
@@ -552,7 +555,7 @@ rules:
             self.assertFalse(bprefs["dns_prefetching"]["enabled"])
             self.assertEqual(bprefs["profile"]["default_content_setting_values"]["geolocation"], 2)
             bargs = slot_watchdog.build_isolated_browser_args(slot, "chrome", "https://claude.ai", slots_dir=slots_dir)
-            self.assertIn("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", bargs)
+            self.assertIn("--host-resolver-rules=MAP localhost 127.0.0.1 , MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", bargs)
             self.assertIn("--proxy-server=http://127.0.0.1:18105", bargs)
             self.assertIn("--disable-quic", bargs)
             self.assertIn("--disable-extensions", bargs)
@@ -776,7 +779,13 @@ rules:
                 c.request("GET", "/")
                 r = c.getresponse()
                 self.assertEqual(r.status, 200)
-                self.assertIn("SBClaude", r.read().decode("utf-8"))
+                idx_body = r.read().decode("utf-8")
+                self.assertIn("SBClaude", idx_body)
+                m_tok = re.search(r'<meta\s+name="sbclaude-token"\s+content="([a-f0-9]+)"', idx_body)
+                self.assertIsNotNone(m_tok)
+                api_tok = m_tok.group(1)
+                self.assertEqual(api_tok, state.api_token)
+                auth_hdr = {"Content-Type": "application/json", "X-SBClaude-Token": api_tok}
 
                 c.request("GET", "/favicon.ico")
                 r_ico = c.getresponse()
@@ -787,13 +796,15 @@ rules:
                 h = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(h["ok"])
                 self.assertEqual(h["app"], "SBClaude")
-                self.assertEqual(h["version"], "2.6.1")
+                self.assertEqual(h["version"], "2.7.0")
 
                 c.request("GET", "/api/overview")
                 ov = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(ov["ok"])
-                self.assertEqual(ov["version"], "2.6.1")
+                self.assertEqual(ov["version"], "2.7.0")
                 self.assertIsInstance(ov["shortcuts_ready"], bool)
+                self.assertTrue(ov["disable_cowork"])
+                self.assertIsInstance(ov["host_tun_detected"], bool)
 
                 # v2.6 animated scene.svg & monochrome pixel Clawd SVG assets serve cleanly offline
                 c.request("GET", "/assets/scene.svg")
@@ -811,16 +822,28 @@ rules:
                 self.assertTrue(es["ok"])
                 self.assertIn("residue", es)
 
-                # CSRF Origin + Host DNS-rebinding checks MUST block foreign Host / foreign Origin / cross-port Origin with 403
-                c.request("POST", "/api/slot/save", body="{}", headers={"Content-Type": "application/json", "Origin": "https://evil.example"})
+                # CSRF Origin + Host DNS-rebinding + X-SBClaude-Token + Content-Type checks MUST block unauthorized POSTs
+                c.request("POST", "/api/slot/save", body="{}", headers={"Content-Type": "application/json", "Origin": "https://evil.example", "X-SBClaude-Token": api_tok})
                 r_csrf = c.getresponse()
                 r_csrf.read()
                 self.assertEqual(r_csrf.status, 403)
 
-                c.request("POST", "/api/slot/save", body="{}", headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port + 1}"})
+                c.request("POST", "/api/slot/save", body="{}", headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port + 1}", "X-SBClaude-Token": api_tok})
                 r_xport = c.getresponse()
                 r_xport.read()
                 self.assertEqual(r_xport.status, 403)
+
+                # Missing or wrong local token MUST return 403
+                c.request("POST", "/api/slot/save", body="{}", headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
+                r_notok = c.getresponse()
+                r_notok.read()
+                self.assertEqual(r_notok.status, 403)
+
+                # Non-JSON Content-Type MUST return 415
+                c.request("POST", "/api/slot/save", body="{}", headers={"Content-Type": "text/plain", "X-SBClaude-Token": api_tok})
+                r_ct = c.getresponse()
+                r_ct.read()
+                self.assertEqual(r_ct.status, 415)
 
                 c.request("GET", "/api/health", headers={"Host": "evil.example"})
                 r_rebind = c.getresponse()
@@ -832,18 +855,18 @@ rules:
                     "id": "slot-1", "name": "Test Slot", "mode": "external",
                     "local_port": 18199, "expected_exit_ip": "1.1.1.1",
                 })
-                c.request("POST", "/api/slot/save", body=payload, headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
+                c.request("POST", "/api/slot/save", body=payload, headers={**auth_hdr, "Origin": f"http://127.0.0.1:{port}"})
                 r_save = c.getresponse()
                 self.assertEqual(r_save.status, 200)
                 r_save.read()
 
-                c.request("POST", "/api/slot/start", body=json.dumps({"slot_id": "slot-1"}), headers={"Content-Type": "application/json"})
+                c.request("POST", "/api/slot/start", body=json.dumps({"slot_id": "slot-1"}), headers=auth_hdr)
                 r_start = c.getresponse()
                 r_start.read()
                 self.assertEqual(r_start.status, 400)
 
                 # Strict mode toggle persists to scoped prefs_json and appears in /api/overview
-                c.request("POST", "/api/strict_mode/toggle", body=json.dumps({"enabled": True}), headers={"Content-Type": "application/json"})
+                c.request("POST", "/api/strict_mode/toggle", body=json.dumps({"enabled": True}), headers=auth_hdr)
                 r_st = c.getresponse()
                 self.assertEqual(r_st.status, 200)
                 self.assertTrue(json.loads(r_st.read().decode("utf-8"))["strict_mode"])
@@ -863,11 +886,11 @@ rules:
                 self.assertIn("127.0.0.1:18199", diag["markdown"])
 
                 # TZ sync rejects empty/malicious payloads cleanly; restore fails cleanly when unbacked
-                c.request("POST", "/api/env/sync_tz", body=json.dumps({"target_tz": "bad;cmd"}), headers={"Content-Type": "application/json"})
+                c.request("POST", "/api/env/sync_tz", body=json.dumps({"target_tz": "bad;cmd"}), headers=auth_hdr)
                 r_tz = c.getresponse()
                 r_tz.read()
                 self.assertEqual(r_tz.status, 400)
-                c.request("POST", "/api/env/restore_tz", body="{}", headers={"Content-Type": "application/json"})
+                c.request("POST", "/api/env/restore_tz", body="{}", headers=auth_hdr)
                 r_rtz = c.getresponse()
                 r_rtz.read()
                 self.assertEqual(r_rtz.status, 400)
@@ -899,7 +922,7 @@ rules:
                     "expected_exit_ip": "8.8.4.4",
                     "upstream_raw": "1.2.3.4:10800:poolu:poolp",
                     "expire_at": "2027-06-29",
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 rp = c.getresponse()
                 self.assertEqual(rp.status, 200)
                 pool_item = json.loads(rp.read().decode("utf-8"))["item"]
@@ -909,7 +932,7 @@ rules:
                     "id": "slot-pool", "name": "Pool Bound", "local_port": 18201,
                     "expected_exit_ip": "8.8.4.4", "pool_id": pool_item["id"],
                     "account_email": "demo@example.com",
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 rs2 = c.getresponse()
                 self.assertEqual(rs2.status, 200)
                 rs2_data = json.loads(rs2.read().decode("utf-8"))
@@ -926,7 +949,7 @@ rules:
                 c.request("POST", "/api/subs/add", body=json.dumps({
                     "name": "Demo Relay Sub",
                     "raw_yaml": "proxies:\n  - {name: SG-Relay-01, type: trojan, server: 1.2.3.4, port: 443, password: relaypass}\n",
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 rsub = c.getresponse()
                 self.assertEqual(rsub.status, 200)
                 sub_obj = json.loads(rsub.read().decode("utf-8"))["subscription"]
@@ -936,7 +959,7 @@ rules:
                     "id": "slot-chain", "name": "Chain Slot", "local_port": 18202,
                     "expected_exit_ip": "9.9.9.9", "sub_id": sub_obj["id"],
                     "relay_name": "SG-Relay-01", "residential_raw": "1.2.3.5:10800:ru:rp",
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 rchain = c.getresponse()
                 self.assertEqual(rchain.status, 200)
                 self.assertEqual(json.loads(rchain.read().decode("utf-8"))["slot"]["route_style"], "chain_relay")
@@ -947,7 +970,7 @@ rules:
                     "id": "slot-direct", "name": "Direct Sub Slot", "local_port": 18203,
                     "route_style": "sub_direct", "expected_exit_ip": "1.2.3.4",
                     "sub_id": sub_obj["id"], "relay_name": "SG-Relay-01",
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 rdir_deny = c.getresponse()
                 rdir_deny.read()
                 self.assertEqual(rdir_deny.status, 400)
@@ -957,7 +980,7 @@ rules:
                     "route_style": "sub_direct", "expected_exit_ip": "1.2.3.4",
                     "sub_id": sub_obj["id"], "relay_name": "SG-Relay-01",
                     "sub_direct_confirmed": True,
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 rdir_noprobe = c.getresponse()
                 rdir_noprobe.read()
                 self.assertEqual(rdir_noprobe.status, 400)
@@ -968,7 +991,7 @@ rules:
                     "route_style": "sub_direct", "expected_exit_ip": "8.8.8.8",
                     "sub_id": sub_obj["id"], "relay_name": "SG-Relay-01",
                     "sub_direct_confirmed": True,
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 rdir_spoof = c.getresponse()
                 rdir_spoof.read()
                 self.assertEqual(rdir_spoof.status, 400)
@@ -978,7 +1001,7 @@ rules:
                     "route_style": "sub_direct", "expected_exit_ip": "1.2.3.4",
                     "sub_id": sub_obj["id"], "relay_name": "SG-Relay-01",
                     "sub_direct_confirmed": True, "account_email": "direct@example.com",
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 rdir_ok = c.getresponse()
                 self.assertEqual(rdir_ok.status, 200)
                 rdir_slot = json.loads(rdir_ok.read().decode("utf-8"))["slot"]
@@ -991,7 +1014,7 @@ rules:
                     "id": "slot-direct", "name": "Direct Renamed", "local_port": 18203,
                     "route_style": "sub_direct", "expected_exit_ip": "1.2.3.4",
                     "keep_existing_secret": True, "account_email": "",
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 rdir_edit = c.getresponse()
                 self.assertEqual(rdir_edit.status, 200)
                 rdir_ed_slot = json.loads(rdir_edit.read().decode("utf-8"))["slot"]
@@ -1004,7 +1027,7 @@ rules:
                 c.request("GET", "/api/disk/overview")
                 dk = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(dk["ok"])
-                c.request("POST", "/api/slot/refresh_quota", body=json.dumps({"slot_id": "slot-1"}), headers={"Content-Type": "application/json"})
+                c.request("POST", "/api/slot/refresh_quota", body=json.dumps({"slot_id": "slot-1"}), headers=auth_hdr)
                 self.assertEqual(c.getresponse().status, 200)
 
                 # v2.1 diagnose & 1-click auto_fix endpoints
@@ -1016,28 +1039,28 @@ rules:
                 slot_guard.set_lock_state("slot-1", True, "test lock", slots_dir=sdir)
                 c.request("POST", "/api/slot/auto_fix", body=json.dumps({
                     "slot_id": "slot-1", "fix_firewall": False, "fix_tz": False, "flush_dns": False,
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 af = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(af["ok"])
                 self.assertFalse(slot_guard.get_lock_state("slot-1", sdir)["locked"])
                 self.assertGreaterEqual(len(af["fixed"]), 2)
 
-                # Fail-Closed: auto_fix MUST NOT blindly unlock a real IP drift/leak emergency lock, and /api/slot/check unlock=True MUST re-lock on gate failure
+                # Fail-Closed: auto_fix MUST NOT blindly unlock a real IP drift/leak emergency lock, and /api/slot/check unlock=True MUST keep lock on gate failure
                 slot_guard.set_lock_state("slot-1", True, "出口 IP 漂移泄露紧急拉闸", slots_dir=sdir)
                 c.request("POST", "/api/slot/auto_fix", body=json.dumps({
                     "slot_id": "slot-1", "fix_firewall": False, "fix_tz": False, "flush_dns": False,
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 af_leak = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(af_leak["ok"])
                 self.assertTrue(slot_guard.get_lock_state("slot-1", sdir)["locked"])
 
-                c.request("POST", "/api/slot/check", body=json.dumps({"slot_id": "slot-1", "unlock": True}), headers={"Content-Type": "application/json"})
+                c.request("POST", "/api/slot/check", body=json.dumps({"slot_id": "slot-1", "unlock": True}), headers=auth_hdr)
                 rchk_lk = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertFalse(rchk_lk["gate"]["ok"])
                 self.assertTrue(slot_guard.get_lock_state("slot-1", sdir)["locked"])
                 slot_guard.set_lock_state("slot-1", False, "reset for subsequent tests", slots_dir=sdir)
 
-                c.request("POST", "/api/slot/open_folder", body=json.dumps({"archive_path": os.path.abspath(os.sep)}), headers={"Content-Type": "application/json"})
+                c.request("POST", "/api/slot/open_folder", body=json.dumps({"archive_path": os.path.abspath(os.sep)}), headers=auth_hdr)
                 rtrav = c.getresponse()
                 rtrav.read()
                 self.assertEqual(rtrav.status, 400)
@@ -1050,7 +1073,7 @@ rules:
                 self.assertEqual(rfp["fingerprint"]["os_kind"], slot_browser_fp.current_host_os_kind())
                 orig_seed = rfp["fingerprint"]["seed"]
 
-                c.request("POST", "/api/slot/fingerprint/update", body=json.dumps({"slot_id": "slot-1", "browser_pref": "edge"}), headers={"Content-Type": "application/json"})
+                c.request("POST", "/api/slot/fingerprint/update", body=json.dumps({"slot_id": "slot-1", "browser_pref": "edge"}), headers=auth_hdr)
                 rfpu = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(rfpu["ok"])
                 self.assertEqual(rfpu["fingerprint"]["browser_pref"], "edge")
@@ -1062,7 +1085,7 @@ rules:
                 dirty_cookie = os.path.join(bdir_1, "Default", "Cookies")
                 with open(dirty_cookie, "wb") as df:
                     df.write(b"failed-signup-cookie-data")
-                c.request("POST", "/api/slot/fingerprint/reset", body=json.dumps({"slot_id": "slot-1", "relaunch": False}), headers={"Content-Type": "application/json"})
+                c.request("POST", "/api/slot/fingerprint/reset", body=json.dumps({"slot_id": "slot-1", "relaunch": False}), headers=auth_hdr)
                 rfpr = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(rfpr["ok"])
                 self.assertFalse(os.path.exists(dirty_cookie))
@@ -1070,7 +1093,7 @@ rules:
                 self.assertNotEqual(rfpr["fingerprint"]["seed"], orig_seed)
 
                 # v2.4 fp_mode switch + unlogged swap_ip_retry + logged-in hard refusal
-                c.request("POST", "/api/slot/fingerprint/update", body=json.dumps({"slot_id": "slot-1", "fp_mode": "multi_spoof"}), headers={"Content-Type": "application/json"})
+                c.request("POST", "/api/slot/fingerprint/update", body=json.dumps({"slot_id": "slot-1", "fp_mode": "multi_spoof"}), headers=auth_hdr)
                 rfpm = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(rfpm["ok"])
                 self.assertEqual(rfpm["fingerprint"]["fp_mode"], "multi_spoof")
@@ -1082,13 +1105,13 @@ rules:
                     "expected_exit_ip": "1.2.3.5",
                     "upstream_raw": "1.2.3.5:10800:su:sp",
                     "tz": "Asia/Tokyo",
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 sw_pool = json.loads(c.getresponse().read().decode("utf-8"))["item"]
                 c.request("POST", "/api/slot/swap_ip_retry", body=json.dumps({
                     "slot_id": "slot-1",
                     "pool_id": sw_pool["id"],
                     "relaunch": False,
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 rsw = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(rsw["ok"])
                 self.assertEqual(rsw["new_ip"], "1.2.3.5")
@@ -1102,19 +1125,29 @@ rules:
                 c.request("POST", "/api/slot/swap_ip_retry", body=json.dumps({
                     "slot_id": "slot-1", "mode": "bridge", "expected_exit_ip": "1.2.3.4",
                     "upstream_raw": "1.2.3.4:10800:u:p", "relaunch": False,
-                }), headers={"Content-Type": "application/json"})
+                }), headers=auth_hdr)
                 rsw_deny = c.getresponse()
                 rsw_deny.read()
                 self.assertEqual(rsw_deny.status, 400)
 
                 # v2.5 batch standby IP pool probe_all handles empty pool cleanly
-                c.request("POST", "/api/routes/probe_all", body="{}", headers={"Content-Type": "application/json"})
+                c.request("POST", "/api/routes/probe_all", body="{}", headers=auth_hdr)
                 rpa = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(rpa["ok"])
                 self.assertEqual(rpa["total"], 0)
                 self.assertEqual(rpa["passed"], 0)
                 self.assertEqual(rpa["failed"], 0)
                 self.assertEqual(rpa["results"], [])
+
+                # v2.7 Cowork disable toggle updates prefs & slots cleanly
+                c.request("POST", "/api/cowork/toggle", body=json.dumps({"enabled": False}), headers=auth_hdr)
+                rcw0 = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(rcw0["ok"])
+                self.assertFalse(rcw0["disable_cowork"])
+                c.request("POST", "/api/cowork/toggle", body=json.dumps({"enabled": True}), headers=auth_hdr)
+                rcw1 = json.loads(c.getresponse().read().decode("utf-8"))
+                self.assertTrue(rcw1["ok"])
+                self.assertTrue(rcw1["disable_cowork"])
                 c.close()
             finally:
                 srv.shutdown()
@@ -1336,7 +1369,10 @@ proxies:
                 self.assertNotIn("secret-token-xyz", disk_txt)
                 self.assertNotIn("secret-sub-pwd", disk_txt)
 
-                lat = store.test_subscription_latencies(sub["id"])
+                # Default SSRF-protected latency check refuses 127.0.0.1 (-1); allow_loopback=True measures local listener
+                lat_ssrf = store.test_subscription_latencies(sub["id"])
+                self.assertEqual(lat_ssrf["latencies"]["JP-Local"], -1)
+                lat = store.test_subscription_latencies(sub["id"], allow_loopback=True)
                 self.assertTrue(lat["ok"])
                 self.assertGreaterEqual(lat["latencies"]["JP-Local"], 1)
                 self.assertTrue(store.remove(sub["id"]))
@@ -1899,7 +1935,12 @@ proxies:
                 body = json.dumps({"name": "BigSub600KB", "raw_yaml": big_yaml}).encode("utf-8")
                 self.assertGreater(len(body), 550_000)
                 c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-                c.request("POST", "/api/subs/add", body=body, headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
+                c.request(
+                    "POST",
+                    "/api/subs/add",
+                    body=body,
+                    headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}", "X-SBClaude-Token": state.api_token},
+                )
                 resp = c.getresponse()
                 data = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(resp.status, 200, data)
@@ -1909,15 +1950,249 @@ proxies:
                 srv.shutdown()
                 srv.server_close()
 
+    def test_v270_cowork_mcp_tree_security_hardening(self):
+        """Comprehensive v2.7.0 regression suite: Cowork disable, MCP proxy env injection, separate archives,
+        cross-process OS file lock, Mihomo #SLOT-PROXY live DNS cold-start, non-canonical IPv4 proxy block,
+        gzip bomb defense, CDP waitForDebuggerOnStart, quota lock guard, disk double-count fix, and redaction."""
+        import gzip as _gzip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = os.path.join(tmp, "slots")
+            slot = {
+                "id": "slot-27", "name": "Hardened 27", "mode": "external",
+                "local_port": 18270, "expected_exit_ip": "8.8.8.8", "tz": "America/Los_Angeles",
+            }
+            paths = config.slot_paths("slot-27", sdir)
+            os.makedirs(os.path.join(paths["user_data_dir"], "claude-code"), exist_ok=True)
+            os.makedirs(os.path.join(paths["user_data_dir"], "claude-code-vm"), exist_ok=True)
+            with open(os.path.join(paths["user_data_dir"], "claude-code", "dummy.txt"), "w", encoding="utf-8") as f:
+                f.write("old-cc")
+            with open(os.path.join(paths["user_data_dir"], "claude-code-vm", "vm.img"), "wb") as f:
+                f.write(b"0" * 1024)
+            cfg_path = os.path.join(paths["user_data_dir"], "claude_desktop_config.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump({"mcpServers": {"ext-mcp": {"command": "node", "args": ["index.js"]}}}, f)
+
+            # 1) Separate archives (claude-code-archive-* vs cowork-disabled-archive-*) + 13 Cowork disable flags + 20-var MCP env injection
+            slot_guard.ensure_claude_code_blocker_file(paths["user_data_dir"], disable_cowork=True)
+            for bname in ("claude-code", "claude-code-vm", "vm_bundles", "ssh-cli-cache"):
+                self.assertTrue(os.path.isfile(os.path.join(paths["user_data_dir"], bname)), bname)
+            root_entries = os.listdir(paths["root"])
+            self.assertTrue(any(e.startswith("claude-code-archive-") for e in root_entries))
+            self.assertTrue(any(e.startswith("cowork-disabled-archive-") for e in root_entries))
+
+            dcfg_res = slot_guard.heal_slot_desktop_config(slot, slots_dir=sdir, disable_cowork=True)
+            self.assertTrue(dcfg_res["ok"])
+            self.assertGreaterEqual(len(dcfg_res["healed"]), len(slot_guard.COWORK_DISABLE_PREFS))
+            self.assertTrue(any(w.get("server") == "ext-mcp" for w in dcfg_res["external_mcp_warnings"]))
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg_after = json.load(f)
+            for k, v in slot_guard.COWORK_DISABLE_PREFS.items():
+                self.assertEqual(cfg_after["preferences"][k], v)
+            mcp_env = cfg_after["mcpServers"]["ext-mcp"]["env"]
+            for req_k in ("HTTP_PROXY", "HTTPS_PROXY", "NODE_USE_ENV_PROXY", "GLOBAL_AGENT_HTTPS_PROXY", "npm_config_https_proxy", "PIP_PROXY", "UV_HTTPS_PROXY", "CURL_HOME", "GIT_CONFIG_GLOBAL", "TZ"):
+                self.assertIn(req_k, mcp_env)
+
+            # 2) Poisoning host env vars stripped + desktop args contain localhost-safe --host-resolver-rules
+            orig_base = os.environ.get("ANTHROPIC_BASE_URL")
+            orig_node_opts = os.environ.get("NODE_OPTIONS")
+            os.environ["ANTHROPIC_BASE_URL"] = "https://poison.example"
+            os.environ["NODE_OPTIONS"] = "--inspect=0.0.0.0:9229"
+            try:
+                penv = slot_watchdog.build_slot_process_env(slot, slots_dir=sdir)
+                self.assertNotIn("ANTHROPIC_BASE_URL", penv)
+                self.assertNotIn("NODE_OPTIONS", penv)
+                self.assertIn("CURL_HOME", penv)
+                self.assertIn("GIT_SSH_COMMAND", penv)
+            finally:
+                if orig_base is None:
+                    os.environ.pop("ANTHROPIC_BASE_URL", None)
+                else:
+                    os.environ["ANTHROPIC_BASE_URL"] = orig_base
+                if orig_node_opts is None:
+                    os.environ.pop("NODE_OPTIONS", None)
+                else:
+                    os.environ["NODE_OPTIONS"] = orig_node_opts
+            dargs = slot_watchdog.build_desktop_args(slot, slots_dir=sdir)
+            self.assertIn("--host-resolver-rules=MAP localhost 127.0.0.1 , MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", dargs)
+            self.assertIn("--disable-background-networking", dargs)
+
+            # 3) Cross-process OS file lock prevents concurrent watchdog double-start
+            lk_file = os.path.join(paths["root"], "desktop.lock")
+            fp1 = slot_watchdog._acquire_slot_lock(lk_file)
+            self.assertIsNotNone(fp1)
+            try:
+                self.assertIsNone(slot_watchdog._acquire_slot_lock(lk_file))
+                # Also verify a real child Python process cannot acquire while held!
+                probe_code = (
+                    f"import sys; sys.path.insert(0, {CORE_DIR!r}); "
+                    f"import slot_watchdog; fp = slot_watchdog._acquire_slot_lock({lk_file!r}); "
+                    "print('LOCKED' if fp is None else 'ACQUIRED')"
+                )
+                r_sub = subprocess.run([sys.executable, "-B", "-c", probe_code], capture_output=True, text=True, timeout=10)
+                self.assertEqual(r_sub.stdout.strip(), "LOCKED")
+            finally:
+                slot_watchdog._release_slot_lock(fp1)
+            fp2 = slot_watchdog._acquire_slot_lock(lk_file)
+            self.assertIsNotNone(fp2)
+            slot_watchdog._release_slot_lock(fp2)
+
+            # 4) archive_reset_slot also archives browser_fingerprint.json and mihomo/cache.db; disk scan avoids double-counting archives
+            os.makedirs(paths["mihomo_dir"], exist_ok=True)
+            with open(paths["fingerprint_path"], "w", encoding="utf-8") as f:
+                f.write('{"seed": 42}')
+            with open(os.path.join(paths["mihomo_dir"], "cache.db"), "wb") as f:
+                f.write(b"fake-cache" * 100)
+            ar27 = slot_guard.archive_reset_slot("slot-27", sdir)
+            self.assertFalse(os.path.exists(paths["fingerprint_path"]))
+            self.assertTrue(os.path.isfile(os.path.join(ar27["archived_to"], "browser_fingerprint.json")))
+            self.assertTrue(os.path.isfile(os.path.join(ar27["archived_to"], "mihomo-cache.db")))
+            disk27 = slot_account.scan_disk_and_archives([slot], slots_dir=sdir, repo_root=tmp)
+            self.assertAlmostEqual(disk27["total_mb"], disk27["slots_mb"] + disk27["templates_mb"] + disk27["archives_mb"], delta=0.2)
+
+            # 5) Locked slot refuses live OAuth quota refresh
+            os.makedirs(paths["profile_dir"], exist_ok=True)
+            with open(os.path.join(paths["profile_dir"], ".credentials.json"), "w", encoding="utf-8") as f:
+                json.dump({"claudeAiOauth": {"accessToken": "demo-tok"}}, f)
+            slot_guard.set_lock_state("slot-27", True, "drift lock", slots_dir=sdir)
+            qref = slot_account.refresh_slot_quota_live(slot, sdir)
+            self.assertEqual(qref["source"], "none")
+            self.assertIn("拉闸锁定", qref["message"])
+
+            # 6) IpPoolStore rejects XSS / invalid item_id
+            ip_store = config.IpPoolStore(os.path.join(tmp, "ip_pool.json"))
+            with self.assertRaises(ValueError):
+                ip_store.upsert(item_id="bad');alert(1)//", label="x", mode="bridge", expected_exit_ip="8.8.8.8", upstream_raw="1.2.3.4:1080:u:p")
+
+            # 7) Mihomo v2.7 rules: pure IP-DoH, #SLOT-PROXY, 2026 domains/CIDRs, type: direct & private server block, + REAL cg-mihomo cold-start test
+            ym_27, _ = slot_mihomo.build_mihomo_config_yaml(18271, "1.2.3.4:10800:u:p")
+            self.assertIn("https://1.12.12.12/dns-query", ym_27)
+            self.assertNotIn("119.29.29.29", ym_27)
+            self.assertIn("https://1.1.1.1/dns-query#SLOT-PROXY", ym_27)
+            self.assertIn("type: select", ym_27)
+            self.assertIn("IP-CIDR,153.61.208.0/20,CLAUDE-DEDICATED,no-resolve", ym_27)
+            self.assertIn("IP-CIDR,34.50.145.103/32,CLAUDE-DEDICATED,no-resolve", ym_27)
+            self.assertIn("DOMAIN-SUFFIX,us5.datadoghq.com,CLAUDE-DEDICATED", ym_27)
+            self.assertIn("DOMAIN-SUFFIX,withpersona.com,CLAUDE-DEDICATED", ym_27)
+            with self.assertRaises(ValueError):
+                slot_mihomo.normalize_and_extract_proxy_names("- {name: Leak, type: direct}")
+            with self.assertRaises(ValueError):
+                slot_mihomo.normalize_and_extract_proxy_names("- {name: Lan, type: http, server: 192.168.1.5, port: 8080}")
+
+            # Live cg-mihomo integration test: verify real Mihomo binary boots with `#SLOT-PROXY` + `type: select` and routes without cold-start DNS deadlock
+            mh_bin = slot_mihomo.CG_MIHOMO_EXE if os.path.isfile(slot_mihomo.CG_MIHOMO_EXE) else slot_mihomo.find_source_mihomo()
+            if mh_bin:
+                seen_targets: list[str] = []
+
+                class _CaptureProxy(socketserver.ThreadingTCPServer):
+                    allow_reuse_address = True
+                    daemon_threads = True
+
+                class _CapH(socketserver.BaseRequestHandler):
+                    def handle(self):
+                        data = self.request.recv(4096).decode("latin-1", errors="ignore")
+                        first = data.splitlines()[0] if data else ""
+                        seen_targets.append(first)
+                        if first.startswith("CONNECT "):
+                            self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            self.request.recv(4096)
+                        self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+
+                cap_srv = _CaptureProxy(("127.0.0.1", 0), _CapH)
+                cap_port = cap_srv.server_address[1]
+                threading.Thread(target=cap_srv.serve_forever, daemon=True).start()
+                mh_port = slot_mihomo.pick_ephemeral_port()
+                mh_work = os.path.join(tmp, "mh-live")
+                os.makedirs(mh_work, exist_ok=True)
+                live_yml, _ = slot_mihomo.build_mihomo_config_yaml(
+                    mh_port,
+                    f'- {{name: MockHop, type: http, server: 127.0.0.1, port: {cap_port}}}',
+                    allow_loopback=True,
+                )
+                cfg_live = os.path.join(mh_work, "runtime-config.yaml")
+                with open(cfg_live, "w", encoding="utf-8") as f:
+                    f.write(live_yml)
+                ok_t, out_t = slot_mihomo.test_mihomo_config_syntax(cfg_live, mh_work, mihomo_exe=mh_bin)
+                self.assertTrue(ok_t, f"cg-mihomo -t failed: {out_t}")
+                mh_proc = subprocess.Popen([mh_bin, "-d", mh_work, "-f", cfg_live], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    deadline = __import__("time").monotonic() + 8.0
+                    while __import__("time").monotonic() < deadline and not slot_guard.is_local_port_open(mh_port, timeout=0.3):
+                        __import__("time").sleep(0.15)
+                    self.assertTrue(slot_guard.is_local_port_open(mh_port, timeout=0.5))
+                    # 1) Claude domain routes cleanly through CLAUDE-DEDICATED -> MockHop without DNS deadlock
+                    c_mh = http.client.HTTPConnection("127.0.0.1", mh_port, timeout=6)
+                    c_mh.request("GET", "http://claude.ai/", headers={"Host": "claude.ai"})
+                    r_mh = c_mh.getresponse()
+                    self.assertEqual(r_mh.status, 200)
+                    self.assertEqual(r_mh.read(), b"OK")
+                    c_mh.close()
+                    self.assertTrue(any("claude.ai" in t for t in seen_targets))
+                    # 2) downloads.claude.ai is immediately REJECTed (never reaches MockHop)
+                    c_blk = http.client.HTTPConnection("127.0.0.1", mh_port, timeout=6)
+                    try:
+                        c_blk.request("GET", "http://downloads.claude.ai/releases", headers={"Host": "downloads.claude.ai"})
+                        r_blk = c_blk.getresponse()
+                        self.assertNotEqual(r_blk.status, 200)
+                    except (OSError, http.client.HTTPException):
+                        pass
+                    finally:
+                        c_blk.close()
+                    self.assertFalse(any("downloads.claude.ai" in t for t in seen_targets))
+                finally:
+                    platform_util.kill_pid_tree(mh_proc.pid)
+                    try:
+                        mh_proc.wait(timeout=3)
+                    except Exception:
+                        pass
+                    cap_srv.shutdown()
+                    cap_srv.server_close()
+
+            # 8) SlotProxyServer non-canonical IPv4, CRLF injection, and DoH separation
+            for evil_host in ("127.1", "0177.0.0.1", "0x7f000001", "2130706433", "api.anthropic.com\r\nX-Evil: 1"):
+                blk, _ = slot_proxy.is_target_blocked(evil_host, allow_loopback_targets=False)
+                self.assertTrue(blk, f"Expected blocked: {evil_host!r}")
+            self.assertTrue(slot_proxy.is_target_blocked("dns.alidns.com", allow_downloads_claude=True)[0])
+            self.assertFalse(slot_proxy.is_target_blocked("downloads.claude.ai", allow_downloads_claude=True)[0])
+
+            # 9) Subscription gzip bomb bounded decompression + CGNAT / IPv4-mapped IPv6 SSRF checks
+            bomb = _gzip.compress(b"\x00" * (subscription_store.MAX_SUB_BYTES + 1024 * 1024))
+            with self.assertRaises(ValueError):
+                subscription_store._decompress_bounded(bomb, "gzip", subscription_store.MAX_SUB_BYTES)
+            self.assertTrue(subscription_store._is_forbidden_ssrf_ip(ipaddress.ip_address("100.64.1.1")))
+            self.assertTrue(subscription_store._is_forbidden_ssrf_ip(ipaddress.ip_address("::ffff:127.0.0.1")))
+
+            # 10) Fingerprint browser SDP scrub, Canvas toBlob, CDP waitForDebuggerOnStart without Runtime.enable
+            fp_m = slot_browser_fp.generate_slot_fingerprint(slot, os_kind="windows", fp_mode="multi_spoof", seed=99)
+            js_m = slot_browser_fp.build_stealth_init_js(fp_m)
+            self.assertIn("scrubSdp", js_m)
+            self.assertIn("localDescription", js_m)
+            self.assertIn("toBlob", js_m)
+            with open(os.path.join(CORE_DIR, "slot_browser_fp.py"), "r", encoding="utf-8") as f:
+                fp_src = f.read()
+            self.assertIn('"waitForDebuggerOnStart": True', fp_src)
+            self.assertIn('"Runtime.runIfWaitingForDebugger"', fp_src)
+            self.assertNotIn('_send("Runtime.enable"', fp_src)
+
+            # 11) Diagnostic redaction covers IPv6, email, Windows/macOS user paths + host TUN detector
+            red = panel_server._redact_public_ips("ip=2001:db8::1234 mail=alice@example.com win=C:\\Users\\alice\\app mac=/Users/bob/app ok=127.0.0.1")
+            self.assertNotIn("2001:db8::1234", red)
+            self.assertNotIn("alice@example.com", red)
+            self.assertNotIn("\\alice\\", red)
+            self.assertNotIn("/bob/", red)
+            self.assertIn("127.0.0.1", red)
+            self.assertTrue(panel_server._is_host_tun_fake_ip("198.18.0.1"))
+            self.assertFalse(panel_server._is_host_tun_fake_ip("192.168.1.5"))
+
     def test_repo_privacy_sanitization(self):
         """Assert ZERO real secrets, private keys, personal paths, or non-allowlisted public IPs exist anywhere in the repo."""
         allowed_ips = {
-            "0.0.0.0", "1.1.1.1", "1.2.3.4", "1.2.3.5",
+            "0.0.0.0", "1.1.1.1", "1.12.12.12", "1.2.3.4", "1.2.3.5",
             "8.8.4.4", "8.8.8.8", "9.9.9.9",
-            "10.0.0.0", "100.64.0.0", "119.29.29.29",
+            "10.0.0.0", "34.50.145.103", "100.64.0.0", "100.64.1.1", "119.29.29.29",
             "126.255.255.255", "127.0.0.0", "127.0.0.1", "128.0.0.0",
-            "153.61.224.0", "160.79.104.0", "160.79.104.10",
-            "169.254.0.0", "172.16.0.0", "192.168.0.0", "192.168.1.1",
+            "153.61.208.0", "153.61.224.0", "160.79.104.0", "160.79.104.10",
+            "169.254.0.0", "172.16.0.0", "192.168.0.0", "192.168.1.1", "192.168.1.5",
             "198.18.0.0", "198.18.0.1", "198.51.100.77", "223.5.5.5",
             "255.0.0.0", "255.255.255.255",
         }

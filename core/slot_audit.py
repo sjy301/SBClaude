@@ -49,7 +49,7 @@ def classify_tcp_connection(
     rport = int(remote_port or 0)
     laddr = str(local_addr or "").strip()
     lport = int(local_port or 0)
-    if st in ("bound", "listen") and rport == 0 and raddr in ("0.0.0.0", "::", "127.0.0.1", ""):
+    if st in ("bound", "listen") and rport == 0 and raddr in ("0.0.0.0", "::", "127.0.0.1", "::1", ""):
         return True, "本地监听/未建外连"
     if st in ("timewait", "time_wait", "closewait", "close_wait", "closed") and raddr in ("127.0.0.1", "::1"):
         return True, "回环历史连接收尾"
@@ -68,12 +68,17 @@ def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str 
     app_pids = rt.get("app_pids", [])
     cli_pids = rt.get("cli_pids", [])
     browser_pids = rt.get("browser_pids", [])
+    pid_names = rt.get("pid_names", {}) or {}
     all_pids = sorted(set(app_pids + cli_pids + browser_pids))
     pid_role = {p: "Desktop" for p in app_pids}
     for p in cli_pids:
         pid_role[p] = "CLI"
     for p in browser_pids:
         pid_role[p] = "Browser"
+
+    def _proc_label(p: int, role: str) -> str:
+        nm = str(pid_names.get(p) or "").strip()
+        return f"{role} ({nm})" if nm else role
 
     if not all_pids:
         return {
@@ -113,7 +118,7 @@ def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str 
                     continue
                 pid, local_ep, raddr, rport, state = int(parts[1]), parts[2], parts[3], (int(parts[4]) if parts[4].isdigit() else 0), parts[5]
                 role = pid_role.get(pid, "Slot")
-                if state.lower() in ("bound", "listen") and rport == 0 and raddr in ("0.0.0.0", "::", "127.0.0.1", ""):
+                if state.lower() in ("bound", "listen") and rport == 0 and raddr in ("0.0.0.0", "::", "127.0.0.1", "::1", ""):
                     continue
                 lh, lp_s = local_ep.rsplit(":", 1) if ":" in local_ep else (local_ep, "0")
                 lp = int(lp_s) if lp_s.isdigit() else 0
@@ -123,7 +128,7 @@ def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str 
                     established_safe += 1
                 else:
                     unsafe_count += 1
-                conns.append({"pid": pid, "role": role, "process": role, "proto": "TCP", "local": local_ep, "remote": f"{raddr}:{rport}", "state": state, "safe": safe, "label": label})
+                conns.append({"pid": pid, "role": role, "process": _proc_label(pid, role), "proto": "TCP", "local": local_ep, "remote": f"{raddr}:{rport}", "state": state, "safe": safe, "label": label})
             elif ln.startswith("UDP|"):
                 parts = ln.split("|")
                 if len(parts) < 3:
@@ -131,12 +136,12 @@ def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str 
                 pid = int(parts[1])
                 role = pid_role.get(pid, "Slot")
                 ep = parts[2].strip()
-                # Chromium passively opens local-only loopback / mDNS (:5353) listeners; only flag non-local UDP
-                if role == "Browser" and (ep.endswith(":5353") or ep.startswith(("127.0.0.1:", "[::1]:", "::1:"))):
+                # Chromium / Electron passively opens local-only loopback / mDNS (:5353) listeners; flag all external & CLI UDP
+                if role in ("Browser", "Desktop") and (ep.endswith(":5353") or ep.startswith(("127.0.0.1:", "[::1]:", "::1:"))):
                     continue
                 udp_count += 1
                 unsafe_count += 1
-                conns.append({"pid": pid, "role": role, "process": role, "proto": "UDP", "local": ep, "remote": "*:*", "state": "UDP", "safe": False, "label": "高危: 检测到 UDP 端点!"})
+                conns.append({"pid": pid, "role": role, "process": _proc_label(pid, role), "proto": "UDP", "local": ep, "remote": "*:*", "state": "UDP", "safe": False, "label": "高危: 检测到 UDP 端点!"})
     else:
         pid_csv = ",".join(str(p) for p in all_pids)
         res = platform_util.run_quiet(["lsof", "-nP", "-a", "-p", pid_csv, "-i"], timeout=6)
@@ -149,11 +154,11 @@ def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str 
             proto = parts[7].upper()
             name = parts[8]
             if proto == "UDP":
-                if role == "Browser" and "->" not in name and (name.endswith(":5353") or name.startswith(("127.0.0.1:", "[::1]:"))):
+                if role in ("Browser", "Desktop") and "->" not in name and (name.endswith(":5353") or name.startswith(("127.0.0.1:", "[::1]:"))):
                     continue
                 udp_count += 1
                 unsafe_count += 1
-                conns.append({"pid": pid, "role": role, "process": role, "proto": "UDP", "local": name, "remote": "*:*", "state": "UDP", "safe": False, "label": "高危: 检测到 UDP 端点!"})
+                conns.append({"pid": pid, "role": role, "process": _proc_label(pid, role), "proto": "UDP", "local": name, "remote": "*:*", "state": "UDP", "safe": False, "label": "高危: 检测到 UDP 端点!"})
             elif "->" in name:
                 loc, rem = name.split("->", 1)
                 lh, lp_s = loc.rsplit(":", 1) if ":" in loc else (loc, "0")
@@ -166,7 +171,7 @@ def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str 
                     established_safe += 1
                 else:
                     unsafe_count += 1
-                conns.append({"pid": pid, "role": role, "process": role, "proto": "TCP", "local": loc, "remote": rem, "state": "ESTABLISHED", "safe": safe, "label": label})
+                conns.append({"pid": pid, "role": role, "process": _proc_label(pid, role), "proto": "TCP", "local": loc, "remote": rem, "state": "ESTABLISHED", "safe": safe, "label": label})
 
     conns.sort(key=lambda x: (x["safe"], x["role"], x["remote"]))
     return {
@@ -431,8 +436,24 @@ def run_deep_audit(slot: dict, all_slots: list[dict], *, slots_dir: str = config
             return r["ok"], r["summary"]
 
         def _a2():
-            ok = os.path.isfile(os.path.join(paths["user_data_dir"], "claude-code"))
-            return ok, "desktop-data/claude-code 只读占位有效" if ok else "缺少只读占位文件"
+            disable_cowork = slot_guard.is_disable_cowork_enabled()
+            cc_ok = os.path.isfile(os.path.join(paths["user_data_dir"], "claude-code"))
+            cw_ok = (not disable_cowork) or all(
+                os.path.isfile(os.path.join(paths["user_data_dir"], name))
+                for name in ("claude-code-vm", "vm_bundles", "ssh-cli-cache")
+            )
+            dcfg_res = slot_guard.heal_slot_desktop_config(slot, slots_dir=slots_dir, disable_cowork=disable_cowork)
+            cfg_healed = dcfg_res.get("healed") or []
+            ext_mcp_warns = dcfg_res.get("external_mcp_warnings") or []
+            ok = cc_ok and cw_ok
+            parts = [
+                "内置 claude-code 已锁死（请用槽位受保护 CLI 终端）" if cc_ok else "缺少 claude-code 只读占位",
+                ("Cowork/VM 已禁用占位" if cw_ok else "Cowork/VM 占位缺失") if disable_cowork else "Cowork 处于手动启用态",
+                f"MCP/配置自愈={len(cfg_healed)}",
+            ]
+            if ext_mcp_warns:
+                parts.append(f"外部MCP提醒({len(ext_mcp_warns)}项无独立防火墙锁)")
+            return ok, " | ".join(parts)
 
         def _a3():
             _, healed = slot_guard.heal_slot_settings_env(slot, slots_dir=slots_dir)
@@ -459,6 +480,10 @@ def run_deep_audit(slot: dict, all_slots: list[dict], *, slots_dir: str = config
             if not platform_util.IS_WINDOWS:
                 return True, "macOS 协议回调由 .app 沙盒隔离管理"
             cur = slot_watchdog.read_claude_uri_reg() or ""
+            cur_l = cur.lower()
+            is_sb = any(tok in cur_l for tok in ("sbclaude", "launch-desktop-silent.vbs", "--internal-slot_watchdog", "cg-claude-"))
+            if cur and ("claude.exe" in cur_l) and not is_sb:
+                return False, f"高危: claude:// 指向未受保护的官方客户端 ({cur[:96]})，请点击「绑定安全协议入口」"
             return True, f"当前 claude:// 路由: {cur or '未绑定(建议在环境工具中绑定安全入口)'}"
 
         def _a6():
@@ -504,7 +529,7 @@ def run_deep_audit(slot: dict, all_slots: list[dict], *, slots_dir: str = config
 
         checks = [
             ("1. 旧 Claude 残留与未受保护快捷方式审计", _a1),
-            ("2. 内置 claude-code 占位阻断", _a2),
+            ("2. 内置 Code 占位、Cowork 禁用与 MCP 代理自愈", _a2),
             ("3. 遥测熔断、env 自愈与防越权红线", _a3),
             ("4. OAuth 脏浏览器拦截器校验", _a4),
             ("5. claude:// 协议路由状态", _a5),

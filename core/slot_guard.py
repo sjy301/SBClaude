@@ -40,17 +40,17 @@ def append_slot_log(slot_id: str, msg: str, level: str = "INFO", slots_dir: str 
     paths = config.slot_paths(slot_id, slots_dir)
     os.makedirs(paths["root"], exist_ok=True)
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    line = f"[{ts}] [{level}] {msg}"
+    line = f"[{ts}] [{level}] {msg}\n"
     try:
-        lines: list[str] = []
-        if os.path.exists(paths["log_path"]):
+        with open(paths["log_path"], "a", encoding="utf-8") as f:
+            f.write(line)
+        if os.path.getsize(paths["log_path"]) > 96 * 1024:
             with open(paths["log_path"], "r", encoding="utf-8", errors="replace") as f:
-                lines = f.read().splitlines()
-        lines.append(line)
-        if len(lines) > 500:
-            lines = lines[-500:]
-        with open(paths["log_path"], "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+                lines = f.read().splitlines()[-500:]
+            tmp = f"{paths['log_path']}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            os.replace(tmp, paths["log_path"])
     except OSError:
         pass
 
@@ -115,10 +115,44 @@ def ensure_slot_sandbox_env_files(slot_id: str, slots_dir: str = config.SLOTS_DI
     return paths
 
 
+def is_disable_cowork_enabled(prefs_path: str = config.PREFS_JSON) -> bool:
+    """Default True: disable Cowork VM/scheduled tasks & host browser bridge to prevent proxy bypass."""
+    return bool(config.load_prefs(prefs_path).get("disable_cowork", True))
+
+
+POISONING_HOST_ENV_KEYS = (
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "NODE_OPTIONS",
+    "ELECTRON_RUN_AS_NODE",
+    "SSH_AUTH_SOCK",
+)
+
+COWORK_DISABLE_PREFS = {
+    "coworkTabEnabled": False,
+    "coworkBrowserToolsEnabled": False,
+    "coworkScheduledTasksEnabled": False,
+    "coworkRemoteScheduledTasksEnabled": False,
+    "coworkWebSearchEnabled": False,
+    "coworkVmIpv6Enabled": False,
+    "coworkLocalTasksOff": True,
+    "coworkNewLocalScheduledTasksOff": True,
+    "coworkDispatchOff": True,
+    "coworkRemoteControlOff": True,
+    "ccdScheduledTasksEnabled": False,
+    "chromeExtensionEnabled": False,
+    "claudeInChromeEnabled": False,
+}
+
+
 def required_slot_env(slot: dict, slots_dir: str = config.SLOTS_DIR, blocker_script: str = config.BLOCKER_SCRIPT) -> dict[str, str]:
     paths = config.slot_paths(slot["id"], slots_dir)
     proxy_url = f"http://127.0.0.1:{int(slot['local_port'])}"
     posix_loc = _locale_to_posix_utf8(str(slot.get("lang") or "en-US"))
+    git_ssh_block = 'cmd /c "echo [SBClaude] Raw SSH port 22 blocked to prevent host IP leak >&2 & exit /b 1"' if platform_util.IS_WINDOWS else "sh -c 'echo \"[SBClaude] Raw SSH port 22 blocked\" >&2; exit 1'"
     return {
         "HTTP_PROXY": proxy_url,
         "HTTPS_PROXY": proxy_url,
@@ -143,8 +177,10 @@ def required_slot_env(slot: dict, slots_dir: str = config.SLOTS_DIR, blocker_scr
         "YARN_HTTP_PROXY": proxy_url,
         "YARN_HTTPS_PROXY": proxy_url,
         "CLAUDE_CONFIG_DIR": paths["profile_dir"],
+        "CURL_HOME": paths["env_dir"],
         "GIT_CONFIG_GLOBAL": paths["gitconfig_path"],
         "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_SSH_COMMAND": git_ssh_block,
         "XDG_CACHE_HOME": paths["xdg_cache_dir"],
         "XDG_DATA_HOME": paths["xdg_data_dir"],
         "XDG_STATE_HOME": paths["xdg_state_dir"],
@@ -225,21 +261,175 @@ def heal_slot_settings_env(slot: dict, slots_dir: str = config.SLOTS_DIR, blocke
     return True, healed
 
 
-def ensure_claude_code_blocker_file(user_data_dir: str) -> str:
-    """Create read-only placeholder FILE at desktop-data/claude-code to prevent unpacking unshielded binaries."""
-    os.makedirs(user_data_dir, exist_ok=True)
-    blocker = os.path.join(user_data_dir, "claude-code")
-    if os.path.isdir(blocker):
-        return blocker
-    if not os.path.exists(blocker):
-        with open(blocker, "w", encoding="utf-8") as f:
-            f.write("SBClaude read-only placeholder: use slots/<id>/bin/ protected CLI instead\n")
+def heal_slot_desktop_config(
+    slot: dict,
+    slots_dir: str = config.SLOTS_DIR,
+    *,
+    disable_cowork: bool | None = None,
+    prefs_path: str = config.PREFS_JSON,
+) -> dict:
+    """Auto-heal desktop-data/claude_desktop_config.json:
+    1) Default-disable Cowork VM/scheduled tasks & host Chrome bridge (prevents VM/browser bypasses).
+    2) Inject full slot proxy/isolation env into every configured `mcpServers.<name>.env` because
+       @modelcontextprotocol/sdk strips HTTP_PROXY/HTTPS_PROXY/NODE_USE_ENV_PROXY/TZ by default.
+    3) Report any external MCP server commands outside slots/<id>/ that lack per-exe firewall locks.
+    """
+    sid = slot["id"]
+    paths = ensure_slot_sandbox_env_files(sid, slots_dir)
+    os.makedirs(paths["user_data_dir"], exist_ok=True)
+    cfg_path = os.path.join(paths["user_data_dir"], "claude_desktop_config.json")
+    cfg: dict = {}
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                cfg = loaded
+        except Exception:
+            cfg = {}
+
+    dis_cowork = is_disable_cowork_enabled(prefs_path) if disable_cowork is None else bool(disable_cowork)
+    changed: list[str] = []
+    prefs = cfg.get("preferences") if isinstance(cfg.get("preferences"), dict) else {}
+    if dis_cowork:
+        for pk, pv in COWORK_DISABLE_PREFS.items():
+            if prefs.get(pk) is not pv:
+                prefs[pk] = pv
+                changed.append(f"pref:{pk}")
+    else:
+        if prefs.get("coworkTabEnabled") is False:
+            prefs["coworkTabEnabled"] = True
+            changed.append("pref:coworkTabEnabled=True")
+        if prefs.get("coworkLocalTasksOff") is True:
+            prefs["coworkLocalTasksOff"] = False
+            changed.append("pref:coworkLocalTasksOff=False")
+    cfg["preferences"] = prefs
+
+    # Inject slot proxy & isolation env into every stdio MCP server so MCP SDK cannot strip them
+    proxy_url = f"http://127.0.0.1:{int(slot['local_port'])}"
+    mcp_env_required = {
+        "HTTP_PROXY": proxy_url,
+        "HTTPS_PROXY": proxy_url,
+        "ALL_PROXY": proxy_url,
+        "http_proxy": proxy_url,
+        "https_proxy": proxy_url,
+        "all_proxy": proxy_url,
+        "NO_PROXY": "127.0.0.1,localhost",
+        "no_proxy": "127.0.0.1,localhost",
+        "NODE_USE_ENV_PROXY": "1",
+        "GLOBAL_AGENT_HTTP_PROXY": proxy_url,
+        "GLOBAL_AGENT_HTTPS_PROXY": proxy_url,
+        "npm_config_proxy": proxy_url,
+        "npm_config_https_proxy": proxy_url,
+        "PIP_PROXY": proxy_url,
+        "UV_HTTP_PROXY": proxy_url,
+        "UV_HTTPS_PROXY": proxy_url,
+        "CURL_HOME": paths["env_dir"],
+        "GIT_CONFIG_GLOBAL": paths["gitconfig_path"],
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "TZ": str(slot.get("tz") or "America/Los_Angeles"),
+    }
+    mcp_servers = cfg.get("mcpServers") if isinstance(cfg.get("mcpServers"), dict) else {}
+    slot_root_norm = os.path.normcase(os.path.abspath(paths["root"]))
+    external_mcp_warnings: list[dict] = []
+    mcp_count = 0
+    for srv_name, srv_cfg in mcp_servers.items():
+        if not isinstance(srv_cfg, dict):
+            continue
+        mcp_count += 1
+        s_env = srv_cfg.get("env") if isinstance(srv_cfg.get("env"), dict) else {}
+        s_changed = False
+        for ek, ev in mcp_env_required.items():
+            if s_env.get(ek) != ev:
+                s_env[ek] = ev
+                s_changed = True
+        if s_changed:
+            srv_cfg["env"] = s_env
+            changed.append(f"mcp:{srv_name}")
+        cmd_str = str(srv_cfg.get("command") or "").strip()
+        if cmd_str:
+            cmd_abs = os.path.normcase(os.path.abspath(cmd_str)) if os.path.isabs(cmd_str) else ""
+            if not (cmd_abs and cmd_abs.startswith(slot_root_norm + os.sep)):
+                external_mcp_warnings.append({"server": str(srv_name), "command": cmd_str})
+
+    if changed or not os.path.isfile(cfg_path):
+        tmp = f"{cfg_path}.tmp.{os.getpid()}.{uuid.uuid4().hex[:6]}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, cfg_path)
+        if changed:
+            append_slot_log(
+                sid,
+                f"[DesktopGuard] 已加固 claude_desktop_config.json (cowork={'禁用' if dis_cowork else '允许'}, 修正 {len(changed)} 项, MCP={mcp_count})",
+                "INFO",
+                slots_dir,
+            )
+
+    return {
+        "ok": True,
+        "disable_cowork": dis_cowork,
+        "healed": changed,
+        "mcp_count": mcp_count,
+        "external_mcp_warnings": external_mcp_warnings,
+    }
+
+
+def _place_readonly_blocker(
+    target_path: str,
+    note: str,
+    *,
+    archive_base_dir: str,
+    archive_prefix: str,
+) -> tuple[str, str]:
+    """Place a read-only placeholder FILE at target_path. If a directory already exists there,
+    safely archive it into `<archive_base_dir>/<archive_prefix>-<stamp>/` (NEVER delete!)."""
+    archived_to = ""
+    if os.path.isdir(target_path):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        arch_dir = os.path.join(archive_base_dir, f"{archive_prefix}-{stamp}")
+        os.makedirs(arch_dir, exist_ok=True)
+        dst = os.path.join(arch_dir, os.path.basename(target_path))
+        _move_with_retry(target_path, dst)
+        archived_to = dst
+    if not os.path.exists(target_path):
+        with open(target_path, "w", encoding="utf-8") as f:
+            f.write(note + "\n")
     try:
-        os.chmod(blocker, stat.S_IREAD)
+        os.chmod(target_path, stat.S_IREAD)
         if platform_util.IS_WINDOWS:
-            ctypes.windll.kernel32.SetFileAttributesW(blocker, 0x01)
+            ctypes.windll.kernel32.SetFileAttributesW(target_path, 0x01)
     except Exception:
         pass
+    return target_path, archived_to
+
+
+def ensure_claude_code_blocker_file(
+    user_data_dir: str,
+    *,
+    disable_cowork: bool | None = None,
+    prefs_path: str = config.PREFS_JSON,
+) -> str:
+    """Create read-only placeholder FILEs inside desktop-data/ to prevent unpacking unshielded binaries:
+    - `claude-code` -> archived to `claude-code-archive-*` if directory exists
+    - When `disable_cowork=True` (default): also block `claude-code-vm`, `vm_bundles`, `ssh-cli-cache`
+      (archived to `cowork-disabled-archive-*` if any directory exists)."""
+    os.makedirs(user_data_dir, exist_ok=True)
+    slot_root = os.path.dirname(os.path.abspath(user_data_dir))
+    blocker, _ = _place_readonly_blocker(
+        os.path.join(user_data_dir, "claude-code"),
+        "SBClaude read-only placeholder: built-in desktop claude-code unpacking locked; use slots/<id>/bin/ protected CLI instead",
+        archive_base_dir=slot_root,
+        archive_prefix="claude-code-archive",
+    )
+    dis_cowork = is_disable_cowork_enabled(prefs_path) if disable_cowork is None else bool(disable_cowork)
+    if dis_cowork:
+        for name in ("claude-code-vm", "vm_bundles", "ssh-cli-cache"):
+            _place_readonly_blocker(
+                os.path.join(user_data_dir, name),
+                f"SBClaude read-only placeholder: {name} disabled by default to prevent Cowork VM / SSH proxy bypass",
+                archive_base_dir=slot_root,
+                archive_prefix="cowork-disabled-archive",
+            )
     return blocker
 
 
@@ -283,7 +473,7 @@ def provision_slot_cli(
             wd_invoke = f'"{py_cli}" "{os.path.join(config.CORE_DIR, "slot_watchdog.py")}"'
         body = (
             "@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\n"
-            f'{wd_invoke} --slot "{sid}" --launch-cli --cwd "%CD%"\r\n'
+            f'{wd_invoke} --slot "{sid}" --launch-cli --cwd "%CD%."\r\n'
             "endlocal\r\n"
         )
         with open(paths["launch_cli_script"], "w", encoding="utf-8", newline="") as f:
@@ -354,8 +544,28 @@ def provision_slot_files(
                     if not os.path.exists(dst_app):
                         raise
 
+    # Persist synced template version metadata inside slots/<id>/desktop/slot-version.json
+    if copied:
+        tpl_meta = os.path.join(src, "template-meta.json")
+        ver_info = {"synced_at": time.strftime("%Y-%m-%d %H:%M:%S"), "version": "", "sha1": ""}
+        if os.path.isfile(tpl_meta):
+            try:
+                with open(tpl_meta, "r", encoding="utf-8") as f:
+                    tm = json.load(f)
+                if isinstance(tm, dict):
+                    ver_info["version"] = str(tm.get("version") or "")
+                    ver_info["sha1"] = str(tm.get("sha1") or "")
+            except Exception:
+                pass
+        try:
+            with open(os.path.join(paths["desktop_dir"], "slot-version.json"), "w", encoding="utf-8") as vf:
+                json.dump(ver_info, vf, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
     heal_slot_settings_env(slot, slots_dir=slots_dir)
     ensure_claude_code_blocker_file(paths["user_data_dir"])
+    heal_slot_desktop_config(slot, slots_dir=slots_dir)
     cli_copied = False
     cli_core = os.path.join(config.DEFAULT_CLI_SOURCE, "claude-cli-core.exe" if platform_util.IS_WINDOWS else "claude-cli-core")
     if os.path.isfile(cli_core):
@@ -554,6 +764,10 @@ def _fetch_geo_via_ipwho(local_port: int, clean_ip: str, timeout: float = 8.0) -
             "as": f"AS{asn}" if asn else "",
             "lat": data.get("latitude"),
             "lon": data.get("longitude"),
+            "hosting": False,
+            "proxy": False,
+            "mobile": False,
+            "geo_source": "ipwho",
             "summary": f"{cc} · {region}/{city} · {isp}".strip(" ·/"),
             "ts": time.time(),
         })
@@ -821,7 +1035,7 @@ def detect_mihomo_exit_ip(
 def discover_slot_exes(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> list[str]:
     paths = config.slot_paths(slot_id, slots_dir)
     found: list[str] = []
-    for base in (paths["desktop_dir"], paths["user_data_dir"], paths["bin_dir"]):
+    for base in (paths["desktop_dir"], paths["user_data_dir"], paths["bin_dir"], paths["env_dir"], paths["profile_dir"]):
         if not os.path.isdir(base):
             continue
         for root, _, files in os.walk(base):
@@ -836,7 +1050,21 @@ def discover_slot_exes(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> list[
     return sorted(found, key=str.lower)
 
 
-def validate_fw_rule_fields(suffix: str, protocol: str, rports: str, raddrs: str, allowed_port: int) -> bool:
+def validate_fw_rule_fields(
+    suffix: str,
+    protocol: str,
+    rports: str,
+    raddrs: str,
+    allowed_port: int,
+    *,
+    direction: str = "Outbound",
+    profile: str = "Any",
+) -> bool:
+    if str(direction or "").strip().lower() != "outbound":
+        return False
+    prof_low = str(profile or "").strip().lower()
+    if prof_low != "any" and not ({"domain", "private", "public"}.issubset({p.strip() for p in prof_low.split(",")})):
+        return False
     proto = str(protocol or "").strip().upper()
     addr_set = {x.strip().lower() for x in str(raddrs or "").split(",") if x.strip()}
     port_set = {x.strip() for x in str(rports or "").split(",") if x.strip()}
@@ -844,7 +1072,7 @@ def validate_fw_rule_fields(suffix: str, protocol: str, rports: str, raddrs: str
     if suffix == "PublicIPv4":
         return {"0.0.0.0-126.255.255.255", "128.0.0.0-255.255.255.255"}.issubset(addr_set)
     if suffix == "AllIPv6":
-        return "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" in addr_set
+        return bool(addr_set & {"::/0", "::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "0:0:0:0:0:0:0:0-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"})
     if suffix == "LoopbackUDP":
         return proto == "UDP" and loopback_ok
     if suffix == "LoopbackOtherPorts":
@@ -859,25 +1087,18 @@ def check_slot_firewall(slot_id: str, allowed_port: int, slots_dir: str = config
         return {"ok": False, "summary": "待下载桌面模板", "detail": "请先下载独立官方桌面端模板并初始化槽位", "covered": 0, "total": 0}
 
     if not platform_util.IS_WINDOWS:
-        # macOS PF anchor check (non-root safe: try pfctl first, then inspect world-readable anchor file + /etc/pf.conf hook)
+        # macOS PF anchor check: MUST verify kernel PF is actually enabled AND anchor has loaded rules (never trust stale file!)
+        pf_enabled = False
+        if platform_util.IS_MACOS:
+            info_res = platform_util.run_quiet(["pfctl", "-s", "info"], timeout=5)
+            pf_enabled = (info_res.returncode == 0) and ("status: enabled" in (info_res.stdout + info_res.stderr).lower())
         res = platform_util.run_quiet(["pfctl", "-a", f"sbclaude/{sid}", "-sr"], timeout=5)
-        pf_active = (res.returncode == 0) and bool(res.stdout.strip())
-        if not pf_active and platform_util.IS_MACOS:
-            anchor_file = f"/etc/pf.anchors/sbclaude.{sid}"
-            pf_conf = "/etc/pf.conf"
-            try:
-                if os.path.isfile(anchor_file) and os.path.isfile(pf_conf):
-                    a_txt = open(anchor_file, "r", encoding="utf-8", errors="ignore").read()
-                    c_txt = open(pf_conf, "r", encoding="utf-8", errors="ignore").read()
-                    if (f"127.0.0.1 port {int(allowed_port)}" in a_txt) and ('anchor "sbclaude/*"' in c_txt) and ("# disabled" not in a_txt):
-                        pf_active = True
-            except OSError:
-                pass
+        pf_active = pf_enabled and (res.returncode == 0) and bool(res.stdout.strip())
         return {
-            "ok": True,  # On macOS, PF anchor is optional; proxy/WebRTC/QUIC/lsof guard enforce isolation
+            "ok": True,  # On macOS, PF anchor is optional unless strict_mode requires pf_active
             "pf_active": pf_active,
-            "summary": "PF 锚点已激活" if pf_active else "进程代理+lsof强锁 (可选启用 PF)",
-            "detail": f"macOS 槽位二进制 {len(exes)} 个 | PF 锚点={'已启用' if pf_active else '未启用(可运行 apply_pf_lock.sh)'}",
+            "summary": "PF 锚点已内核激活" if pf_active else "进程代理+lsof强锁 (PF 未激活)",
+            "detail": f"macOS 槽位二进制 {len(exes)} 个 | 内核 PF={'已启用' if pf_active else '未启用/需运行 apply_pf_lock.sh'}",
             "covered": len(exes),
             "total": len(exes),
         }
@@ -895,7 +1116,7 @@ def check_slot_firewall(slot_id: str, allowed_port: int, slots_dir: str = config
         f"$rp = if ($pf) {{ $pf.RemotePort -join ',' }} else {{ '' }}; "
         f"$pr = if ($pf) {{ $pf.Protocol }} else {{ '' }}; "
         f"$ra = if ($af) {{ $af.RemoteAddress -join ',' }} else {{ '' }}; "
-        f"Write-Output ('RULE|' + $r.DisplayName + '|' + $r.Enabled + '|' + $r.Action + '|' + $app + '|' + $pr + '|' + $rp + '|' + $ra) "
+        f"Write-Output ('RULE|' + $r.DisplayName + '|' + $r.Enabled + '|' + $r.Action + '|' + $r.Direction + '|' + $r.Profile + '|' + $app + '|' + $pr + '|' + $rp + '|' + $ra) "
         f"}}; "
         f"$off = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object {{ -not $_.Enabled }} | Select-Object -ExpandProperty Name); "
         f"Write-Output ('PROFILES_OFF|' + ($off -join ','))"
@@ -913,14 +1134,16 @@ def check_slot_firewall(slot_id: str, allowed_port: int, slots_dir: str = config
             profiles_off = [x for x in raw_off.split(",") if x]
         elif ln.startswith("RULE|"):
             parts = ln.split("|")
-            if len(parts) < 8:
+            if len(parts) < 10:
                 continue
-            rname, enabled, action, prog, proto, rports, raddrs = parts[1:8]
+            rname, enabled, action, direction, profile, prog, proto, rports, raddrs = parts[1:10]
             if enabled.lower() != "true" or action.lower() != "block" or not prog:
                 continue
             norm_prog = os.path.normcase(prog)
             for suf in FW_RULE_SUFFIXES:
-                if rname.startswith(f"{prefix}Block_{suf}_") and validate_fw_rule_fields(suf, proto, rports, raddrs, allowed_port):
+                if rname.startswith(f"{prefix}Block_{suf}_") and validate_fw_rule_fields(
+                    suf, proto, rports, raddrs, allowed_port, direction=direction, profile=profile
+                ):
                     covered_map.setdefault(norm_prog, set()).add(suf)
 
     missing = [p for p in exes if len(covered_map.get(os.path.normcase(p), set())) < len(FW_RULE_SUFFIXES)]
@@ -981,6 +1204,8 @@ def run_six_dim_gate(
     require_firewall: bool = True,
     require_desktop: bool = True,
     strict_mode: bool = False,
+    disable_cowork: bool | None = None,
+    ignore_lock_state: bool = False,
     probe_urls: tuple[str, str] = DEFAULT_PROBES,
     ssl_context: ssl.SSLContext | None = None,
     allow_non_public: bool = False,
@@ -1040,13 +1265,14 @@ def run_six_dim_gate(
                     geo_note = f"高危受限归属国: {geo_info.get('country')}"
                 elif geo_info and geo_info.get("summary"):
                     geo_note = geo_info["summary"]
-        d4_ok = ip_match and (not geo_blocked)
+        geo_unknown_strict = bool(strict_mode and ip_match and not (geo_info and (geo_info.get("ok") or geo_info.get("countryCode"))))
+        d4_ok = ip_match and (not geo_blocked) and (not geo_unknown_strict)
         d4 = {
             "key": "ip",
             "title": "4. 实测出口 IP",
             "ok": d4_ok,
             "status": "ok" if d4_ok else "err",
-            "summary": f"{got_ip} ({probe.get('ms', 0)} ms)" if d4_ok else (geo_note or probe.get("error") or f"不符: {got_ip}"),
+            "summary": f"{got_ip} ({probe.get('ms', 0)} ms)" if d4_ok else (geo_note or ("严格模式拦截：出口归属地核验失败" if geo_unknown_strict else (probe.get("error") or f"不符: {got_ip}"))),
             "detail": f"实测={got_ip} | 绑定={expected_ip} | 48h唯一IP={cnt_48h} | {geo_note or probe.get('error') or '双栈一致'}",
             "ip": got_ip,
             "cnt_48h": cnt_48h,
@@ -1058,8 +1284,9 @@ def run_six_dim_gate(
     tz_cmp = platform_util.compare_os_tz_with_exit_geo(os_tz, geo_info)
     exit_blocked = bool(geo_info and geo_info.get("blocked"))
     tz_mismatch = tz_cmp.get("matched") is False
+    geo_missing_strict = bool(strict_mode and not (geo_info and (geo_info.get("ok") or geo_info.get("countryCode"))))
     if strict_mode:
-        d2_ok = (not exit_blocked) and (not tz_mismatch)
+        d2_ok = (not exit_blocked) and (not tz_mismatch) and (not geo_missing_strict)
         d2_warn = False
     else:
         d2_ok = not exit_blocked
@@ -1070,35 +1297,38 @@ def run_six_dim_gate(
         "ok": d2_ok,
         "warn": d2_warn,
         "status": "err" if not d2_ok else ("warn" if d2_warn else "ok"),
-        "summary": tz_cmp["summary"] if (not tz_mismatch or strict_mode) else f"已注入 TZ={slot.get('tz') or 'US'} (系统时区不同)",
+        "summary": "严格模式拦截：无法核验出口地区" if geo_missing_strict else (tz_cmp["summary"] if (not tz_mismatch or strict_mode) else f"已注入 TZ={slot.get('tz') or 'US'} (系统时区不同)"),
         "detail": tz_cmp["detail"] + (f" | 建议: {tz_cmp['fix_hint']}" if tz_cmp.get("fix_hint") else ""),
     }
 
     fw = check_slot_firewall(sid, port, slots_dir)
-    d5_ok = fw["ok"] if require_firewall else True
+    fw_strict_ok = fw["ok"] and (True if (platform_util.IS_WINDOWS or not strict_mode) else bool(fw.get("pf_active")))
+    d5_ok = fw_strict_ok if require_firewall else True
     d5 = {
         "key": "fw",
         "title": "5. 内核防火墙锁",
         "ok": d5_ok,
-        "raw_ok": fw["ok"],
-        "status": "ok" if fw["ok"] else ("err" if require_firewall else "warn"),
-        "summary": fw["summary"],
+        "raw_ok": fw_strict_ok,
+        "status": "ok" if fw_strict_ok else ("err" if require_firewall else "warn"),
+        "summary": fw["summary"] if fw_strict_ok else (fw["summary"] if not platform_util.IS_MACOS else "严格模式拦截：macOS PF 锚点未激活"),
         "detail": fw["detail"],
     }
 
     _, healed = heal_slot_settings_env(slot, slots_dir=slots_dir)
+    heal_slot_desktop_config(slot, slots_dir=slots_dir, disable_cowork=disable_cowork)
     lock_st = get_lock_state(sid, slots_dir)
+    eff_locked = False if ignore_lock_state else bool(lock_st["locked"])
     residue = residue_override if residue_override is not None else env_cleaner.scan_legacy_residue(check_system=strict_mode)
     env_clean = residue["ok"] if strict_mode else residue["clean_files"]
     if strict_mode:
-        d6_ok = (not lock_st["locked"]) and env_clean
+        d6_ok = (not eff_locked) and env_clean
         d6_warn = False
     else:
-        d6_ok = not lock_st["locked"]
+        d6_ok = not eff_locked
         d6_warn = d6_ok and (not env_clean)
     d6_sum = (
         f"已拉闸: {lock_st['reason']}"
-        if lock_st["locked"]
+        if eff_locked
         else ("隔离纯净" if env_clean else (f"严格模式拦截: {residue['summary']}" if strict_mode else f"已隔离 (发现 {len(residue['items'])} 处旧残留)"))
     )
     d6 = {
@@ -1113,19 +1343,19 @@ def run_six_dim_gate(
 
     dims = [d1, d2, d3, d4, d5, d6]
     passed = sum(1 for d in dims if d["ok"])
-    return {"ok": passed == len(dims), "passed": passed, "total": len(dims), "strict_mode": strict_mode, "dims": dims, "lock_state": lock_st, "firewall_locked": fw["ok"]}
+    return {"ok": passed == len(dims), "passed": passed, "total": len(dims), "strict_mode": strict_mode, "dims": dims, "lock_state": lock_st, "firewall_locked": fw_strict_ok}
 
 
-def _has_claude_auth_cookie(cookies_path: str) -> bool:
-    """Return True only when Electron's Cookies SQLite DB contains an actual Anthropic/Claude session cookie
-    (prevents Electron's empty ~20KB initial Cookies file on the login screen from falsely flagging logged-in)."""
+def _has_claude_auth_cookie(cookies_path: str, *, fail_closed_on_lock: bool = False) -> bool:
+    """Return True when a Chromium/Electron Cookies SQLite DB contains an actual Anthropic/Claude session cookie
+    (ignores Electron's empty ~20KB initial Cookies DB, and fails closed if locked when fail_closed_on_lock=True)."""
     if not os.path.isfile(cookies_path) or os.path.getsize(cookies_path) <= 0:
         return False
     try:
         with open(cookies_path, "rb") as f:
             magic = f.read(16)
     except OSError:
-        return False
+        return bool(fail_closed_on_lock)
     if not magic.startswith(b"SQLite format 3\x00"):
         return False
     import sqlite3
@@ -1134,18 +1364,18 @@ def _has_claude_auth_cookie(cookies_path: str) -> bool:
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=1.0)
         cur = conn.execute(
-            "SELECT name, host_key FROM cookies WHERE host_key LIKE '%claude.ai%' OR host_key LIKE '%anthropic.com%' LIMIT 50"
+            "SELECT name FROM cookies WHERE "
+            "(host_key LIKE '%claude.ai%' OR host_key LIKE '%claude.com%' OR host_key LIKE '%anthropic.com%') "
+            "AND (name IN ('sessionKey', 'lastActiveOrg', 'anthropic-session') "
+            "OR (lower(name) NOT LIKE '__cf%' AND lower(name) NOT LIKE 'cf_%' AND lower(name) NOT LIKE '_cf%' "
+            "AND lower(name) NOT LIKE 'intercom%' AND lower(name) NOT LIKE 'ajs_%' AND lower(name) NOT LIKE 'amp_%' "
+            "AND lower(name) NOT LIKE '_ga%' AND lower(name) NOT LIKE '_gid%' AND lower(name) NOT LIKE 'cookie%' "
+            "AND lower(name) NOT LIKE 'consent%' AND lower(name) NOT LIKE 'last_visited%')) "
+            "LIMIT 1"
         )
-        rows = cur.fetchall()
-        non_auth_prefixes = ("__cf", "cf_", "_cf", "intercom", "ajs_", "amp_", "_ga", "_gid", "cookie", "consent", "last_visited")
-        for cname, _host in rows:
-            nm = str(cname or "").strip()
-            low = nm.lower()
-            if nm in ("sessionKey", "lastActiveOrg", "anthropic-session") or (low and not low.startswith(non_auth_prefixes)):
-                return True
-        return False
+        return cur.fetchone() is not None
     except Exception:
-        return False
+        return bool(fail_closed_on_lock)
     finally:
         if conn is not None:
             try:
@@ -1154,12 +1384,17 @@ def _has_claude_auth_cookie(cookies_path: str) -> bool:
                 pass
 
 
-def detect_slot_logged_in(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
+def detect_slot_logged_in(slot_id: str, slots_dir: str = config.SLOTS_DIR, *, fail_closed_on_lock: bool = False) -> dict:
     paths = config.slot_paths(slot_id, slots_dir)
     sources: list[str] = []
     cookies = os.path.join(paths["user_data_dir"], "Network", "Cookies")
-    if _has_claude_auth_cookie(cookies):
+    if _has_claude_auth_cookie(cookies, fail_closed_on_lock=fail_closed_on_lock):
         sources.append("桌面端会话 Cookies")
+    for b_rel in (os.path.join("Default", "Network", "Cookies"), os.path.join("Default", "Cookies")):
+        bc = os.path.join(paths["browser_data_dir"], b_rel)
+        if _has_claude_auth_cookie(bc, fail_closed_on_lock=fail_closed_on_lock):
+            sources.append("指纹浏览器会话 Cookies")
+            break
     usage_hist = os.path.join(paths["user_data_dir"], "plan-usage-history.json")
     if os.path.isfile(usage_hist) and os.path.getsize(usage_hist) > 20:
         try:
@@ -1190,6 +1425,13 @@ def archive_reset_slot(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
     if os.path.isdir(paths["browser_data_dir"]):
         _move_with_retry(paths["browser_data_dir"], os.path.join(archive_dir, "browser-data"))
         moved.append("browser-data")
+    if os.path.isfile(paths["fingerprint_path"]):
+        _move_with_retry(paths["fingerprint_path"], os.path.join(archive_dir, os.path.basename(paths["fingerprint_path"])))
+        moved.append("browser_fingerprint.json")
+    mh_cache = os.path.join(paths["mihomo_dir"], "cache.db")
+    if os.path.isfile(mh_cache):
+        _move_with_retry(mh_cache, os.path.join(archive_dir, "mihomo-cache.db"))
+        moved.append("mihomo/cache.db")
     if os.path.isdir(paths["env_dir"]):
         _move_with_retry(paths["env_dir"], os.path.join(archive_dir, "env"))
         ensure_slot_sandbox_env_files(slot_id, slots_dir)
@@ -1206,5 +1448,5 @@ def archive_reset_slot(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
             os.makedirs(prof_arch, exist_ok=True)
             _move_with_retry(os.path.join(paths["profile_dir"], entry), os.path.join(prof_arch, entry))
             moved.append(f"profile/{entry}")
-    append_slot_log(slot_id, f"[Reset] 已归档重置会话与 Profile 到 {archive_dir}", "WARN", slots_dir)
+    append_slot_log(slot_id, f"[Reset] 已归档重置会话、指纹档案与缓存到 {archive_dir}", "WARN", slots_dir)
     return {"archived_to": archive_dir, "moved": moved}

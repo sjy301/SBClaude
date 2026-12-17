@@ -1,6 +1,16 @@
-# SBClaude - Clash Verge 全局扩展覆写配置（Merge）参考模板
-# 注：仅供参考，需根据自身实际需求来完善。
+# SBClaude - Clash Verge / Mihomo 宿主机 TUN 防套娃扩展覆写参考模板
+# 当宿主机同时开启 Clash Verge TUN + Fake-IP 模式时，务必将 SBClaude 的独立代理内核
+# `cg-mihomo.exe`（macOS 为 `cg-mihomo`）放行直连，防止其拨号节点被宿主机 TUN 截胡套娃、
+# 导致 TLS EOF 或跨账号借道主线路。
+# 用法：在 Clash Verge「订阅 -> 全局扩展配置 (Merge)」中粘贴以下内容后重载。
 
 tcp-concurrent: true
 profile:
   store-selected: true
+
+prepend-rules:
+  # 放行 SBClaude 独立 Mihomo 内核直连拨号（Windows + macOS 通用）
+  - PROCESS-NAME,cg-mihomo.exe,DIRECT
+  - PROCESS-NAME,cg-mihomo,DIRECT
+  # 如使用 FlClash / Mihomo Party 等内核，也可按路径正则放行 SBClaude 运行时目录：
+  # - PROCESS-PATH-REGEX,(?i)[\\/]SBClaude.*[\\/]runtime[\\/]cg-mihomo(\.exe)?$,DIRECT

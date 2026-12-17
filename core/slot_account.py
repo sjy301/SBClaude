@@ -250,52 +250,59 @@ def refresh_slot_quota_live(
     token = str(cli_oauth.get("accessToken") or "").strip()
 
     live_err = ""
-    if token and slot_guard.is_local_port_open(port, timeout=0.5):
-        conn: http.client.HTTPSConnection | None = None
-        try:
-            ctx = ssl.create_default_context()
-            conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=ctx)
-            conn.set_tunnel("api.anthropic.com", 443)
-            conn.request(
-                "GET",
-                "/api/oauth/usage",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "anthropic-beta": "oauth-2025-04-20",
-                    "Accept": "application/json",
-                    "User-Agent": "claude-code/2.0",
-                },
-            )
-            resp = conn.getresponse()
-            raw = resp.read(65536).decode("utf-8", errors="replace")
-            if resp.status == 200:
-                payload = json.loads(raw)
-                fh_obj = payload.get("five_hour") if isinstance(payload.get("five_hour"), dict) else {}
-                sd_obj = payload.get("seven_day") if isinstance(payload.get("seven_day"), dict) else {}
-                cache_rec = {
-                    "five_hour_pct": _clamp_pct(fh_obj.get("utilization")),
-                    "five_hour_resets_at": str(fh_obj.get("resets_at") or ""),
-                    "seven_day_pct": _clamp_pct(sd_obj.get("utilization")),
-                    "seven_day_resets_at": str(sd_obj.get("resets_at") or ""),
-                    "updated_ts_ms": int(time.time() * 1000),
-                    "source": "oauth_live",
-                }
-                os.makedirs(paths["root"], exist_ok=True)
-                tmp = f"{paths['quota_cache_path']}.{uuid.uuid4().hex[:6]}.tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(cache_rec, f, ensure_ascii=False, indent=2)
-                os.replace(tmp, paths["quota_cache_path"])
-                acct = read_slot_account_info(slot, slots_dir)
-                return {"ok": True, "source": "oauth_live", "account": acct, "message": "已通过槽位专属代理实时刷新 Claude 额度 ✅"}
-            live_err = f"HTTP {resp.status}"
-        except Exception as exc:
-            live_err = str(exc)[:120]
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+    lk = slot_guard.get_lock_state(sid, slots_dir)
+    if token and lk.get("locked"):
+        live_err = f"槽位处于拉闸锁定态（{lk.get('reason') or 'Fail-Closed'}），拒绝在线发送凭据"
+    elif token and slot_guard.is_local_port_open(port, timeout=0.5):
+        pr = slot_guard.probe_exit_ip_via_local_port(port, timeout=8.0)
+        if not pr.get("ok") or pr.get("ip") != slot.get("expected_exit_ip"):
+            live_err = f"出口 IP 预检未通过（实测={pr.get('ip') or pr.get('error')}，绑定={slot.get('expected_exit_ip')}），拒绝在线发送凭据"
+        else:
+            conn: http.client.HTTPSConnection | None = None
+            try:
+                ctx = ssl.create_default_context()
+                conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=ctx)
+                conn.set_tunnel("api.anthropic.com", 443)
+                conn.request(
+                    "GET",
+                    "/api/oauth/usage",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "anthropic-beta": "oauth-2025-04-20",
+                        "Accept": "application/json",
+                        "User-Agent": "claude-code/2.0",
+                    },
+                )
+                resp = conn.getresponse()
+                raw = resp.read(65536).decode("utf-8", errors="replace")
+                if resp.status == 200:
+                    payload = json.loads(raw)
+                    fh_obj = payload.get("five_hour") if isinstance(payload.get("five_hour"), dict) else {}
+                    sd_obj = payload.get("seven_day") if isinstance(payload.get("seven_day"), dict) else {}
+                    cache_rec = {
+                        "five_hour_pct": _clamp_pct(fh_obj.get("utilization")),
+                        "five_hour_resets_at": str(fh_obj.get("resets_at") or ""),
+                        "seven_day_pct": _clamp_pct(sd_obj.get("utilization")),
+                        "seven_day_resets_at": str(sd_obj.get("resets_at") or ""),
+                        "updated_ts_ms": int(time.time() * 1000),
+                        "source": "oauth_live",
+                    }
+                    os.makedirs(paths["root"], exist_ok=True)
+                    tmp = f"{paths['quota_cache_path']}.{uuid.uuid4().hex[:6]}.tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(cache_rec, f, ensure_ascii=False, indent=2)
+                    os.replace(tmp, paths["quota_cache_path"])
+                    acct = read_slot_account_info(slot, slots_dir)
+                    return {"ok": True, "source": "oauth_live", "account": acct, "message": "已通过槽位专属代理实时刷新 Claude 额度 ✅"}
+                live_err = f"HTTP {resp.status}"
+            except Exception as exc:
+                live_err = str(exc)[:120]
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     acct = read_slot_account_info(slot, slots_dir)
     if acct["quota"]["available"]:
@@ -509,7 +516,21 @@ def scan_disk_and_archives(
         if not os.path.isdir(root):
             slot_rows.append({"slot_id": sid, "name": s["name"], "path": root, "size_mb": 0.0, "exists": False, "breakdown": {}})
             continue
-        sz = _dir_size_bytes(root, use_cache=False)
+        # Discover per-slot historical archive folders first so we don't double-count them in total_slots_bytes
+        slot_archive_bytes = 0
+        try:
+            for nm in sorted(os.listdir(root), reverse=True):
+                if "-archive-" in nm:
+                    full = os.path.join(root, nm)
+                    if os.path.isdir(full):
+                        asz = _dir_size_bytes(full, use_cache=False)
+                        slot_archive_bytes += asz
+                        total_archive_bytes += asz
+                        archives.append({"label": f"槽位 {sid} · {nm}", "scope": sid, "path": full, "size_mb": _bytes_to_mb(asz)})
+        except OSError:
+            pass
+
+        sz = max(0, _dir_size_bytes(root, use_cache=False) - slot_archive_bytes)
         total_slots_bytes += sz
         bd = {
             "desktop_mb": _bytes_to_mb(_dir_size_bytes(paths["desktop_dir"], use_cache=False)),
@@ -519,18 +540,6 @@ def scan_disk_and_archives(
             "bin_mb": _bytes_to_mb(_dir_size_bytes(paths["bin_dir"], use_cache=False)),
         }
         slot_rows.append({"slot_id": sid, "name": s["name"], "path": root, "size_mb": _bytes_to_mb(sz), "exists": True, "breakdown": bd})
-
-        # Discover per-slot historical archive folders
-        try:
-            for nm in sorted(os.listdir(root), reverse=True):
-                if "-archive-" in nm:
-                    full = os.path.join(root, nm)
-                    if os.path.isdir(full):
-                        asz = _dir_size_bytes(full, use_cache=False)
-                        total_archive_bytes += asz
-                        archives.append({"label": f"槽位 {sid} · {nm}", "scope": sid, "path": full, "size_mb": _bytes_to_mb(asz)})
-        except OSError:
-            pass
 
     template_rows: list[dict] = []
     total_tpl_bytes = 0

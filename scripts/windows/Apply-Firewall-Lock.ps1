@@ -32,9 +32,15 @@ if (-not $SlotsDir) {
 $slotRoot = Join-Path $SlotsDir $SlotId
 $prefix = "SBClaude_${SlotId}_"
 
-# Stop ONLY this slot's binaries before rotating firewall rules (zero unprotected gap)
+# Stop ONLY this slot's binaries (incl. helper/SSH/MCP exes under $slotRoot) before rotating firewall rules
 foreach ($procName in @("cg-claude-$SlotId", "cg-claude-cli-$SlotId")) {
     Get-Process -Name $procName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+$slotPrefix = ([IO.Path]::GetFullPath($slotRoot)).TrimEnd('\') + '\'
+Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.ExecutablePath -and $_.ExecutablePath.StartsWith($slotPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+} | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
 
 # Remove ONLY this slot's SBClaude rules (never touches any unrelated firewall rules)
@@ -50,11 +56,13 @@ if ($RemoveOnly) {
 # Ensure Windows Defender Firewall profiles are enabled
 Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -ErrorAction SilentlyContinue
 
-# Discover all .exe files under desktop\, desktop-data\, and bin\
+# Discover all .exe files under desktop\, desktop-data\, bin\, env\, and profile\
 $scanDirs = @(
     (Join-Path $slotRoot "desktop"),
     (Join-Path $slotRoot "desktop-data"),
-    (Join-Path $slotRoot "bin")
+    (Join-Path $slotRoot "bin"),
+    (Join-Path $slotRoot "env"),
+    (Join-Path $slotRoot "profile")
 ) | Where-Object { Test-Path -LiteralPath $_ }
 
 $exes = @()
@@ -84,7 +92,7 @@ foreach ($exe in $exes) {
 
     New-NetFirewallRule -DisplayName "${prefix}Block_AllIPv6_${tag}" `
         -Direction Outbound -Action Block -Enabled True -Profile Any `
-        -Program $exe -RemoteAddress '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff' | Out-Null
+        -Program $exe -RemoteAddress '::/0' | Out-Null
 
     New-NetFirewallRule -DisplayName "${prefix}Block_LoopbackUDP_${tag}" `
         -Direction Outbound -Action Block -Enabled True -Profile Any `

@@ -105,80 +105,187 @@ def _read_live_state_watchdog_pid(slot_id: str, slots_dir: str) -> int:
         return 0
 
 
+def _acquire_slot_lock(lock_path: str):
+    """Acquire a non-blocking cross-process OS file lock (Windows msvcrt / POSIX fcntl).
+
+    Returns the open lock file handle on success, or None if another watchdog holds the lock.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(lock_path)), exist_ok=True)
+    fp = open(lock_path, "a+b")
+    try:
+        fp.seek(0, os.SEEK_END)
+        if fp.tell() == 0:
+            fp.write(b" ")
+            fp.flush()
+        fp.seek(0)
+        if platform_util.IS_WINDOWS:
+            import msvcrt
+            msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fp
+    except OSError:
+        try:
+            fp.close()
+        except OSError:
+            pass
+        return None
+
+
+def _release_slot_lock(fp) -> None:
+    if fp is None:
+        return
+    try:
+        if platform_util.IS_WINDOWS:
+            import msvcrt
+            fp.seek(0)
+            msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        fp.close()
+    except OSError:
+        pass
+
+
 def _cmd_matches_slot_flag(cmd: str, slot_id: str) -> bool:
     """Exact token match for `--slot <slot_id>` (prevents `slot-1` matching `slot-10`)."""
     return bool(re.search(rf"--slot\s+\"?{re.escape(slot_id)}\"?(?:\s|$)", str(cmd or "")))
 
 
-def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict[str, list[int]]:
+def _expand_process_tree(roots: list[int], children_map: dict[int, list[int]], skip_pids: set[int]) -> list[int]:
+    """BFS-expand all descendant PIDs from root processes (covers MCP servers, Code shell tools, Chromium NetworkService)."""
+    out: list[int] = []
+    seen: set[int] = set()
+    queue = list(roots)
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen or pid in skip_pids:
+            continue
+        seen.add(pid)
+        out.append(pid)
+        for child in children_map.get(pid, ()):
+            if child not in seen and child not in skip_pids:
+                queue.append(child)
+    return out
+
+
+def _list_slot_pids(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
     paths = config.slot_paths(slot_id, slots_dir)
+    out: dict = {"app": [], "cli": [], "browser": [], "fp_guardian": [], "watchdog": [], "pid_names": {}}
+    proc_rows: list[tuple[int, int, str, str]] = []
+
     if platform_util.IS_WINDOWS:
-        exe_name = paths["exe_name"]
-        cli_name = paths["cli_exe_name"]
-        bdir_pat = paths["browser_data_dir"].replace("'", "''")
-        slot_re = f"--slot\\s+\"?{re.escape(slot_id)}\"?(\\s|$)".replace("'", "''")
         ps = (
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$OutputEncoding = [System.Text.Encoding]::UTF8; "
-            f"$app = @(Get-CimInstance Win32_Process -Filter \"Name='{exe_name}'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId); "
-            f"$cli = @(Get-CimInstance Win32_Process -Filter \"Name='{cli_name}'\" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId); "
-            f"$br = @(Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe' OR Name='brave.exe'\" -ErrorAction SilentlyContinue | "
-            f"Where-Object {{ $_.CommandLine -and $_.CommandLine.IndexOf('{bdir_pat}', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }} | Select-Object -ExpandProperty ProcessId); "
-            f"$fp = @(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe' OR Name='SBClaude.exe'\" -ErrorAction SilentlyContinue | "
-            f"Where-Object {{ ($_.CommandLine -like '*slot_browser_fp.py*' -or $_.CommandLine -like '*--internal-slot_browser_fp*') -and $_.CommandLine -match '{slot_re}' }} | Select-Object -ExpandProperty ProcessId); "
-            f"$wd = @(Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe' OR Name='SBClaude.exe'\" -ErrorAction SilentlyContinue | "
-            f"Where-Object {{ ($_.CommandLine -like '*slot_watchdog.py*' -or $_.CommandLine -like '*--internal-slot_watchdog*') -and $_.CommandLine -match '{slot_re}' -and $_.CommandLine -notlike '*--launch-cli*' }} | Select-Object -ExpandProperty ProcessId); "
-            f"Write-Output ('APP|' + ($app -join ',')); "
-            f"Write-Output ('CLI|' + ($cli -join ',')); "
-            f"Write-Output ('BR|' + ($br -join ',')); "
-            f"Write-Output ('FP|' + ($fp -join ',')); "
-            f"Write-Output ('WD|' + ($wd -join ','))"
+            "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object { "
+            "$n = [string]$_.Name -replace '[\\r\\n\\t]', ' '; "
+            "$c = [string]$_.CommandLine -replace '[\\r\\n\\t]', ' '; "
+            "Write-Output ($_.ProcessId.ToString() + \"`t\" + $_.ParentProcessId.ToString() + \"`t\" + $n + \"`t\" + $c) }"
         )
         try:
-            res = platform_util.run_quiet(["powershell.exe", "-NoProfile", "-Command", ps], timeout=6)
+            res = platform_util.run_quiet(["powershell.exe", "-NoProfile", "-Command", ps], timeout=8)
+            for ln in res.stdout.splitlines():
+                parts = ln.split("\t", 3)
+                if len(parts) < 4 or not parts[0].isdigit() or not parts[1].isdigit():
+                    continue
+                proc_rows.append((int(parts[0]), int(parts[1]), parts[2].strip(), parts[3]))
         except Exception:
-            return {"app": [], "cli": [], "browser": [], "fp_guardian": [], "watchdog": []}
-        out = {"app": [], "cli": [], "browser": [], "fp_guardian": [], "watchdog": []}
-        for ln in res.stdout.splitlines():
-            if ln.startswith("APP|"):
-                out["app"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
-            elif ln.startswith("CLI|"):
-                out["cli"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
-            elif ln.startswith("BR|"):
-                out["browser"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
-            elif ln.startswith("FP|"):
-                out["fp_guardian"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
-            elif ln.startswith("WD|"):
-                out["watchdog"] = [int(x) for x in ln.split("|", 1)[1].split(",") if x.strip().isdigit()]
-        state_wpid = _read_live_state_watchdog_pid(slot_id, slots_dir)
-        if state_wpid and state_wpid not in out["watchdog"]:
-            out["watchdog"].append(state_wpid)
-        return out
+            return out
+    else:
+        try:
+            res = platform_util.run_quiet(["ps", "-axo", "pid=,ppid=,command="], timeout=5)
+            for ln in res.stdout.splitlines():
+                parts = ln.strip().split(None, 2)
+                if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+                    continue
+                cmd = parts[2]
+                pname = os.path.basename(cmd.split(None, 1)[0])
+                proc_rows.append((int(parts[0]), int(parts[1]), pname, cmd))
+        except Exception:
+            return out
 
-    # macOS / POSIX
-    out = {"app": [], "cli": [], "browser": [], "fp_guardian": [], "watchdog": []}
-    try:
-        res = platform_util.run_quiet(["ps", "-axo", "pid=,command="], timeout=5)
-        for ln in res.stdout.splitlines():
-            parts = ln.strip().split(None, 1)
-            if len(parts) < 2 or not parts[0].isdigit():
-                continue
-            pid, cmd = int(parts[0]), parts[1]
+    children_map: dict[int, list[int]] = {}
+    pid_names: dict[int, str] = {}
+    for pid, ppid, pname, _cmd in proc_rows:
+        children_map.setdefault(ppid, []).append(pid)
+        pid_names[pid] = pname
+
+    app_roots: list[int] = []
+    cli_roots: list[int] = []
+    browser_roots: list[int] = []
+    fp_roots: list[int] = []
+    wd_roots: list[int] = []
+    infra_pids: set[int] = set()
+
+    exe_name_l = paths["exe_name"].lower()
+    cli_name_l = paths["cli_exe_name"].lower()
+    desk_dir_l = paths["desktop_dir"].lower()
+    udata_dir_l = paths["user_data_dir"].lower()
+    bdir_l = paths["browser_data_dir"].lower()
+    cli_path_l = paths["cli_exe_path"].lower()
+    mihomo_name_l = slot_mihomo.MIHOMO_BIN_NAME.lower()
+
+    for pid, _ppid, pname, cmd in proc_rows:
+        pname_l = pname.lower()
+        cmd_l = cmd.lower()
+        if pname_l == mihomo_name_l or "cg-mihomo" in pname_l:
+            infra_pids.add(pid)
+            continue
+        is_fp = ("slot_browser_fp.py" in cmd_l or "--internal-slot_browser_fp" in cmd_l) and _cmd_matches_slot_flag(cmd, slot_id)
+        if is_fp:
+            fp_roots.append(pid)
+            infra_pids.add(pid)
+            continue
+        is_wd = (
+            ("slot_watchdog.py" in cmd_l or "--internal-slot_watchdog" in cmd_l)
+            and _cmd_matches_slot_flag(cmd, slot_id)
+            and "--launch-cli" not in cmd_l
+        )
+        if is_wd:
+            wd_roots.append(pid)
+            infra_pids.add(pid)
+            continue
+        if "panel_server.py" in cmd_l or "--internal-panel_server" in cmd_l:
+            infra_pids.add(pid)
+            continue
+
+        if platform_util.IS_WINDOWS:
+            if pname_l == exe_name_l or (desk_dir_l in cmd_l and pname_l not in ("powershell.exe", "pwsh.exe", "cmd.exe", "explorer.exe")):
+                app_roots.append(pid)
+            elif pname_l == cli_name_l or (cli_path_l in cmd_l and pname_l not in ("powershell.exe", "pwsh.exe", "cmd.exe")):
+                cli_roots.append(pid)
+            elif pname_l in ("chrome.exe", "msedge.exe", "brave.exe") and bdir_l in cmd_l:
+                browser_roots.append(pid)
+        else:
             if paths["desktop_dir"] in cmd or (paths["user_data_dir"] in cmd and "Claude" in cmd):
-                out["app"].append(pid)
+                app_roots.append(pid)
             elif paths["cli_exe_path"] in cmd:
-                out["cli"].append(pid)
+                cli_roots.append(pid)
             elif paths["browser_data_dir"] in cmd:
-                out["browser"].append(pid)
-            elif ("slot_browser_fp.py" in cmd or "--internal-slot_browser_fp" in cmd) and _cmd_matches_slot_flag(cmd, slot_id):
-                out["fp_guardian"].append(pid)
-            elif ("slot_watchdog.py" in cmd or "--internal-slot_watchdog" in cmd) and _cmd_matches_slot_flag(cmd, slot_id) and "--launch-cli" not in cmd:
-                out["watchdog"].append(pid)
-    except Exception:
-        pass
+                browser_roots.append(pid)
+
     state_wpid = _read_live_state_watchdog_pid(slot_id, slots_dir)
-    if state_wpid and state_wpid not in out["watchdog"]:
-        out["watchdog"].append(state_wpid)
+    if state_wpid:
+        infra_pids.add(state_wpid)
+        if state_wpid not in wd_roots:
+            wd_roots.append(state_wpid)
+
+    cli_tree = _expand_process_tree(cli_roots, children_map, infra_pids)
+    browser_tree = _expand_process_tree(browser_roots, children_map, infra_pids | set(cli_tree))
+    app_tree = _expand_process_tree(app_roots, children_map, infra_pids | set(cli_tree) | set(browser_tree))
+
+    out["app"] = app_tree
+    out["cli"] = cli_tree
+    out["browser"] = browser_tree
+    out["fp_guardian"] = fp_roots
+    out["watchdog"] = wd_roots
+    out["pid_names"] = {p: pid_names.get(p, "") for p in (app_tree + cli_tree + browser_tree + fp_roots + wd_roots)}
     return out
 
 
@@ -194,6 +301,7 @@ def is_slot_running(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
         "cli_pids": pids["cli"],
         "browser_pids": pids["browser"],
         "watchdog_pids": pids["watchdog"],
+        "pid_names": pids.get("pid_names", {}),
     }
 
 
@@ -320,6 +428,10 @@ def stop_slot_processes(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict
 def build_slot_process_env(slot: dict, slots_dir: str = config.SLOTS_DIR) -> dict[str, str]:
     paths = slot_guard.ensure_slot_sandbox_env_files(slot["id"], slots_dir)
     env = os.environ.copy()
+    poison_upper = {k.upper() for k in slot_guard.POISONING_HOST_ENV_KEYS}
+    for existing_k in list(env.keys()):
+        if (existing_k.upper() in poison_upper) if platform_util.IS_WINDOWS else (existing_k in slot_guard.POISONING_HOST_ENV_KEYS):
+            env.pop(existing_k, None)
     env.update(slot_guard.required_slot_env(slot, slots_dir=slots_dir))
     # Prepend slots/<id>/bin to PATH so typing `claude` inside a protected terminal ALWAYS resolves to this slot's locked shim
     env["PATH"] = paths["bin_dir"] + os.pathsep + env.get("PATH", "")
@@ -343,9 +455,12 @@ def build_desktop_args(slot: dict, slots_dir: str = config.SLOTS_DIR, extra_args
         f"--user-data-dir={paths['user_data_dir']}",
         f"--proxy-server=http://127.0.0.1:{port}",
         "--proxy-bypass-list=127.0.0.1;localhost",
+        "--host-resolver-rules=MAP localhost 127.0.0.1 , MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         "--enforce-webrtc-ip-permission-check",
         "--disable-quic",
+        "--disable-features=AsyncDns,DnsOverHttps,MediaRouter,DialMediaRouteProvider,WebRtcHideLocalIpsWithMdns",
+        "--disable-background-networking",
         f"--lang={lang}",
         f"--accept-lang={lang},en",
     ]
@@ -362,12 +477,14 @@ def deliver_claude_uri(slot: dict, uri: str, slots_dir: str = config.SLOTS_DIR) 
         raise RuntimeError("请先启动该槽位桌面端，再投递登录链接")
     paths = config.slot_paths(slot["id"], slots_dir)
     orig_reg = read_claude_uri_reg()
+    env = build_slot_process_env(slot, slots_dir=slots_dir)
     if platform_util.IS_MACOS:
+        if not is_slot_running(slot["id"], slots_dir)["running"]:
+            raise RuntimeError("该槽位桌面端已退出，拒绝冷启动裸连投递")
         app_bundle = os.path.join(paths["desktop_dir"], "Claude.app")
-        subprocess.Popen(["open", "-a", app_bundle, clean_uri], cwd=paths["desktop_dir"])
+        subprocess.Popen(["open", "-g", "-a", app_bundle, clean_uri], cwd=paths["desktop_dir"], env=env)
     else:
         args = build_desktop_args(slot, slots_dir=slots_dir, extra_args=[clean_uri])
-        env = build_slot_process_env(slot, slots_dir=slots_dir)
         subprocess.Popen(args, cwd=paths["desktop_dir"], env=env)
     time.sleep(0.8)
     _restore_claude_uri_if_needed(orig_reg, paths["root"], slot["id"], slots_dir)
@@ -527,7 +644,7 @@ def build_isolated_browser_args(
         f"--user-data-dir={paths['browser_data_dir']}",
         f"--proxy-server=http://127.0.0.1:{port}",
         "--proxy-bypass-list=127.0.0.1;localhost",
-        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+        "--host-resolver-rules=MAP localhost 127.0.0.1 , MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         "--enforce-webrtc-ip-permission-check",
         "--disable-quic",
@@ -572,9 +689,10 @@ def launch_slot_isolated_browser(
     if lk["locked"]:
         raise RuntimeError(f"槽位已拉闸锁定：{lk['reason']}，请先复检解锁")
 
-    if not slot_guard.is_local_port_open(port, timeout=0.5):
-        if slot.get("mode") == "external":
-            raise RuntimeError(f"外部代理端口 127.0.0.1:{port} 未监听")
+    port_open = slot_guard.is_local_port_open(port, timeout=0.5)
+    if not port_open and slot.get("mode") == "external":
+        raise RuntimeError(f"外部代理端口 127.0.0.1:{port} 未监听")
+    if (not port_open) or (not is_slot_running(sid, slots_dir)["watchdog_alive"]):
         kwargs: dict = {"cwd": config.REPO_ROOT}
         if platform_util.IS_WINDOWS:
             kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -780,10 +898,10 @@ def swap_unlogged_slot_ip_and_retry(
     existing = store.get(sid)
     if not existing:
         raise ValueError(f"未找到槽位: {sid}")
-    if slot_guard.detect_slot_logged_in(sid, slots_dir).get("logged_in"):
-        raise RuntimeError("该槽位已存在登录态，为防止串号禁止换绑 IP；请新建独立槽位")
-
     stop_slot_processes(sid, slots_dir)
+    if slot_guard.detect_slot_logged_in(sid, slots_dir, fail_closed_on_lock=True).get("logged_in"):
+        raise RuntimeError("该槽位已存在登录态（或登录态文件被占用），为防止串号禁止换绑 IP；请新建独立槽位")
+
     old_ip = existing["expected_exit_ip"]
     updated = store.replace_slot_route(
         sid,
@@ -837,20 +955,23 @@ def launch_slot_cli_terminal(slot: dict, cwd: str, *, slots_json: str = config.S
     if lk["locked"]:
         raise RuntimeError(f"槽位已拉闸锁定：{lk['reason']}")
 
-    if not slot_guard.is_local_port_open(port, timeout=0.5):
-        if slot.get("mode") == "external":
-            raise RuntimeError(f"外部代理端口 127.0.0.1:{port} 未监听")
+    port_open = slot_guard.is_local_port_open(port, timeout=0.5)
+    if not port_open and slot.get("mode") == "external":
+        raise RuntimeError(f"外部代理端口 127.0.0.1:{port} 未监听")
+    if (not port_open) or (not is_slot_running(sid, slots_dir)["watchdog_alive"]):
         kwargs = {}
         if platform_util.IS_WINDOWS:
             kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        subprocess.Popen(
+        wd_proc = subprocess.Popen(
             platform_util.build_internal_cmd("slot_watchdog", ["--slot", sid, "--guard-only", "--slots-json", slots_json, "--slots-dir", slots_dir]),
             cwd=config.REPO_ROOT,
             **kwargs,
         )
-        deadline = time.monotonic() + 12.0
+        deadline = time.monotonic() + 14.0
         while time.monotonic() < deadline:
-            if slot_guard.is_local_port_open(port, timeout=0.4):
+            if wd_proc.poll() is not None:
+                raise RuntimeError("CLI 守护看门狗启动失败或门禁未通过，请查看槽位日志")
+            if slot_guard.is_local_port_open(port, timeout=0.4) and _read_live_state_watchdog_pid(sid, slots_dir) > 0:
                 break
             time.sleep(0.25)
         if not slot_guard.is_local_port_open(port, timeout=0.5):
@@ -874,7 +995,7 @@ def launch_slot_cli_terminal(slot: dict, cwd: str, *, slots_json: str = config.S
                 f"echo [SBClaude] Slot={sid} Proxy=127.0.0.1:{port} ExitIP={slot['expected_exit_ip']}\r\n"
                 f'"{paths["cli_exe_path"]}"\r\n'
             )
-        subprocess.Popen(["cmd.exe", "/k", helper_cmd], cwd=work_dir, env=env, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10))
+        subprocess.Popen(f'cmd.exe /k ""{helper_cmd}""', cwd=work_dir, env=env, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10))
     else:
         # macOS Terminal.app launch with safely quoted isolated env script (prepend slot bin to PATH)
         helper = os.path.join(paths["temp_dir"], "open-cli.command")
@@ -900,8 +1021,23 @@ def _is_pid_alive(pid: int) -> bool:
         return False
     if platform_util.IS_WINDOWS:
         try:
-            r = platform_util.run_quiet(["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"], timeout=4)
-            return str(int(pid)) in (r.stdout or "")
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+            k32.GetExitCodeProcess.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            handle = k32.OpenProcess(0x1000, 0, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => live elevated process
+            try:
+                code = ctypes.c_uint32(0)
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return False
+            finally:
+                k32.CloseHandle(handle)
         except Exception:
             return False
     try:
@@ -983,255 +1119,291 @@ def run_slot_watchdog(
     mode = str(slot.get("mode") or "mihomo").lower()
     paths = config.slot_paths(sid, slots_dir)
 
-    rt_now = is_slot_running(sid, slots_dir)
-    if not guard_only and rt_now["running"]:
-        if uri_arg and uri_arg.lower().startswith("claude://"):
-            deliver_claude_uri(slot, uri_arg, slots_dir)
-        else:
-            focus_slot_window(sid, slots_dir)
-        return 0
-    if guard_only and rt_now["watchdog_alive"] and slot_guard.is_local_port_open(port, timeout=0.4):
-        return 0
-
-    proxy_srv: SlotProxyServer | None = None
-    proxy_thread: threading.Thread | None = None
-    mihomo_runner: slot_mihomo.ManagedMihomoProcess | None = None
-    immediate_ip_check = threading.Event()
-    reused_guard_proxy = False
-    existing_wd_state = _read_watchdog_state_dict(paths)
-
-    other_wd_pids = [p for p in _list_slot_pids(sid, slots_dir).get("watchdog", []) if p != os.getpid()]
-    port_open_now = slot_guard.is_local_port_open(port, timeout=0.4)
-    wd_action = _classify_existing_watchdog(other_wd_pids, existing_wd_state, guard_only=guard_only, port_open=port_open_now)
-    if wd_action == "duplicate":
-        slot_guard.append_slot_log(sid, "[Watchdog] 检测到同槽位守护进程已在启动/运行中，忽略重复拉起", "INFO", slots_dir)
-        if not guard_only and rt_now["running"]:
+    lock_path = os.path.join(paths["root"], "guard.lock" if guard_only else "desktop.lock")
+    lock_fp = _acquire_slot_lock(lock_path)
+    if lock_fp is None:
+        slot_guard.append_slot_log(sid, "[Watchdog] 检测到同槽位跨进程互斥锁被占用，忽略重复拉起（不触碰在运代理）", "INFO", slots_dir)
+        if not guard_only and is_slot_running(sid, slots_dir)["running"]:
             if uri_arg and uri_arg.lower().startswith("claude://"):
                 deliver_claude_uri(slot, uri_arg, slots_dir)
             else:
                 focus_slot_window(sid, slots_dir)
         return 0
 
-    if mode in ("mihomo", "bridge") and port_open_now:
-        if wd_action == "reuse_guard":
-            # Seamless handoff: slot's own guard-only watchdog (from Fingerprint Browser / CLI) already owns this port!
-            reused_guard_proxy = True
-            slot_guard.append_slot_log(sid, f"[Watchdog] 检测到同槽位浏览器/CLI 守护代理在线，无缝复用 127.0.0.1:{port}", "OK", slots_dir)
-        else:
-            _cleanup_stale_orphan_mihomo(sid, slots_dir)
-            if slot_guard.is_local_port_open(port, timeout=0.4):
-                slot_guard.append_slot_log(sid, f"[Watchdog] 端口 127.0.0.1:{port} 已被占用，拒绝启动", "ERROR", slots_dir)
-                return 2
-
-    if (not reused_guard_proxy) and mode == "mihomo":
-        mihomo_runner = slot_mihomo.ManagedMihomoProcess(
-            port,
-            store.decrypt_upstream(slot),
-            paths["mihomo_dir"],
-            enable_local_telemetry=True,
-        )
-        mihomo_runner.start(wait_timeout=8.0)
-        slot_guard.append_slot_log(sid, f"[Watchdog] 独立轻量 Mihomo 已上线 127.0.0.1:{port}", "OK", slots_dir)
-    elif (not reused_guard_proxy) and mode == "bridge":
-        proxy_srv = SlotProxyServer(
-            port,
-            store.decrypt_upstream(slot),
-            on_upstream_error=lambda _m: immediate_ip_check.set(),
-            route_hits_path=paths["route_hits_path"],
-        )
-        proxy_thread = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.4}, daemon=True)
-        proxy_thread.start()
-        slot_guard.append_slot_log(sid, f"[Watchdog] 内置本地转发器已上线 127.0.0.1:{port}", "OK", slots_dir)
-
     try:
-        prefs_path = os.path.join(os.path.dirname(os.path.abspath(slots_json)), "app_prefs.json")
-        strict_on = bool(config.load_prefs(prefs_path).get("strict_mode"))
-        gate = slot_guard.run_six_dim_gate(
-            slot,
-            all_slots,
-            slots_dir=slots_dir,
-            require_firewall=(not browser_guard),
-            require_desktop=(not browser_guard),
-            strict_mode=strict_on,
-        )
-        if not gate["ok"]:
-            failed = [f"{d['title']}:{d['summary']}" for d in gate["dims"] if not d["ok"]]
-            slot_guard.append_slot_log(sid, f"[Gate] 门禁拦截 -> {' | '.join(failed)}", "ERROR", slots_dir)
-            return 3
+        rt_now = is_slot_running(sid, slots_dir)
+        if not guard_only and rt_now["running"]:
+            if uri_arg and uri_arg.lower().startswith("claude://"):
+                deliver_claude_uri(slot, uri_arg, slots_dir)
+            else:
+                focus_slot_window(sid, slots_dir)
+            return 0
+        if guard_only and rt_now["watchdog_alive"] and slot_guard.is_local_port_open(port, timeout=0.4):
+            return 0
 
-        slot_guard.ensure_claude_code_blocker_file(paths["user_data_dir"])
-        orig_uri_reg = read_claude_uri_reg()
+        proxy_srv: SlotProxyServer | None = None
+        proxy_thread: threading.Thread | None = None
+        mihomo_runner: slot_mihomo.ManagedMihomoProcess | None = None
+        immediate_ip_check = threading.Event()
+        reused_guard_proxy = False
+        emergency_triggered = False
+        existing_wd_state = _read_watchdog_state_dict(paths)
 
-        def _write_wd_state(desktop_pid: int | None) -> None:
-            tmp_st = f"{paths['watchdog_state_path']}.tmp.{os.getpid()}"
-            mh_pid = mihomo_runner.proc.pid if (mihomo_runner and mihomo_runner.proc) else existing_wd_state.get("mihomo_pid")
-            mh_cport = mihomo_runner.ctrl_port if mihomo_runner else int(existing_wd_state.get("mihomo_ctrl_port") or 0)
-            mh_csec = mihomo_runner.ctrl_secret if mihomo_runner else str(existing_wd_state.get("mihomo_ctrl_secret") or "")
-            with open(tmp_st, "w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "slot_id": sid,
-                        "watchdog_pid": os.getpid(),
-                        "desktop_pid": desktop_pid,
-                        "mihomo_pid": mh_pid,
-                        "mihomo_ctrl_port": mh_cport,
-                        "mihomo_ctrl_secret": mh_csec,
-                        "local_port": port,
-                        "mode": mode,
-                        "guard_only": guard_only,
-                        "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    },
-                    f,
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            os.replace(tmp_st, paths["watchdog_state_path"])
+        other_wd_pids = [p for p in _list_slot_pids(sid, slots_dir).get("watchdog", []) if p != os.getpid()]
+        port_open_now = slot_guard.is_local_port_open(port, timeout=0.4)
+        wd_action = _classify_existing_watchdog(other_wd_pids, existing_wd_state, guard_only=guard_only, port_open=port_open_now)
+        if wd_action == "duplicate":
+            slot_guard.append_slot_log(sid, "[Watchdog] 检测到同槽位守护进程已在启动/运行中，忽略重复拉起", "INFO", slots_dir)
+            if not guard_only and rt_now["running"]:
+                if uri_arg and uri_arg.lower().startswith("claude://"):
+                    deliver_claude_uri(slot, uri_arg, slots_dir)
+                else:
+                    focus_slot_window(sid, slots_dir)
+            return 0
 
-        # Write watchdog_state.json BEFORE launching Desktop so RogueHunter never kills a launching slot
-        _write_wd_state(None)
-        proc = None
-        err_fp = None
-        if not guard_only:
-            extra = [uri_arg] if (uri_arg and uri_arg.lower().startswith("claude://")) else None
-            args = build_desktop_args(slot, slots_dir=slots_dir, extra_args=extra)
-            env = build_slot_process_env(slot, slots_dir=slots_dir)
-            err_fp = open(paths["stderr_log_path"], "wb")
-            proc = subprocess.Popen(args, cwd=paths["desktop_dir"], env=env, stderr=err_fp)
-            _write_wd_state(proc.pid)
-        slot_guard.append_slot_log(sid, f"[Watchdog] 受保护启动完成 (port={port}, exit={slot['expected_exit_ip']})", "OK", slots_dir)
+        if mode in ("mihomo", "bridge") and port_open_now:
+            if wd_action == "reuse_guard":
+                # Seamless handoff: slot's own guard-only watchdog (from Fingerprint Browser / CLI) already owns this port!
+                reused_guard_proxy = True
+                slot_guard.append_slot_log(sid, f"[Watchdog] 检测到同槽位浏览器/CLI 守护代理在线，无缝复用 127.0.0.1:{port}", "OK", slots_dir)
+            else:
+                _cleanup_stale_orphan_mihomo(sid, slots_dir)
+                if slot_guard.is_local_port_open(port, timeout=0.4):
+                    slot_guard.append_slot_log(sid, f"[Watchdog] 端口 127.0.0.1:{port} 已被占用，拒绝启动", "ERROR", slots_dir)
+                    return 2
 
-        shutdown_flag = threading.Event()
+        if (not reused_guard_proxy) and mode == "mihomo":
+            mihomo_runner = slot_mihomo.ManagedMihomoProcess(
+                port,
+                store.decrypt_upstream(slot),
+                paths["mihomo_dir"],
+                enable_local_telemetry=True,
+            )
+            mihomo_runner.start(wait_timeout=8.0)
+            slot_guard.append_slot_log(sid, f"[Watchdog] 独立轻量 Mihomo 已上线 127.0.0.1:{port}", "OK", slots_dir)
+        elif (not reused_guard_proxy) and mode == "bridge":
+            proxy_srv = SlotProxyServer(
+                port,
+                store.decrypt_upstream(slot),
+                on_upstream_error=lambda _m: immediate_ip_check.set(),
+                route_hits_path=paths["route_hits_path"],
+            )
+            proxy_thread = threading.Thread(target=proxy_srv.serve_forever, kwargs={"poll_interval": 0.4}, daemon=True)
+            proxy_thread.start()
+            slot_guard.append_slot_log(sid, f"[Watchdog] 内置本地转发器已上线 127.0.0.1:{port}", "OK", slots_dir)
 
-        def _emergency(reason: str, lock: bool = True) -> None:
-            if shutdown_flag.is_set():
-                return
-            shutdown_flag.set()
-            if proc is not None:
-                platform_util.kill_pid_tree(proc.pid)
-            for cpid in _list_slot_pids(sid, slots_dir)["cli"] + _list_slot_pids(sid, slots_dir)["browser"]:
-                platform_util.kill_pid_tree(cpid)
-            if proxy_srv is not None:
-                proxy_srv.shutdown_and_sever()
-            if mihomo_runner is not None:
-                mihomo_runner.stop()
-            elif reused_guard_proxy:
-                # Emergency Fail-Closed must also sever the reused guard-only watchdog & Mihomo immediately!
-                for wpid in _list_slot_pids(sid, slots_dir).get("watchdog", []):
-                    if wpid != os.getpid():
-                        platform_util.kill_pid_tree(wpid)
-                empid = existing_wd_state.get("mihomo_pid")
-                if isinstance(empid, int) and empid > 0:
-                    platform_util.kill_pid_tree(empid)
-                _wipe_slot_mihomo_runtime_config(paths)
-            if lock:
-                slot_guard.set_lock_state(sid, True, reason, slots_dir=slots_dir)
-            slot_guard.append_slot_log(sid, f"[Emergency] {reason} -> 已强杀并切断代理", "ERROR", slots_dir)
-
-        _start_power_watcher(
-            lambda: _emergency("系统即将休眠/合盖，已安全关闭本槽位", lock=False),
-            lambda: _emergency("休眠唤醒后安全清理残留连接", lock=False),
-        )
-
-        port_fail = ip_fail = idle_ticks = tick = 0
-        last_route_ip = platform_util.get_local_route_ip()
         try:
-            while not shutdown_flag.is_set():
-                tick += 1
+            prefs_path = os.path.join(os.path.dirname(os.path.abspath(slots_json)), "app_prefs.json")
+            prefs_now = config.load_prefs(prefs_path)
+            strict_on = bool(prefs_now.get("strict_mode"))
+            disable_cowork = slot_guard.is_disable_cowork_enabled(prefs_path)
+            gate = slot_guard.run_six_dim_gate(
+                slot,
+                all_slots,
+                slots_dir=slots_dir,
+                require_firewall=(not browser_guard),
+                require_desktop=(not browser_guard),
+                strict_mode=strict_on,
+                disable_cowork=disable_cowork,
+            )
+            if not gate["ok"]:
+                failed = [f"{d['title']}:{d['summary']}" for d in gate["dims"] if not d["ok"]]
+                slot_guard.append_slot_log(sid, f"[Gate] 门禁拦截 -> {' | '.join(failed)}", "ERROR", slots_dir)
+                return 3
 
-                cur_route = platform_util.get_local_route_ip()
-                if last_route_ip and cur_route and cur_route != last_route_ip:
-                    _emergency(f"检测到网络/网卡切换 ({last_route_ip} -> {cur_route})，已安全关闭防泄流", lock=False)
-                    break
-                if cur_route:
-                    last_route_ip = cur_route
+            slot_guard.ensure_claude_code_blocker_file(paths["user_data_dir"], disable_cowork=disable_cowork)
+            slot_guard.heal_slot_desktop_config(slot, slots_dir=slots_dir, disable_cowork=disable_cowork)
+            orig_uri_reg = read_claude_uri_reg()
 
-                if proc is not None and proc.poll() is not None:
-                    st_after = _list_slot_pids(sid, slots_dir)
-                    if not st_after["cli"] and not st_after["browser"]:
-                        slot_guard.append_slot_log(sid, f"[Watchdog] 桌面端已退出 (Exit={proc.returncode})", "INFO", slots_dir)
+            def _write_wd_state(desktop_pid: int | None) -> None:
+                tmp_st = f"{paths['watchdog_state_path']}.tmp.{os.getpid()}"
+                mh_pid = mihomo_runner.proc.pid if (mihomo_runner and mihomo_runner.proc) else existing_wd_state.get("mihomo_pid")
+                mh_cport = mihomo_runner.ctrl_port if mihomo_runner else int(existing_wd_state.get("mihomo_ctrl_port") or 0)
+                mh_csec = mihomo_runner.ctrl_secret if mihomo_runner else str(existing_wd_state.get("mihomo_ctrl_secret") or "")
+                with open(tmp_st, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "slot_id": sid,
+                            "watchdog_pid": os.getpid(),
+                            "desktop_pid": desktop_pid,
+                            "mihomo_pid": mh_pid,
+                            "mihomo_ctrl_port": mh_cport,
+                            "mihomo_ctrl_secret": mh_csec,
+                            "local_port": port,
+                            "mode": mode,
+                            "guard_only": guard_only,
+                            "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        },
+                        f,
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                if not platform_util.IS_WINDOWS:
+                    try:
+                        os.chmod(tmp_st, 0o600)
+                    except OSError:
+                        pass
+                os.replace(tmp_st, paths["watchdog_state_path"])
+
+            # Write watchdog_state.json BEFORE launching Desktop so RogueHunter never kills a launching slot
+            _write_wd_state(None)
+            proc = None
+            err_fp = None
+            if not guard_only:
+                extra = [uri_arg] if (uri_arg and uri_arg.lower().startswith("claude://")) else None
+                args = build_desktop_args(slot, slots_dir=slots_dir, extra_args=extra)
+                env = build_slot_process_env(slot, slots_dir=slots_dir)
+                err_fp = open(paths["stderr_log_path"], "wb")
+                proc = subprocess.Popen(args, cwd=paths["desktop_dir"], env=env, stderr=err_fp)
+                _write_wd_state(proc.pid)
+            slot_guard.append_slot_log(sid, f"[Watchdog] 受保护启动完成 (port={port}, exit={slot['expected_exit_ip']})", "OK", slots_dir)
+
+            shutdown_flag = threading.Event()
+
+            def _emergency(reason: str, lock: bool = True) -> None:
+                nonlocal emergency_triggered
+                if shutdown_flag.is_set():
+                    return
+                shutdown_flag.set()
+                emergency_triggered = True
+                if proc is not None:
+                    platform_util.kill_pid_tree(proc.pid)
+                live_now = _list_slot_pids(sid, slots_dir)
+                for cpid in live_now["app"] + live_now["cli"] + live_now["browser"] + live_now["fp_guardian"]:
+                    if cpid != os.getpid():
+                        platform_util.kill_pid_tree(cpid)
+                if proxy_srv is not None:
+                    proxy_srv.shutdown_and_sever()
+                if mihomo_runner is not None:
+                    mihomo_runner.stop()
+                elif reused_guard_proxy:
+                    # Emergency Fail-Closed must also sever the reused guard-only watchdog & Mihomo immediately!
+                    for wpid in live_now.get("watchdog", []):
+                        if wpid != os.getpid():
+                            platform_util.kill_pid_tree(wpid)
+                    empid = existing_wd_state.get("mihomo_pid")
+                    if isinstance(empid, int) and empid > 0:
+                        platform_util.kill_pid_tree(empid)
+                    _wipe_slot_mihomo_runtime_config(paths)
+                if lock:
+                    slot_guard.set_lock_state(sid, True, reason, slots_dir=slots_dir)
+                slot_guard.append_slot_log(sid, f"[Emergency] {reason} -> 已强杀并切断代理", "ERROR", slots_dir)
+
+            _start_power_watcher(
+                lambda: _emergency("系统即将休眠/合盖，已安全关闭本槽位", lock=False),
+                lambda: _emergency("休眠唤醒后安全清理残留连接", lock=False),
+            )
+
+            port_fail = ip_fail = idle_ticks = tick = 0
+            last_route_ip = platform_util.get_local_route_ip()
+            try:
+                while not shutdown_flag.is_set():
+                    tick += 1
+
+                    cur_route = platform_util.get_local_route_ip()
+                    if last_route_ip and cur_route and cur_route != last_route_ip:
+                        _emergency(f"检测到网络/网卡切换 ({last_route_ip} -> {cur_route})，已安全关闭防泄流", lock=False)
                         break
-                    proc = None
-                    guard_only = True
+                    if cur_route:
+                        last_route_ip = cur_route
 
-                if guard_only and tick > 10:
-                    st_chk = _list_slot_pids(sid, slots_dir)
-                    if not st_chk["app"] and not st_chk["cli"] and not st_chk["browser"]:
-                        idle_ticks += 1
-                        if idle_ticks >= 10:
+                    if proc is not None and proc.poll() is not None:
+                        st_after = _list_slot_pids(sid, slots_dir)
+                        if not st_after["app"] and not st_after["cli"] and not st_after["browser"]:
+                            slot_guard.append_slot_log(sid, f"[Watchdog] 桌面端已退出 (Exit={proc.returncode})", "INFO", slots_dir)
                             break
-                    else:
-                        idle_ticks = 0
+                        proc = None
+                        guard_only = True
+                        _write_wd_state(None)
 
-                if mihomo_runner is not None and (mihomo_runner.proc is None or mihomo_runner.proc.poll() is not None):
-                    _emergency("本槽位独立 Mihomo 内核意外退出")
-                    break
+                    if guard_only and tick > 10:
+                        st_chk = _list_slot_pids(sid, slots_dir)
+                        if not st_chk["app"] and not st_chk["cli"] and not st_chk["browser"]:
+                            idle_ticks += 1
+                            if idle_ticks >= 10:
+                                break
+                        else:
+                            idle_ticks = 0
 
-                if tick in (1, 2, 4) or tick % 20 == 0:
-                    _restore_claude_uri_if_needed(orig_uri_reg, paths["root"], sid, slots_dir)
+                    if mihomo_runner is not None and (mihomo_runner.proc is None or mihomo_runner.proc.poll() is not None):
+                        _emergency("本槽位独立 Mihomo 内核意外退出")
+                        break
 
-                # Cross-platform real-time active socket leak guard:
-                # - macOS: audits Desktop + CLI + Fingerprint Browser every ~15s
-                # - Windows: Desktop/CLI have kernel firewall dead-lock; actively audits Fingerprint Browser sockets too!
-                if tick % 10 == 0:
-                    check_needed = platform_util.IS_MACOS or bool(_list_slot_pids(sid, slots_dir).get("browser"))
-                    if check_needed:
+                    if tick in (1, 2, 4) or tick % 20 == 0:
+                        _restore_claude_uri_if_needed(orig_uri_reg, paths["root"], sid, slots_dir)
+
+                    # Cross-platform 4.5s real-time full-process-tree active socket leak guard
+                    # Covers Desktop + MCP servers + Code shell tools + CLI + Fingerprint Browser on BOTH Windows & macOS
+                    if tick % 3 == 0:
                         import slot_audit
                         live = slot_audit.query_slot_live_connections(sid, port, slots_dir)
                         if live.get("running") and (live.get("unsafe_count", 0) > 0 or live.get("udp_count", 0) > 0):
-                            bad = [f"{c.get('role')}:{c.get('remote')}" for c in live.get("connections", []) if not c.get("safe")][:3]
+                            bad = [f"{c.get('process') or c.get('role')}:{c.get('remote')}" for c in live.get("connections", []) if not c.get("safe")][:3]
                             _emergency(f"实时抓流检测到非专属端口外连或 UDP ({bad})")
                             break
 
-                if slot_guard.is_local_port_open(port, timeout=1.0):
-                    port_fail = 0
-                    # Poll every ~30s normally, retry every ~3s on transient timeout, or immediately on upstream error
-                    due = (tick % 20 == 0) or (ip_fail > 0 and tick % 2 == 0) or immediate_ip_check.is_set()
-                    if due:
-                        immediate_ip_check.clear()
-                        probe = slot_guard.probe_exit_ip_via_local_port(port, timeout=10.0)
-                        got_ip = probe.get("ip")
-                        if probe.get("ok") and got_ip == slot["expected_exit_ip"]:
-                            ip_fail = 0
-                        elif got_ip and got_ip != slot["expected_exit_ip"]:
-                            # Confirmed real exit IP drift -> immediate 1st-strike Fail-Closed shutdown!
-                            _emergency(f"实测出口 IP 漂移 ({got_ip} != 绑定 {slot['expected_exit_ip']})")
-                            break
-                        else:
-                            # Transient timeout/TLS hiccup -> tolerate brief residential jitter (3 strikes ~9s)
-                            ip_fail += 1
-                            if ip_fail >= 3:
-                                _emergency(f"出口探针连续超时或中断 ({probe.get('error') or 'timeout'})")
+                    if slot_guard.is_local_port_open(port, timeout=1.0):
+                        port_fail = 0
+                        # Poll every ~30s normally, retry every ~3s on transient timeout, or immediately on upstream error
+                        due = (tick % 20 == 0) or (ip_fail > 0 and tick % 2 == 0) or immediate_ip_check.is_set()
+                        if due:
+                            immediate_ip_check.clear()
+                            probe = slot_guard.probe_exit_ip_via_local_port(port, timeout=10.0)
+                            got_ip = probe.get("ip")
+                            if probe.get("ok") and got_ip == slot["expected_exit_ip"]:
+                                ip_fail = 0
+                            elif got_ip and got_ip != slot["expected_exit_ip"]:
+                                # Confirmed real exit IP drift -> immediate 1st-strike Fail-Closed shutdown!
+                                _emergency(f"实测出口 IP 漂移 ({got_ip} != 绑定 {slot['expected_exit_ip']})")
                                 break
-                else:
-                    port_fail += 1
-                    if port_fail >= 2:
-                        _emergency(f"专属代理端口 127.0.0.1:{port} 断开")
+                            else:
+                                # Transient timeout/TLS hiccup -> tolerate brief residential jitter (3 strikes ~9s)
+                                ip_fail += 1
+                                if ip_fail >= 3:
+                                    _emergency(f"出口探针连续超时或中断 ({probe.get('error') or 'timeout'})")
+                                    break
+                    else:
+                        port_fail += 1
+                        if port_fail >= 2:
+                            _emergency(f"专属代理端口 127.0.0.1:{port} 断开")
+                            break
+                    before_sleep = time.time()
+                    time.sleep(1.5)
+                    slept = time.time() - before_sleep
+                    if slept > 25.0:
+                        _emergency(f"检测到系统休眠/合盖唤醒（时钟跳变 {int(slept)}s），已安全清理防泄流", lock=False)
                         break
-                before_sleep = time.time()
-                time.sleep(1.5)
-                slept = time.time() - before_sleep
-                if slept > 25.0:
-                    _emergency(f"检测到系统休眠/合盖唤醒（时钟跳变 {int(slept)}s），已安全清理防泄流", lock=False)
-                    break
+            finally:
+                if err_fp is not None:
+                    try:
+                        err_fp.close()
+                    except OSError:
+                        pass
+                _restore_claude_uri_if_needed(orig_uri_reg, paths["root"], sid, slots_dir)
         finally:
-            if err_fp is not None:
-                try:
-                    err_fp.close()
-                except OSError:
-                    pass
-            _restore_claude_uri_if_needed(orig_uri_reg, paths["root"], sid, slots_dir)
+            if proxy_srv is not None:
+                proxy_srv.shutdown_and_sever()
+            if proxy_thread is not None:
+                proxy_thread.join(timeout=2.0)
+            if mihomo_runner is not None:
+                mihomo_runner.stop()
+            try:
+                if reused_guard_proxy and (not emergency_triggered) and existing_wd_state:
+                    tmp_restore = f"{paths['watchdog_state_path']}.restore.{os.getpid()}"
+                    with open(tmp_restore, "w", encoding="utf-8") as rf:
+                        json.dump(existing_wd_state, rf, ensure_ascii=False, indent=2)
+                    if not platform_util.IS_WINDOWS:
+                        try:
+                            os.chmod(tmp_restore, 0o600)
+                        except OSError:
+                            pass
+                    os.replace(tmp_restore, paths["watchdog_state_path"])
+                elif (not reused_guard_proxy) and os.path.isfile(paths["watchdog_state_path"]):
+                    _clear_watchdog_state_fields(paths)
+            except Exception:
+                pass
     finally:
-        if proxy_srv is not None:
-            proxy_srv.shutdown_and_sever()
-        if proxy_thread is not None:
-            proxy_thread.join(timeout=2.0)
-        if mihomo_runner is not None:
-            mihomo_runner.stop()
-        try:
-            if (not reused_guard_proxy) and os.path.isfile(paths["watchdog_state_path"]):
-                _clear_watchdog_state_fields(paths)
-        except Exception:
-            pass
+        _release_slot_lock(lock_fp)
     return 0
 
 
@@ -1247,6 +1419,11 @@ def main() -> int:
     parser.add_argument("--launch-cli", action="store_true")
     parser.add_argument("--cwd", default="")
     args = parser.parse_args()
+
+    if args.launch_default:
+        # Pin trusted local config paths for URI/shortcut entry so `%1` arguments cannot redirect to untrusted files
+        args.slots_json = config.SLOTS_JSON
+        args.slots_dir = config.SLOTS_DIR
 
     store = config.SlotStore(args.slots_json)
     sid = args.slot

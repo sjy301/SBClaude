@@ -483,6 +483,20 @@ def build_stealth_init_js(fp: dict) -> str:
     if (/(?:^|\\s)(?:10\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|169\\.254\\.|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|fe80:|fc00:|fd00:)/i.test(candStr)) return true;
     return false;
   }};
+  const scrubSdp = (sdp) => {{
+    if (!sdp || typeof sdp !== "string") return sdp;
+    return sdp.split(/\\r?\\n/).filter(ln => !/^a=candidate:/i.test(ln) || !isLeakyCandidate(ln)).join("\\r\\n");
+  }};
+  const scrubDesc = (desc) => {{
+    if (!desc || !desc.sdp) return desc;
+    const cleaned = scrubSdp(desc.sdp);
+    if (cleaned === desc.sdp) return desc;
+    try {{
+      return new RTCSessionDescription({{ type: desc.type, sdp: cleaned }});
+    }} catch (_e) {{
+      return {{ type: desc.type, sdp: cleaned }};
+    }}
+  }};
   const OrigRTC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
   if (typeof OrigRTC === "function") {{
     const WrappedRTC = maskFn(function RTCPeerConnection(cfg, constraints) {{
@@ -497,6 +511,25 @@ def build_stealth_init_js(fp: dict) -> str:
         }}
         return origAddEv(type, listener, opts);
       }}, "addEventListener");
+      for (const m of ["createOffer", "createAnswer"]) {{
+        if (typeof pc[m] === "function") {{
+          const origM = pc[m].bind(pc);
+          pc[m] = maskFn(function () {{
+            return Promise.resolve(origM.apply(pc, arguments)).then(scrubDesc);
+          }}, m);
+        }}
+      }}
+      for (const prop of ["localDescription", "currentLocalDescription", "pendingLocalDescription"]) {{
+        try {{
+          const origD = Object.getOwnPropertyDescriptor(OrigRTC.prototype, prop);
+          if (origD && typeof origD.get === "function") {{
+            Object.defineProperty(pc, prop, {{
+              get: maskFn(function () {{ return scrubDesc(origD.get.call(pc)); }}, "get " + prop),
+              configurable: true,
+            }});
+          }}
+        }} catch (_e) {{}}
+      }}
       try {{
         let userHandler = null;
         let bound = false;
@@ -655,6 +688,19 @@ def build_stealth_init_js(fp: dict) -> str:
       }}, "toDataURL");
       try {{
         Object.defineProperty(HTMLCanvasElement.prototype, "toDataURL", {{ value: wUrl, configurable: true, writable: true }});
+      }} catch (_e) {{}}
+    }}
+    const origToBlob = HTMLCanvasElement.prototype.toBlob;
+    if (origToBlob) {{
+      const wBlob = maskFn(function toBlob() {{
+        try {{
+          const c = clonePerturbedCanvas(this);
+          if (c) return origToBlob.apply(c, arguments);
+        }} catch (_e) {{}}
+        return origToBlob.apply(this, arguments);
+      }}, "toBlob");
+      try {{
+        Object.defineProperty(HTMLCanvasElement.prototype, "toBlob", {{ value: wBlob, configurable: true, writable: true }});
       }} catch (_e) {{}}
     }}
   }}
@@ -998,24 +1044,29 @@ def run_cdp_guardian(
         ws.send_text(json.dumps(payload, ensure_ascii=True))
         return msg_id
 
-    def _apply_to_session(session_id: str, target_type: str = "page", target_url: str = "") -> None:
+    def _apply_to_session(session_id: str, target_type: str = "page", target_url: str = "", waiting_for_debugger: bool = False) -> None:
         nonlocal navigated_first
-        if not session_id or session_id in configured_sessions:
+        if not session_id:
             return
-        configured_sessions.add(session_id)
-        if target_type in ("worker", "shared_worker", "service_worker"):
-            _send("Emulation.setTimezoneOverride", {"timezoneId": str(fp.get("timezone") or "America/Los_Angeles")}, session_id=session_id)
-            _send("Emulation.setLocaleOverride", {"locale": str(fp.get("locale") or "en-US")}, session_id=session_id)
-            return
-        nav = ""
-        if (not navigated_first) and initial_url and target_url in ("", "about:blank", "chrome://newtab/", "edge://newtab/"):
-            nav = initial_url
-            navigated_first = True
-        for m, p in build_target_cdp_commands(fp, init_js, navigate_url=nav):
-            _send(m, p, session_id=session_id)
+        if session_id not in configured_sessions:
+            configured_sessions.add(session_id)
+            if target_type in ("worker", "shared_worker", "service_worker"):
+                _send("Emulation.setTimezoneOverride", {"timezoneId": str(fp.get("timezone") or "America/Los_Angeles")}, session_id=session_id)
+                _send("Emulation.setLocaleOverride", {"locale": str(fp.get("locale") or "en-US")}, session_id=session_id)
+            elif target_type in ("page", "iframe", ""):
+                nav = ""
+                if (not navigated_first) and initial_url and target_url in ("", "about:blank", "chrome://newtab/", "edge://newtab/"):
+                    nav = initial_url
+                    navigated_first = True
+                for m, p in build_target_cdp_commands(fp, init_js, navigate_url=nav):
+                    _send(m, p, session_id=session_id)
+        if waiting_for_debugger:
+            # Resume target paused by waitForDebuggerOnStart WITHOUT calling Runtime.enable!
+            _send("Runtime.runIfWaitingForDebugger", {}, session_id=session_id)
 
     try:
-        _send("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True})
+        # Pause new tabs/popups/workers at creation until stealth overrides are installed (zero first-frame race!)
+        _send("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True})
         _send("Target.setDiscoverTargets", {"discover": True})
 
         # Also query existing page targets in case initial about:blank tab already existed
@@ -1023,6 +1074,7 @@ def run_cdp_guardian(
 
         ready_written = False
         start_mono = time.monotonic()
+        last_tree_check = start_mono
 
         while True:
             raw = ws.recv_text(timeout=0.8)
@@ -1046,15 +1098,15 @@ def run_cdp_guardian(
                     sess = str(params.get("sessionId") or "")
                     tinfo = params.get("targetInfo") or {}
                     ttype = str(tinfo.get("type") or "page")
-                    if ttype in ("page", "iframe", "worker", "shared_worker", "service_worker", ""):
-                        _apply_to_session(sess, ttype, str(tinfo.get("url") or ""))
-                        if not ready_written and ready_file and ttype in ("page", ""):
-                            try:
-                                with open(ready_file, "w", encoding="utf-8") as rf:
-                                    json.dump({"ok": True, "cdp_port": cdp_port, "session_id": sess, "ts": time.time()}, rf)
-                                ready_written = True
-                            except OSError:
-                                pass
+                    waiting = bool(params.get("waitingForDebugger"))
+                    _apply_to_session(sess, ttype, str(tinfo.get("url") or ""), waiting_for_debugger=waiting)
+                    if not ready_written and ready_file and ttype in ("page", ""):
+                        try:
+                            with open(ready_file, "w", encoding="utf-8") as rf:
+                                json.dump({"ok": True, "cdp_port": cdp_port, "session_id": sess, "ts": time.time()}, rf)
+                            ready_written = True
+                        except OSError:
+                            pass
 
                 elif method == "Target.targetCreated":
                     tinfo = params.get("targetInfo") or {}
@@ -1070,8 +1122,16 @@ def run_cdp_guardian(
                 except OSError:
                     pass
 
-            if browser_pid > 0 and (int(time.monotonic()) % 3 == 0) and not _is_pid_alive(browser_pid):
-                break
+            now_m = time.monotonic()
+            if browser_pid > 0 and (now_m - last_tree_check >= 3.0):
+                last_tree_check = now_m
+                if not _is_pid_alive(browser_pid):
+                    try:
+                        import slot_watchdog
+                        if not slot_watchdog._list_slot_pids(slot_id, slots_dir).get("browser"):
+                            break
+                    except Exception:
+                        break
     except Exception:
         return 0
     finally:

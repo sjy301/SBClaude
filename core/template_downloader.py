@@ -111,7 +111,11 @@ def verify_code_signature(target_path: str) -> tuple[bool, str]:
             return False, f"codesign verify failed: {v_out[:200]}"
         d_res = platform_util.run_quiet(["codesign", "-dv", "--verbose=4", target_path], timeout=20)
         out = (d_res.stdout + "\n" + d_res.stderr).strip()
-        return (d_res.returncode == 0 and ("Anthropic" in out)), out[:220]
+        trusted_apple = (
+            ("Authority=Developer ID Application: Anthropic" in out)
+            or ("TeamIdentifier=Q6L2SF6Y3L" in out)
+        )
+        return (d_res.returncode == 0 and trusted_apple), out[:220]
 
     return False, "Unsupported OS for code signature verification"
 
@@ -334,7 +338,9 @@ def download_official_template(
             entry = next((r for r in releases if r.get("version") == ver), releases[-1] if releases else None)
             if not entry or not (entry.get("updateTo") or {}).get("url"):
                 raise RuntimeError("未能从 macOS RELEASES.json 解析出官方下载链接")
-            dl_url = str(entry["updateTo"]["url"])
+            dl_url = str(entry["updateTo"]["url"]).strip()
+            if not dl_url.startswith("https://downloads.claude.ai/"):
+                raise RuntimeError(f"拒绝下载非官方源的 macOS 安装包: {dl_url[:120]}")
             zip_path = os.path.join(work_tmp.name, "Claude-mac.zip")
             _emit("downloading", f"正在下载 macOS 官方 Claude v{ver}...", 18, ver)
 
@@ -346,6 +352,12 @@ def download_official_template(
             _, got_sha1, got_size = _http_get_via_local_proxy(
                 local_port, dl_url, timeout=180.0, ssl_context=ssl_context, stream_to_path=zip_path, progress_cb=_mac_dl_prog
             )
+            # Pre-scan ZIP entries for Zip-Slip traversal before invoking ditto
+            with zipfile.ZipFile(zip_path, "r") as zf_chk:
+                for info in zf_chk.infolist():
+                    norm_fn = info.filename.replace("\\", "/")
+                    if norm_fn.startswith("/") or ".." in [p for p in norm_fn.split("/") if p]:
+                        raise RuntimeError(f"检测到非法压缩包路径 (Zip-Slip): {info.filename}")
             stage_extract = os.path.join(os.path.dirname(os.path.abspath(template_dir)), f".staging-tpl-{int(time.time())}")
             os.makedirs(stage_extract, exist_ok=True)
             _emit("extracting", f"正在解压 macOS Claude.app v{ver}...", 85, ver)

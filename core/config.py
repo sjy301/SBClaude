@@ -83,6 +83,7 @@ FORBIDDEN_PORTS = frozenset({53, 1053, 5353, PANEL_PORT})
 BLOCKED_COUNTRIES = frozenset({"CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU"})
 
 SLOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
+IP_POOL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 SLOT_NAME_RE = re.compile(r"^[\w\u4e00-\u9fff .\-()\[\]+/@&]{1,32}$")
 _VALID_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
 STORE_LOCK = threading.Lock()
@@ -574,7 +575,9 @@ class IpPoolStore:
         tz: str = "America/Los_Angeles",
         keep_existing_secret: bool = False,
     ) -> dict:
-        iid = str(item_id or "").strip() or f"ip-{uuid.uuid4().hex[:8]}"
+        iid = str(item_id or "").strip().lower() or f"ip-{uuid.uuid4().hex[:8]}"
+        if not IP_POOL_ID_RE.match(iid):
+            raise ValueError("备用 IP 条目 ID 仅支持 2-32 位小写字母、数字、- 或 _")
         clean_label = str(label or "").strip()[:48] or f"静态住宅 {expected_exit_ip}"
         clean_mode = str(mode or "mihomo").strip().lower()
         if clean_mode not in ("mihomo", "bridge"):

@@ -6,6 +6,7 @@ single-line IP:PORT:USER:PASS / socks5:// shorthand on both Windows and macOS.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -239,7 +240,41 @@ def _unquote_yaml_scalar(raw: str) -> str:
     return t
 
 
-def normalize_and_extract_proxy_names(raw_yaml: str) -> tuple[str, list[str]]:
+_FORBIDDEN_NODE_V4_NETS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+
+
+def _validate_node_type_and_server(ptype: str, server: str, *, allow_loopback: bool = False) -> None:
+    pt = str(ptype or "").strip().lower()
+    if pt == "direct":
+        raise ValueError("节点配置禁止使用 type: direct（严禁裸连直出）")
+    srv = str(server or "").strip().lower().strip("[]").rstrip(".")
+    if not srv or allow_loopback:
+        return
+    if srv == "localhost" or srv.endswith((".localhost", ".local")):
+        raise ValueError(f"节点服务器地址禁止指向本机/局域网 ({srv})")
+    try:
+        ip = ipaddress.ip_address(srv)
+    except ValueError:
+        return
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv4Address):
+        if any(ip in net for net in _FORBIDDEN_NODE_V4_NETS):
+            raise ValueError(f"节点服务器地址禁止指向私网/回环/CGNAT IP ({srv})")
+    else:
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified:
+            raise ValueError(f"节点服务器地址禁止指向本地 IPv6 ({srv})")
+
+
+def normalize_and_extract_proxy_names(raw_yaml: str, *, allow_loopback: bool = False) -> tuple[str, list[str]]:
     if not isinstance(raw_yaml, str) or not raw_yaml.strip():
         raise ValueError("请粘贴至少 1 条节点配置（Clash YAML、单行协议链接或 IP:端口:用户名:密码）")
     if len(raw_yaml) > 32768 or "\x00" in raw_yaml:
@@ -266,8 +301,10 @@ def normalize_and_extract_proxy_names(raw_yaml: str) -> tuple[str, list[str]]:
                 uri_dict = subscription_store._parse_single_proxy_uri(t_one)
                 if not uri_dict:
                     raise ValueError(f"无法解析 {scheme} 节点分享链接，请检查链接是否完整有效")
+                _validate_node_type_and_server(uri_dict.get("type", ""), uri_dict.get("server", ""), allow_loopback=allow_loopback)
                 return "  - " + json.dumps(uri_dict, ensure_ascii=False), [uri_dict["name"]]
         parsed = config.parse_upstream_proxy(t_one, allow_hostname=True)
+        _validate_node_type_and_server(parsed.get("scheme", ""), parsed.get("host", ""), allow_loopback=allow_loopback)
 
         def _yq(val: str) -> str:
             return json.dumps(str(val), ensure_ascii=False)
@@ -326,12 +363,15 @@ def normalize_and_extract_proxy_names(raw_yaml: str) -> tuple[str, list[str]]:
     names: list[str] = []
     relay_hops: set[str] = set()
     _re_block_name = re.compile(r"^\s{0,4}(?:-\s+)?[\"']?name[\"']?\s*:\s*(\"(?:[^\"\\]|\\.)*\"|'(?:[^']|'')*'|.+?)(?:\s+#.*)?$")
+    _re_block_type = re.compile(r"^\s{0,4}(?:-\s+)?[\"']?type[\"']?\s*:\s*(\"(?:[^\"\\]|\\.)*\"|'(?:[^']|'')*'|.+?)(?:\s+#.*)?$")
+    _re_block_srv = re.compile(r"^\s{0,4}(?:-\s+)?[\"']?server[\"']?\s*:\s*(\"(?:[^\"\\]|\\.)*\"|'(?:[^']|'')*'|.+?)(?:\s+#.*)?$")
     _re_block_dp = re.compile(r"^\s{0,4}(?:-\s+)?[\"']?dialer-proxy[\"']?\s*:\s*(\"(?:[^\"\\]|\\.)*\"|'(?:[^']|'')*'|.+?)(?:\s+#.*)?$")
     for ch in chunks:
         first = ch[0].strip()
         if first.startswith("-") and first[1:].lstrip().startswith("{"):
             imap = parse_inline_yaml_mapping(" ".join(x.strip() for x in ch))
             if imap:
+                _validate_node_type_and_server(imap.get("type", ""), imap.get("server", ""), allow_loopback=allow_loopback)
                 hop = imap.get("dialer-proxy", "").strip()
                 if hop:
                     relay_hops.add(hop)
@@ -339,17 +379,25 @@ def normalize_and_extract_proxy_names(raw_yaml: str) -> tuple[str, list[str]]:
                 if nm and nm not in names:
                     names.append(nm)
                 continue
+        blk_type = blk_srv = ""
         for ln_c in ch:
             m_dp = _re_block_dp.match(ln_c)
             if m_dp:
                 hop = _unquote_yaml_scalar(m_dp.group(1))
                 if hop:
                     relay_hops.add(hop)
+            m_tp = _re_block_type.match(ln_c)
+            if m_tp and not blk_type:
+                blk_type = _unquote_yaml_scalar(m_tp.group(1))
+            m_sv = _re_block_srv.match(ln_c)
+            if m_sv and not blk_srv:
+                blk_srv = _unquote_yaml_scalar(m_sv.group(1))
             m_nm = _re_block_name.match(ln_c)
             if m_nm:
                 nm = _unquote_yaml_scalar(m_nm.group(1))
                 if nm and nm not in names:
                     names.append(nm)
+        _validate_node_type_and_server(blk_type, blk_srv, allow_loopback=allow_loopback)
 
     if not names:
         raise ValueError("未能从节点 YAML 解析出 name 字段")
@@ -357,13 +405,23 @@ def normalize_and_extract_proxy_names(raw_yaml: str) -> tuple[str, list[str]]:
     return "\n".join(reindented), landing
 
 
-# Built-in Anthropic / Claude domain suffixes & IPv4 CIDRs for explicit route-hit classification & anti-leak guards
+# Built-in Anthropic / Claude 2026 domain suffixes & IPv4 CIDRs for explicit route-hit classification & anti-leak guards
 CLAUDE_CORE_SUFFIXES = (
     "claude.ai", "anthropic.com", "claude-staging.ai", "claude.com", "clau.de",
     "claudeusercontent.com", "ant.dev", "anthropic.dev", "anthropic.team", "antspace.dev",
     "claude.app", "claude.dev", "claude.new", "claude.site", "claudemcpclient.com",
     "claudemcpcontent.com", "claudestudio.com", "claudepages.dev", "claudeacademy.com",
     "chatbotclaude.com", "statsigapi.net", "statsig.com", "sentry.io", "datadoghq.com",
+    "us5.datadoghq.com", "segment.io", "segment.com", "withpersona.com", "yoti.com",
+    "siftscience.com", "usefathom.com", "challenges.cloudflare.com", "hcaptcha.com",
+    "intercom.io", "intercomcdn.com", "intercomassets.com", "intercom-messenger.com",
+    "anthropic.auth0.com", "servd-anthropic-website.b-cdn.net", "anthropic-com.ghost.io",
+)
+ANTHROPIC_IPV4_CIDRS = (
+    "160.79.104.0/21",
+    "153.61.224.0/22",
+    "153.61.208.0/20",
+    "34.50.145.103/32",
 )
 WEBRTC_STUN_PORTS = (3478, 3479, 5349, 19302, 19305)
 DOMESTIC_DOH_SUFFIXES = ("dns.alidns.com", "doh.pub", "doh.360.cn", "dns.pub")
@@ -383,9 +441,10 @@ def build_mihomo_config_yaml(
     allow_downloads_claude: bool = False,
     ctrl_port: int = 0,
     ctrl_secret: str = "",
+    allow_loopback: bool = False,
 ) -> tuple[str, list[str]]:
     port = config.validate_local_port(local_port)
-    proxies_block, names = normalize_and_extract_proxy_names(proxies_yaml)
+    proxies_block, names = normalize_and_extract_proxy_names(proxies_yaml, allow_loopback=allow_loopback)
     quoted_names = "\n".join(f"      - {json.dumps(n, ensure_ascii=False)}" for n in names)
     dl_rule = "" if allow_downloads_claude else "  - DOMAIN-SUFFIX,downloads.claude.ai,REJECT\n"
     ctrl_block = (
@@ -395,7 +454,39 @@ def build_mihomo_config_yaml(
     )
     stun_rules = "".join(f"  - AND,((NETWORK,UDP),(DST-PORT,{p})),REJECT\n" for p in WEBRTC_STUN_PORTS)
     doh_rules = "".join(f"  - DOMAIN-SUFFIX,{d},REJECT\n" for d in DOMESTIC_DOH_SUFFIXES)
+    cidr_udp_rules = "".join(f"  - AND,((NETWORK,UDP),(IP-CIDR,{c},no-resolve)),REJECT\n" for c in ANTHROPIC_IPV4_CIDRS)
+    cidr_route_rules = "".join(f"  - IP-CIDR,{c},CLAUDE-DEDICATED,no-resolve\n" for c in ANTHROPIC_IPV4_CIDRS)
     claude_domain_rules = "".join(f"  - DOMAIN-SUFFIX,{d},CLAUDE-DEDICATED\n" for d in CLAUDE_CORE_SUFFIXES)
+
+    # Single-node slots use `select` to avoid health-check cold-start deadlocks with `#SLOT-PROXY` DoH
+    if len(names) == 1:
+        groups_block = f"""  - name: CLAUDE-DEDICATED
+    type: select
+    disable-udp: true
+    proxies:
+{quoted_names}
+  - name: SLOT-PROXY
+    type: select
+    disable-udp: true
+    proxies:
+{quoted_names}"""
+    else:
+        groups_block = f"""  - name: CLAUDE-DEDICATED
+    type: fallback
+    url: https://cp.cloudflare.com/generate_204
+    interval: 15
+    lazy: false
+    disable-udp: true
+    proxies:
+{quoted_names}
+  - name: SLOT-PROXY
+    type: fallback
+    url: https://cp.cloudflare.com/generate_204
+    interval: 15
+    lazy: false
+    disable-udp: true
+    proxies:
+{quoted_names}"""
 
     yaml_text = f"""# Auto-generated by SBClaude (isolated, zero-TUN, built-in Claude protection rules)
 port: {port}
@@ -414,40 +505,23 @@ dns:
   enhanced-mode: normal
   default-nameserver:
     - 223.5.5.5
-    - 119.29.29.29
+    - 1.12.12.12
   proxy-server-nameserver:
     - https://223.5.5.5/dns-query
-    - 119.29.29.29
+    - https://1.12.12.12/dns-query
   nameserver:
-    - https://1.1.1.1/dns-query
-    - https://8.8.8.8/dns-query
+    - https://1.1.1.1/dns-query#SLOT-PROXY
+    - https://8.8.8.8/dns-query#SLOT-PROXY
 
 proxies:
 {proxies_block}
 
 proxy-groups:
-  - name: CLAUDE-DEDICATED
-    type: fallback
-    url: https://cp.cloudflare.com/generate_204
-    interval: 15
-    lazy: false
-    disable-udp: true
-    proxies:
-{quoted_names}
-  - name: SLOT-PROXY
-    type: fallback
-    url: https://cp.cloudflare.com/generate_204
-    interval: 15
-    lazy: false
-    disable-udp: true
-    proxies:
-{quoted_names}
+{groups_block}
 
 rules:
 {dl_rule}{doh_rules}  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
-{stun_rules}  - AND,((NETWORK,UDP),(IP-CIDR,160.79.104.0/21,no-resolve)),REJECT
-  - AND,((NETWORK,UDP),(IP-CIDR,153.61.224.0/22,no-resolve)),REJECT
-  - NETWORK,UDP,REJECT
+{stun_rules}{cidr_udp_rules}  - NETWORK,UDP,REJECT
   - IP-CIDR6,2607:6bc0::/48,REJECT,no-resolve
   - IP-CIDR,127.0.0.0/8,REJECT,no-resolve
   - IP-CIDR,10.0.0.0/8,REJECT,no-resolve
@@ -456,9 +530,7 @@ rules:
   - IP-CIDR,192.168.0.0/16,REJECT,no-resolve
   - IP-CIDR,169.254.0.0/16,REJECT,no-resolve
   - IP-CIDR6,::/0,REJECT,no-resolve
-  - IP-CIDR,160.79.104.0/21,CLAUDE-DEDICATED,no-resolve
-  - IP-CIDR,153.61.224.0/22,CLAUDE-DEDICATED,no-resolve
-{claude_domain_rules}  - MATCH,SLOT-PROXY
+{cidr_route_rules}{claude_domain_rules}  - MATCH,SLOT-PROXY
 """
     return yaml_text, names
 
@@ -513,6 +585,11 @@ class ManagedMihomoProcess:
         self.proxy_names = names
         with open(self.config_path, "w", encoding="utf-8") as f:
             f.write(yaml_text)
+        if not platform_util.IS_WINDOWS:
+            try:
+                os.chmod(self.config_path, 0o600)
+            except OSError:
+                pass
 
         ok, msg = test_mihomo_config_syntax(self.config_path, self.work_dir, self.mihomo_exe)
         if not ok:

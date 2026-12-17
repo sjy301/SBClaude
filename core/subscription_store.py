@@ -666,12 +666,50 @@ def parse_clash_proxies_yaml(yaml_text: str) -> list[dict]:
 
 
 _CLASH_FAKE_IP_NET = ipaddress.IPv4Network("198.18.0.0/15")
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
 
 def _is_forbidden_ssrf_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(addr, ipaddress.IPv4Address) and addr in _CLASH_FAKE_IP_NET:
-        return False
-    return bool(addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_unspecified)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv4Address):
+        if addr in _CLASH_FAKE_IP_NET:
+            return False
+        if addr in _CGNAT_NET:
+            return True
+    return bool(addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_unspecified or addr.is_multicast)
+
+
+def _decompress_bounded(raw: bytes, enc: str, max_bytes: int = MAX_SUB_BYTES) -> bytes:
+    """Safely decompress gzip/deflate responses without allowing zip-bomb memory exhaustion."""
+    if enc == "gzip":
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        out = dec.decompress(raw, max_bytes + 1)
+        if len(out) > max_bytes or dec.unconsumed_tail:
+            raise ValueError(f"解压后的订阅文件超过 {max_bytes // (1024 * 1024)}MB 大小限制")
+        tail = dec.flush(max_bytes + 1 - len(out))
+        out += tail
+        if len(out) > max_bytes:
+            raise ValueError(f"解压后的订阅文件超过 {max_bytes // (1024 * 1024)}MB 大小限制")
+        return out
+    if enc == "deflate":
+        last_err: Exception | None = None
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                dec = zlib.decompressobj(wbits)
+                out = dec.decompress(raw, max_bytes + 1)
+                if len(out) > max_bytes or dec.unconsumed_tail:
+                    raise ValueError(f"解压后的订阅文件超过 {max_bytes // (1024 * 1024)}MB 大小限制")
+                tail = dec.flush(max_bytes + 1 - len(out))
+                out += tail
+                if len(out) > max_bytes:
+                    raise ValueError(f"解压后的订阅文件超过 {max_bytes // (1024 * 1024)}MB 大小限制")
+                return out
+            except zlib.error as exc:
+                last_err = exc
+        if last_err is not None:
+            raise last_err
+    return raw
 
 
 def _validate_sub_url(url: str, *, allow_loopback: bool = False) -> str:
@@ -731,15 +769,8 @@ def _http_fetch_sub_text(url: str, *, user_agent: str, timeout: float, allow_loo
         if len(raw) > MAX_SUB_BYTES:
             raise ValueError(f"订阅文件超过 {MAX_SUB_BYTES // (1024 * 1024)}MB 大小限制")
         enc = str(resp.headers.get("Content-Encoding") or "").strip().lower()
-        if enc == "gzip":
-            raw = gzip.decompress(raw)
-        elif enc == "deflate":
-            try:
-                raw = zlib.decompress(raw)
-            except zlib.error:
-                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
-        if len(raw) > MAX_SUB_BYTES:
-            raise ValueError(f"解压后的订阅文件超过 {MAX_SUB_BYTES // (1024 * 1024)}MB 大小限制")
+        if enc in ("gzip", "deflate"):
+            raw = _decompress_bounded(raw, enc, MAX_SUB_BYTES)
         userinfo = parse_subscription_userinfo(resp.headers.get("Subscription-Userinfo", ""))
         text = raw.decode("utf-8", errors="replace")
     return text, userinfo
@@ -790,8 +821,32 @@ def fetch_subscription_url(url: str, timeout: float = 15.0, *, allow_loopback: b
     raise last_err or ValueError("未能从订阅链接解析出有效代理节点")
 
 
-def test_nodes_latency(nodes: list[dict], max_workers: int = 12, timeout: float = 2.5) -> dict[str, int]:
-    """Measure concurrent TCP handshake latency (ms) to each node's server:port (-1 on timeout/error)."""
+def _is_safe_latency_target(host: str, port: int, *, allow_loopback: bool = False) -> bool:
+    if allow_loopback:
+        return True
+    h = str(host or "").strip().lower().strip("[]").rstrip(".")
+    if not h or h == "localhost" or h.endswith((".localhost", ".local")):
+        return False
+    try:
+        ip = ipaddress.ip_address(h)
+        return not _is_forbidden_ssrf_ip(ip)
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(h, port, type=socket.SOCK_STREAM)
+        for _fam, _st, _pr, _cn, sa in infos[:4]:
+            try:
+                if _is_forbidden_ssrf_ip(ipaddress.ip_address(sa[0])):
+                    return False
+            except ValueError:
+                continue
+    except OSError:
+        return False
+    return True
+
+
+def test_nodes_latency(nodes: list[dict], max_workers: int = 12, timeout: float = 2.5, *, allow_loopback: bool = False) -> dict[str, int]:
+    """Measure concurrent TCP handshake latency (ms) to each node's server:port (-1 on timeout/error/SSRF)."""
     if not nodes:
         return {}
 
@@ -800,6 +855,8 @@ def test_nodes_latency(nodes: list[dict], max_workers: int = 12, timeout: float 
         host = str(n.get("server") or "")
         port = int(n.get("port") or 0)
         if not host or port < 1 or port > 65535:
+            return name, -1
+        if not _is_safe_latency_target(host, port, allow_loopback=allow_loopback):
             return name, -1
         t0 = time.monotonic()
         try:
@@ -1101,9 +1158,9 @@ class SubscriptionStore:
                 return str(n.get("raw_yaml") or "")
         raise ValueError(f"订阅中未找到节点: {node_name}")
 
-    def test_subscription_latencies(self, sub_id: str, timeout: float = 2.5) -> dict:
+    def test_subscription_latencies(self, sub_id: str, timeout: float = 2.5, *, allow_loopback: bool = False) -> dict:
         nodes = self.decrypt_nodes(sub_id)
-        lat_map = test_nodes_latency(nodes, timeout=timeout)
+        lat_map = test_nodes_latency(nodes, timeout=timeout, allow_loopback=allow_loopback)
         with _SUB_LOCK:
             new_items = []
             for it in self._items:

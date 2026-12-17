@@ -14,13 +14,23 @@ done
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 WORK_DIR="${DATA_ROOT:-$REPO_DIR}"
-PY_BIN="$(command -v python3 || echo /usr/bin/python3)"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/Library/Frameworks/Python.framework/Versions/Current/bin:$PATH"
+PY_BIN=""
+for cand in "$(command -v python3 2>/dev/null || true)" /opt/homebrew/bin/python3 /usr/local/bin/python3 /Library/Frameworks/Python.framework/Versions/Current/bin/python3; do
+  if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+    PY_BIN="$cand"
+    break
+  fi
+done
+PY_BIN="${PY_BIN:-/opt/homebrew/bin/python3}"
 PNG_SRC="$REPO_DIR/assets/claudeguard.png"
 APPS_DIR="$HOME/Applications"
 mkdir -p "$APPS_DIR"
 
-TMP_ICONSET="$(mktemp -d)/AppIcon.iconset"
-ICNS_FILE="$(dirname "$TMP_ICONSET")/AppIcon.icns"
+TMP_ICON_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TMP_ICON_ROOT"' EXIT
+TMP_ICONSET="$TMP_ICON_ROOT/AppIcon.iconset"
+ICNS_FILE="$TMP_ICON_ROOT/AppIcon.icns"
 mkdir -p "$TMP_ICONSET"
 
 if [ -f "$PNG_SRC" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
@@ -58,7 +68,7 @@ EOF
 
   cat > "$app_dir/Contents/MacOS/launcher" <<EOF
 #!/usr/bin/env bash
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\$PATH"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/Library/Frameworks/Python.framework/Versions/Current/bin:/usr/bin:/bin:\$PATH"
 cd "${WORK_DIR}"
 ${exec_line}
 EOF
@@ -73,8 +83,8 @@ if [ -n "$APP_EXE" ] && [ -x "$APP_EXE" ]; then
   make_app "Claude 网络保护台" "com.sbclaude.panel.app" "exec \"${APP_EXE}\""
   make_app "Claude 桌面版 (安全防护)" "com.sbclaude.desktop.app" "exec \"${APP_EXE}\" --internal-slot_watchdog --launch-default"
 else
-  make_app "Claude 网络保护台" "com.sbclaude.panel.app" "PY=\"\$(command -v python3 || echo '${PY_BIN}')\"; exec \"\$PY\" \"$REPO_DIR/core/panel_server.py\""
-  make_app "Claude 桌面版 (安全防护)" "com.sbclaude.desktop.app" "PY=\"\$(command -v python3 || echo '${PY_BIN}')\"; exec \"\$PY\" \"$REPO_DIR/core/slot_watchdog.py\" --launch-default"
+  make_app "Claude 网络保护台" "com.sbclaude.panel.app" "exec \"${PY_BIN}\" \"$REPO_DIR/core/panel_server.py\""
+  make_app "Claude 桌面版 (安全防护)" "com.sbclaude.desktop.app" "exec \"${PY_BIN}\" \"$REPO_DIR/core/slot_watchdog.py\" --launch-default"
 fi
 
 echo "[OK] macOS 启动器已生成至 $APPS_DIR，可直接拖到 Dock 或桌面替身使用（全程无黑框）。"

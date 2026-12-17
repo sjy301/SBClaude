@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -63,6 +66,8 @@ class PanelState:
         self.sub_store = subscription_store.SubscriptionStore(os.path.join(base_dir, "subscriptions.json"))
         self.lock = threading.Lock()
         self._slot_probe_locks: dict[str, threading.Lock] = {}
+        self._slot_start_locks: dict[str, threading.Lock] = {}
+        self.api_token = secrets.token_hex(24)
         self.starting_slots: dict[str, float] = {}
         self.last_gates: dict[str, dict] = {}
         self.last_audits: dict[str, dict] = {}
@@ -79,12 +84,23 @@ class PanelState:
     def is_strict_mode(self) -> bool:
         return bool(config.load_prefs(self.prefs_json).get("strict_mode"))
 
+    def is_disable_cowork(self) -> bool:
+        return slot_guard.is_disable_cowork_enabled(self.prefs_json)
+
     def get_slot_probe_lock(self, slot_id: str) -> threading.Lock:
         with self.lock:
             lk = self._slot_probe_locks.get(slot_id)
             if lk is None:
                 lk = threading.Lock()
                 self._slot_probe_locks[slot_id] = lk
+            return lk
+
+    def get_slot_start_lock(self, slot_id: str) -> threading.Lock:
+        with self.lock:
+            lk = self._slot_start_locks.get(slot_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._slot_start_locks[slot_id] = lk
             return lk
 
     def invalidate_slot_gate(self, slot_id: str | None = None) -> None:
@@ -160,6 +176,60 @@ def _read_tail_logs(slot_id: str, slots_dir: str, max_lines: int = 80) -> list[s
         return []
 
 
+_FAKE_IP_NET = ipaddress.IPv4Network("198.18.0.0/15")
+
+
+def _is_host_tun_fake_ip(ip_str: str) -> bool:
+    s = str(ip_str or "").strip()
+    if not s:
+        return False
+    try:
+        return ipaddress.IPv4Address(s) in _FAKE_IP_NET
+    except ValueError:
+        return False
+
+
+def _scan_slot_external_mcp_warnings(slot_id: str, slots_dir: str) -> list[str]:
+    """Read-only check for MCP servers configured to execute global binaries outside slots/<id>/."""
+    paths = config.slot_paths(slot_id, slots_dir)
+    cfg_path = os.path.join(paths["user_data_dir"], "claude_desktop_config.json")
+    if not os.path.isfile(cfg_path):
+        return []
+    try:
+        with open(cfg_path, "r", encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        return []
+    slot_root_norm = os.path.normcase(os.path.abspath(paths["root"]))
+    warns: list[str] = []
+    for name, srv in servers.items():
+        if not isinstance(srv, dict):
+            continue
+        cmd = str(srv.get("command") or "").strip()
+        if not cmd:
+            continue
+        resolved = cmd if os.path.isabs(cmd) else (cmd)
+        in_slot = os.path.isabs(resolved) and os.path.normcase(os.path.abspath(resolved)).startswith(slot_root_norm + os.sep)
+        if not in_slot:
+            warns.append(f"{name} ({os.path.basename(cmd)})")
+    return warns
+
+
+def _read_slot_desktop_version(slot_id: str, slots_dir: str) -> str:
+    p = os.path.join(config.slot_paths(slot_id, slots_dir)["desktop_dir"], "slot-version.json")
+    if not os.path.isfile(p):
+        return ""
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return str(d.get("version") or "") if isinstance(d, dict) else ""
+    except Exception:
+        return ""
+
+
 def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, os_tz: dict) -> dict:
     sid = slot["id"]
     port = int(slot["local_port"])
@@ -174,6 +244,7 @@ def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, 
     cnt_48h = slot_guard.get_exit_history_48h_count(sid, state.slots_dir)
     account_info = slot_account.read_slot_account_info(slot, state.slots_dir)
     fp_info = slot_browser_fp.ensure_slot_fingerprint(slot, state.slots_dir, geo=geo)
+    ext_mcp_warns = _scan_slot_external_mcp_warnings(sid, state.slots_dir)
     with state.lock:
         last_gate = state.last_gates.get(sid)
         last_audit = state.last_audits.get(sid)
@@ -197,9 +268,11 @@ def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, 
         "is_default": sid == default_slot_id,
         "exe_name": paths["exe_name"],
         "exe_ready": os.path.exists(paths["exe_path"]),
+        "desktop_version": _read_slot_desktop_version(sid, state.slots_dir),
         "cli_exe_name": paths["cli_exe_name"],
         "cli_ready": os.path.isfile(paths["cli_exe_path"]),
         "launch_cli_script": paths["launch_cli_script"],
+        "external_mcp_warnings": ext_mcp_warns,
         "runtime": rt,
         "starting": is_starting,
         "port_alive": port_alive,
@@ -217,13 +290,34 @@ def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, 
 
 
 def _redact_public_ips(text: str) -> str:
-    """Mask all non-loopback public IPv4 addresses in diagnostic reports to prevent accidental leaks in GitHub Issues."""
-    def _sub(m: re.Match) -> str:
+    """Mask public IPv4/IPv6 addresses, emails, and OS user profile paths in diagnostic reports."""
+    s = str(text or "")
+
+    def _sub_v4(m: re.Match) -> str:
         ip = m.group(0)
         if ip.startswith(("127.", "0.0.0.", "10.", "192.168.", "169.254.")):
             return ip
         return "[REDACTED_IP]" if config.is_public_ipv4(ip) else ip
-    return re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", _sub, str(text or ""))
+
+    s = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", _sub_v4, s)
+
+    def _sub_v6(m: re.Match) -> str:
+        tok = m.group(0)
+        if tok.count(":") < 2 or tok in ("::1", "::"):
+            return tok
+        try:
+            addr = ipaddress.IPv6Address(tok)
+            if addr.is_loopback or addr.is_unspecified:
+                return tok
+            return "[REDACTED_IPV6]"
+        except ValueError:
+            return tok
+
+    s = re.sub(r"(?<![A-Za-z0-9:])[0-9a-fA-F:]{2,39}(?![A-Za-z0-9:])", _sub_v6, s)
+    s = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[REDACTED_EMAIL]", s)
+    s = re.sub(r"(?i)([A-Z]:[\\/]+Users[\\/]+)[^\\/\s\"'`]+", r"\1[USER]", s)
+    s = re.sub(r"(/(?:Users|home)/)[^/\s\"'`]+", r"\1[USER]", s)
+    return s
 
 
 def build_sanitized_diagnostic_report(state: PanelState, slot_id: str = "") -> str:
@@ -232,10 +326,10 @@ def build_sanitized_diagnostic_report(state: PanelState, slot_id: str = "") -> s
     slots = ov.get("slots") or []
     slot = next((s for s in slots if s["id"] == slot_id), slots[0] if slots else None)
     lines = [
-        "### SBClaude v2.6 脱敏诊断报告（已自动打码全部公网 IP，不含任何代理密码或账号邮箱）",
+        "### SBClaude v2.7 脱敏诊断报告（已自动打码公网 IPv4/IPv6、邮箱与系统用户名，不含任何代理密码）",
         f"- **OS / Platform**: `{ov['platform']}` (`{sys.platform}`)",
         f"- **Python**: `{sys.version.split()[0]}`",
-        f"- **Mihomo 就绪**: `{ov['mihomo_ready']}` | **严格模式**: `{ov['strict_mode']}` | **开机自启**: `{ov['autostart_enabled']}`",
+        f"- **Mihomo 就绪**: `{ov['mihomo_ready']}` | **严格模式**: `{ov['strict_mode']}` | **Cowork 禁用**: `{ov['disable_cowork']}` | **宿主机 TUN 探测**: `{ov['host_tun_detected']}` | **开机自启**: `{ov['autostart_enabled']}`",
         f"- **桌面模板**: `ready={ov['template']['ready']} ver={ov['template']['version'] or 'N/A'}` | **CLI 模板**: `ready={ov['cli_template']['ready']} ver={ov['cli_template']['version'] or 'N/A'}`",
         f"- **系统旧残留数**: `{len((ov.get('env_quick') or {}).get('residue', {}).get('items', []))}` | **OS 时区**: `{(ov.get('env_quick') or {}).get('os_tz', {}).get('tz', '')}`",
     ]
@@ -291,9 +385,10 @@ def build_overview(state: PanelState) -> dict:
         cli_dl_st = dict(state.cli_dl_state)
         upg_st = dict(state.upgrade_state)
 
+    host_route_ip = platform_util.get_local_route_ip()
     return {
         "ok": True,
-        "version": "2.6.1",
+        "version": "2.7.0",
         "edition": "app" if config.IS_FROZEN else "lite",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
         "host_os_kind": slot_browser_fp.current_host_os_kind(),
@@ -301,9 +396,11 @@ def build_overview(state: PanelState) -> dict:
         "repo_root": config.DATA_ROOT,
         "data_root": config.DATA_ROOT,
         "panel_url": f"http://{config.PANEL_HOST}:{state.port}/",
-        "host_route_ip": platform_util.get_local_route_ip(),
+        "host_route_ip": host_route_ip,
+        "host_tun_detected": _is_host_tun_fake_ip(host_route_ip),
         "autostart_enabled": platform_util.get_autostart_enabled(),
         "strict_mode": state.is_strict_mode(),
+        "disable_cowork": state.is_disable_cowork(),
         "default_slot_id": default_id,
         "next_free_port": state.store.next_free_port(),
         "adspower_ready": bool(platform_util.find_adspower_exe()),
@@ -382,7 +479,11 @@ def diagnose_slot_issues(state: PanelState, slot: dict) -> dict:
     res_items = (env_quick.get("residue") or {}).get("items") or []
 
     exe_ok = os.path.exists(paths["exe_path"])
-    blocker_ok = os.path.isfile(os.path.join(paths["user_data_dir"], "claude-code"))
+    disable_cowork = state.is_disable_cowork()
+    blocker_ok = os.path.isfile(os.path.join(paths["user_data_dir"], "claude-code")) and (
+        (not disable_cowork)
+        or all(os.path.isfile(os.path.join(paths["user_data_dir"], n)) for n in ("claude-code-vm", "vm_bundles", "ssh-cli-cache"))
+    )
     settings_ok = False
     if os.path.isfile(paths["settings_path"]):
         try:
@@ -480,11 +581,13 @@ def auto_fix_slot_issues(
         except Exception as exc:
             errors.append(f"同步桌面程序失败：{exc}")
 
-    # 2. Always heal settings.json anti-leak env vars + claude-code read-only blocker
+    # 2. Always heal settings.json anti-leak env vars + claude_desktop_config.json (Cowork/MCP) + read-only blockers
     try:
+        disable_cowork = state.is_disable_cowork()
         slot_guard.heal_slot_settings_env(slot, slots_dir=state.slots_dir)
-        slot_guard.ensure_claude_code_blocker_file(paths["user_data_dir"])
-        fixed.append("已自愈 20 项防封环境变量、红线权限与自动解压阻断")
+        slot_guard.ensure_claude_code_blocker_file(paths["user_data_dir"], disable_cowork=disable_cowork)
+        slot_guard.heal_slot_desktop_config(slot, slots_dir=state.slots_dir, disable_cowork=disable_cowork)
+        fixed.append("已自愈防封环境变量、红线权限、Cowork 禁用与 MCP 代理注入")
     except Exception as exc:
         errors.append(f"防封配置自愈失败：{exc}")
 
@@ -569,7 +672,9 @@ def _apply_slot_firewall(slot: dict, slots_dir: str, *, remove_only: bool = Fals
         res = platform_util.run_quiet(["powershell.exe", "-NoProfile", "-Command", ps_elev], timeout=120)
         fw = slot_guard.check_slot_firewall(sid, port, slots_dir)
         action_txt = "移除死锁" if remove_only else "施加死锁"
-        slot_guard.append_slot_log(sid, f"[Firewall] UAC {action_txt}结束 rc={res.returncode} | {fw['summary']}", "OK" if (remove_only or fw["ok"]) else "WARN", slots_dir)
+        slot_guard.append_slot_log(sid, f"[Firewall] UAC {action_txt}结束 rc={res.returncode} | {fw['summary']}", "OK" if (res.returncode == 0 and (remove_only or fw["ok"])) else "WARN", slots_dir)
+        if remove_only and res.returncode != 0:
+            raise RuntimeError(f"防火墙规则移除未完成（请确认已允许管理员 UAC 弹窗，rc={res.returncode}）")
         if not remove_only and not fw["ok"]:
             raise RuntimeError(f"防火墙校验未全部通过（请确认已允许管理员 UAC 弹窗）: {fw['summary']}")
         return {"ok": True, "firewall": fw, "removed": remove_only}
@@ -586,40 +691,41 @@ def _apply_slot_firewall(slot: dict, slots_dir: str, *, remove_only: bool = Fals
 
 def _start_slot_desktop(state: PanelState, slot: dict) -> dict:
     sid = slot["id"]
-    rt = slot_watchdog.is_slot_running(sid, state.slots_dir)
-    if rt["running"]:
-        slot_watchdog.focus_slot_window(sid, state.slots_dir)
-        return {"ok": True, "focused": True, "message": "桌面端已在运行，已切回前台窗口"}
+    with state.get_slot_start_lock(sid):
+        rt = slot_watchdog.is_slot_running(sid, state.slots_dir)
+        if rt["running"]:
+            slot_watchdog.focus_slot_window(sid, state.slots_dir)
+            return {"ok": True, "focused": True, "message": "桌面端已在运行，已切回前台窗口"}
 
-    paths = config.slot_paths(sid, state.slots_dir)
-    if not os.path.exists(paths["exe_path"]):
-        raise RuntimeError("请先在概览台下载「官方桌面模板」，再同步并启动本槽位")
-    fw = slot_guard.check_slot_firewall(sid, int(slot["local_port"]), state.slots_dir)
-    if not fw["ok"]:
-        raise RuntimeError(f"Fail-Closed 拦截：请先施加防火墙死锁（{fw['summary']}）")
-    lk = slot_guard.get_lock_state(sid, state.slots_dir)
-    if lk["locked"]:
-        raise RuntimeError(f"Fail-Closed 拦截：槽位已拉闸锁定（{lk['reason']}），请先复检解锁")
+        paths = config.slot_paths(sid, state.slots_dir)
+        if not os.path.exists(paths["exe_path"]):
+            raise RuntimeError("请先在概览台下载「官方桌面模板」，再同步并启动本槽位")
+        fw = slot_guard.check_slot_firewall(sid, int(slot["local_port"]), state.slots_dir)
+        if not fw["ok"]:
+            raise RuntimeError(f"Fail-Closed 拦截：请先施加防火墙死锁（{fw['summary']}）")
+        lk = slot_guard.get_lock_state(sid, state.slots_dir)
+        if lk["locked"]:
+            raise RuntimeError(f"Fail-Closed 拦截：槽位已拉闸锁定（{lk['reason']}），请先复检解锁")
 
-    now = time.monotonic()
-    with state.lock:
-        prev_start = state.starting_slots.get(sid, 0.0)
-        if prev_start and (now - prev_start) < 20.0:
-            return {"ok": True, "starting": True, "message": "守护进程正在完成出口体检并启动窗口，请稍候，无需重复点击"}
-        state.starting_slots[sid] = now
-
-    kwargs: dict = {"cwd": config.REPO_ROOT}
-    if platform_util.IS_WINDOWS:
-        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    try:
-        proc = subprocess.Popen(
-            platform_util.build_internal_cmd("slot_watchdog", ["--slot", sid, "--slots-json", state.slots_json, "--slots-dir", state.slots_dir]),
-            **kwargs,
-        )
-    except Exception:
+        now = time.monotonic()
         with state.lock:
-            state.starting_slots.pop(sid, None)
-        raise
+            prev_start = state.starting_slots.get(sid, 0.0)
+            if prev_start and (now - prev_start) < 20.0:
+                return {"ok": True, "starting": True, "message": "守护进程正在完成出口体检并启动窗口，请稍候，无需重复点击"}
+            state.starting_slots[sid] = now
+
+        kwargs: dict = {"cwd": config.REPO_ROOT}
+        if platform_util.IS_WINDOWS:
+            kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            proc = subprocess.Popen(
+                platform_util.build_internal_cmd("slot_watchdog", ["--slot", sid, "--slots-json", state.slots_json, "--slots-dir", state.slots_dir]),
+                **kwargs,
+            )
+        except Exception:
+            with state.lock:
+                state.starting_slots.pop(sid, None)
+            raise
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
         rc = proc.poll()
@@ -638,13 +744,13 @@ def _start_slot_desktop(state: PanelState, slot: dict) -> dict:
 
 
 def _rogue_hunter_loop(state: PanelState) -> None:
-    """Ensure no SBClaude slot binary runs without an active watchdog or while locked."""
+    """Ensure no SBClaude slot binary (Desktop, CLI, or Fingerprint Browser) runs without an active watchdog or while locked."""
     while not state.stop_bg.wait(3.0):
         try:
             for slot in state.store.list_slots():
                 sid = slot["id"]
                 rt = slot_watchdog.is_slot_running(sid, state.slots_dir)
-                if not (rt["app_pids"] or rt["cli_pids"]):
+                if not (rt["app_pids"] or rt["cli_pids"] or rt["browser_pids"]):
                     continue
                 lk = slot_guard.get_lock_state(sid, state.slots_dir)
                 if lk["locked"] or not rt["watchdog_alive"]:
@@ -668,7 +774,8 @@ def _periodic_audit_loop(state: PanelState) -> None:
                 sid = slot["id"]
                 rt = slot_watchdog.is_slot_running(sid, state.slots_dir)
                 if rt["any_running"]:
-                    rep = slot_audit.run_deep_audit(slot, slots, slots_dir=state.slots_dir, store=state.store)
+                    with state.get_slot_probe_lock(sid):
+                        rep = slot_audit.run_deep_audit(slot, slots, slots_dir=state.slots_dir, store=state.store)
                     with state.lock:
                         state.last_audits[sid] = rep
                     slot_guard.append_slot_log(
@@ -761,7 +868,7 @@ def make_handler(state: PanelState):
         def _check_host(self) -> bool:
             host = (self.headers.get("Host") or "").strip().lower()
             if not host:
-                return True
+                return False
             if state.port > 0:
                 return host in (f"127.0.0.1:{state.port}", f"localhost:{state.port}")
             return host.split(":")[0] in ("127.0.0.1", "localhost")
@@ -776,6 +883,10 @@ def make_handler(state: PanelState):
             if state.port > 0 and parsed.port != state.port:
                 return False
             return True
+
+        def _check_api_token(self) -> bool:
+            tok = str(self.headers.get("X-SBClaude-Token") or "").strip()
+            return bool(tok) and hmac.compare_digest(tok, state.api_token)
 
         def _send_json(self, code: int, data: dict) -> None:
             raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -818,6 +929,7 @@ def make_handler(state: PanelState):
                     if html is None:
                         self.send_error(500, "UI index.html missing")
                         return
+                    html = html.replace(b"__SBCLAUDE_TOKEN__", state.api_token.encode("ascii"))
                     self._send_bytes(200, html, "text/html; charset=utf-8", no_store=True)
                     return
                 if path == "/ui/app.css":
@@ -863,7 +975,7 @@ def make_handler(state: PanelState):
                     self._send_json(200, {
                         "ok": True,
                         "app": "SBClaude",
-                        "version": "2.6.1",
+                        "version": "2.7.0",
                         "edition": "app" if config.IS_FROZEN else "lite",
                         "pid": os.getpid(),
                         "port": state.port,
@@ -1001,6 +1113,15 @@ def make_handler(state: PanelState):
             if not self._check_host() or not self._check_origin():
                 self._send_json(403, {"ok": False, "error": "Forbidden cross-origin or invalid Host request"})
                 return
+            if not self._check_api_token():
+                self._send_json(403, {"ok": False, "error": "Missing or invalid X-SBClaude-Token"})
+                return
+            cl_raw = int(self.headers.get("Content-Length") or "0")
+            if cl_raw > 0:
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                if "application/json" not in ctype:
+                    self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                    return
             path = urllib.parse.urlsplit(self.path).path
             try:
                 body = self._read_json(max_bytes=(subscription_store.MAX_SUB_BYTES + 65536) if path == "/api/subs/add" else 524288)
@@ -1017,12 +1138,28 @@ def make_handler(state: PanelState):
                     self._send_json(200, {"ok": True, "strict_mode": enabled})
                     return
 
+                if path == "/api/cowork/toggle":
+                    enabled = bool(body.get("enabled"))
+                    config.save_prefs({"disable_cowork": enabled}, path=state.prefs_json)
+                    updated_slots = 0
+                    for s in state.store.list_slots():
+                        p = config.slot_paths(s["id"], state.slots_dir)
+                        slot_guard.heal_slot_desktop_config(s, slots_dir=state.slots_dir, disable_cowork=enabled)
+                        if enabled:
+                            slot_guard.ensure_claude_code_blocker_file(p["user_data_dir"], disable_cowork=True)
+                        updated_slots += 1
+                    state.invalidate_slot_gate()
+                    self._send_json(200, {"ok": True, "disable_cowork": enabled, "updated_slots": updated_slots})
+                    return
+
                 if path == "/api/upgrade/safe":
                     with state.lock:
                         if state.upgrade_state.get("running") or state.dl_state.get("running") or state.cli_dl_state.get("running"):
                             raise RuntimeError("已有升级或下载任务在进行中，请稍候")
-                    mode, up_raw, ext_port = _resolve_proxy_source(state, body)
-                    target_sid = str(body.get("slot_id") or "").strip()
+                    proxy_sid = str(body.get("proxy_slot_id") or body.get("slot_id") or "").strip()
+                    sync_all = bool(body.get("sync_all", True))
+                    target_sid = "" if sync_all else str(body.get("slot_id") or "").strip()
+                    mode, up_raw, ext_port = _resolve_proxy_source(state, {"slot_id": proxy_sid} if proxy_sid else {})
                     include_cli = bool(body.get("include_cli", template_downloader.get_cli_template_info()["ready"]))
                     with state.lock:
                         state.upgrade_state = {"running": True, "stage": "checking", "message": "正在经独立代理检查官方最新版本...", "percent": 5, "ok": None}
@@ -1035,9 +1172,14 @@ def make_handler(state: PanelState):
                             chk = template_downloader.check_latest_template_version(mode=mode, upstream_raw=up_raw, external_port=ext_port)
                             slots_to_sync = [state.store.get(target_sid)] if target_sid else state.store.list_slots()
                             slots_to_sync = [s for s in slots_to_sync if s]
-                            all_synced = all(os.path.exists(config.slot_paths(s["id"], state.slots_dir)["exe_path"]) for s in slots_to_sync)
+                            latest_ver = str(chk.get("latest_version") or "")
+                            all_synced = all(
+                                os.path.exists(config.slot_paths(s["id"], state.slots_dir)["exe_path"])
+                                and (not latest_ver or _read_slot_desktop_version(s["id"], state.slots_dir) == latest_ver)
+                                for s in slots_to_sync
+                            )
                             if (not chk.get("update_available")) and (not include_cli) and (not body.get("force")) and all_synced:
-                                _set_u("done", f"当前已是官方最新版 v{chk['latest_version']}，无需停机升级 ✅", 100, ok=True)
+                                _set_u("done", f"全部 {len(slots_to_sync)} 个槽位均已是官方最新版 v{latest_ver}，无需停机升级 ✅", 100, ok=True)
                                 return
 
                             if chk.get("update_available") or body.get("force"):
@@ -1244,29 +1386,22 @@ def make_handler(state: PanelState):
                         prev_lk = slot_guard.get_lock_state(sid, state.slots_dir)
                         unlocked_attempt = bool(body.get("unlock") and prev_lk.get("locked"))
                         try:
-                            if unlocked_attempt:
-                                slot_guard.set_lock_state(sid, False, "用户复检请求解锁", slots_dir=state.slots_dir)
-                            gate = slot_guard.run_six_dim_gate(slot, all_slots, slots_dir=state.slots_dir, require_firewall=True, strict_mode=state.is_strict_mode())
-                            if unlocked_attempt and not gate.get("ok"):
-                                slot_guard.set_lock_state(
-                                    sid,
-                                    True,
-                                    prev_lk.get("reason") or "6 维复检未通过，维持 Fail-Closed 锁定",
-                                    slots_dir=state.slots_dir,
-                                )
+                            # Fail-Closed: NEVER unlock before the 6-dim gate succeeds!
+                            gate = slot_guard.run_six_dim_gate(
+                                slot,
+                                all_slots,
+                                slots_dir=state.slots_dir,
+                                require_firewall=True,
+                                strict_mode=state.is_strict_mode(),
+                                disable_cowork=state.is_disable_cowork(),
+                                ignore_lock_state=unlocked_attempt,
+                            )
+                            if unlocked_attempt and gate.get("ok"):
+                                slot_guard.set_lock_state(sid, False, "6 维复检全绿通过，已安全解锁", slots_dir=state.slots_dir)
                             with state.lock:
                                 state.last_gates[sid] = gate
                             state.invalidate_fw_cache(sid)
                             self._send_json(200, {"ok": True, "gate": gate})
-                        except Exception:
-                            if unlocked_attempt:
-                                slot_guard.set_lock_state(
-                                    sid,
-                                    True,
-                                    prev_lk.get("reason") or "6 维复检异常，维持 Fail-Closed 锁定",
-                                    slots_dir=state.slots_dir,
-                                )
-                            raise
                         finally:
                             if temp_br is not None:
                                 temp_br.shutdown_and_sever()

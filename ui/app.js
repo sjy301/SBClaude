@@ -1,5 +1,13 @@
-/* SBClaude v2.1 — Swiss Precision Light Studio Controller (100% Offline, Zero External Deps) */
+/* SBClaude v2.7 — Swiss Precision Light Studio Controller (100% Offline, Zero External Deps) */
 "use strict";
+
+const API_TOKEN = (function () {
+  const m = document.querySelector('meta[name="sbclaude-token"]');
+  const v = m ? String(m.getAttribute("content") || "").trim() : "";
+  return v && v !== "__SBCLAUDE_TOKEN__" ? v : "";
+})();
+
+const HOST_TUN_BYPASS_SNIPPET = "prepend-rules:\n  - PROCESS-NAME,cg-mihomo.exe,DIRECT\n  - PROCESS-NAME,cg-mihomo,DIRECT";
 
 const STATE = {
   data: null,
@@ -110,8 +118,8 @@ const BUILTIN_RULES_PREVIEW = [
   { group: "REJECT", kind: "防 QUIC / 全量 UDP 泄露", rule: "UDP / 443, STUN(3478/3479/5349/19302/19305) & NETWORK,UDP -> REJECT", desc: "全量封死 HTTP/3、WebRTC STUN 与一切裸 UDP 逃逸，强制走 TCP 隧道" },
   { group: "REJECT", kind: "防国内 DoH 绕过", rule: "dns.alidns.com, doh.pub, doh.360.cn, dns.pub -> REJECT", desc: "阻断应用内嵌国内 DoH 绕过远端 DNS 解析" },
   { group: "REJECT", kind: "防 IPv6 / CGNAT / 私网穿透", rule: "IP-CIDR6 ::/0, 2607:6bc0::/48, 100.64.0.0/10, RFC1918 -> REJECT", desc: "阻断 IPv6、CGNAT/Tailscale 与局域网私网侧信道回环探测" },
-  { group: "CLAUDE", kind: "Claude 专线域名", rule: "24 个 Anthropic/Claude 核心与遥测域名 -> CLAUDE-DEDICATED", desc: "claude.ai, anthropic.com, claudeusercontent.com 全量走专属落地" },
-  { group: "CLAUDE", kind: "Anthropic IP 段", rule: "160.79.104.0/21, 153.61.224.0/22 -> CLAUDE-DEDICATED", desc: "按目标 IPv4 CIDR 兜底，防止直连 IP 逃逸" },
+  { group: "CLAUDE", kind: "Claude 专线域名", rule: "40 个 2026 Anthropic/Claude 核心、风控与遥测域名 -> CLAUDE-DEDICATED", desc: "claude.ai, anthropic.com, claude.app, datadoghq.com, withpersona.com 等全量走专属落地" },
+  { group: "CLAUDE", kind: "Anthropic IP 段", rule: "160.79.104.0/21, 153.61.224.0/22, 153.61.208.0/20, 34.50.145.103/32 -> CLAUDE-DEDICATED", desc: "按目标 IPv4 CIDR 兜底，防止直连 IP 逃逸" },
   { group: "PROXY",  kind: "默认全量出口", rule: "MATCH -> SLOT-PROXY", desc: "其余所有常规域名同样锁定在当前槽位出口，杜绝分流不一致" },
 ];
 
@@ -225,7 +233,9 @@ function toast(msg, isErr = false) {
 }
 
 async function api(url, opts = {}) {
-  const res = await fetch(url, { headers: { "Content-Type": "application/json" }, ...opts });
+  const mergedHeaders = { "Content-Type": "application/json", ...(opts.headers || {}) };
+  if (API_TOKEN) mergedHeaders["X-SBClaude-Token"] = API_TOKEN;
+  const res = await fetch(url, { ...opts, headers: mergedHeaders });
   const j = await res.json().catch(() => ({}));
   if (!res.ok || j.ok === false) throw new Error(j.error || `请求失败 (${res.status})`);
   return j;
@@ -670,7 +680,7 @@ function renderOverviewHTML() {
   if (!s) {
     return `<div class="empty-state">
       <div style="display:flex;justify-content:center">${renderShieldRadarSVG("standby")}</div>
-      <h2>欢迎使用 SBClaude v2.6 本地安全网络工作台</h2>
+      <h2>欢迎使用 SBClaude v2.7 本地安全网络工作台</h2>
       <p>为每个 Claude 桌面版与付费 CLI 提供独立沙箱、独立本地代理与内核级数学补集防火墙死锁。支持「自建直连」「住宅 IP + 订阅中转」「机场单节点直连锁 IP」，100% 离线安全运行。</p>
       <div class="action-bar" style="justify-content:center">
         <button class="btn primary" onclick="openSlotModal(null)">+ 新建首个隔离账号</button>
@@ -759,7 +769,24 @@ function renderOverviewHTML() {
 
     ${hostResCount > 0 ? `<div class="callout warn">
       <div><strong>🧹 检测到本机存在 ${hostResCount} 处旧 Claude 全局登录/配置残留：</strong>如果之前裸连用过或旧号被封，建议先安全归档清理再继续，避免新号被旧记录关联。</div>
-      <button class="btn sm primary" onclick="jumpToSlotCleanup('${esc(s.id)}', 'host')">🧹 前往清理</button>
+      <button class="btn sm primary" onclick="jumpToSlotCleanup('${escJs(s.id)}', 'host')">🧹 前往清理</button>
+    </div>` : ""}
+
+    ${d.host_tun_detected ? `<div class="callout warn">
+      <div>
+        <strong>🛡️ 检测到宿主机已开启 Clash/Mihomo TUN 虚拟网卡（${esc(d.host_route_ip || "198.18.x.x")}）：</strong>
+        为防止 SBClaude 独立内核 <code>cg-mihomo</code> 拨号被宿主机 TUN 截胡套娃（触发 TLS EOF 或跨号借道），请在宿主机 Clash Verge 的「全局扩展配置 (Merge)」放行 <code>cg-mihomo</code> 直连。
+      </div>
+      <div class="action-bar" style="gap:6px">
+        <button class="btn sm primary" onclick="copyText(HOST_TUN_BYPASS_SNIPPET, '已复制宿主机 TUN 防套娃放行规则 ✅')">📋 复制防套娃规则</button>
+        <button class="btn sm soft" onclick="viewClashTemplate('Merge.yaml')">查看完整 Merge.yaml</button>
+      </div>
+    </div>` : ""}
+
+    ${(s.external_mcp_warnings && s.external_mcp_warnings.length) ? `<div class="callout info">
+      <div>
+        <strong>🔌 外部 MCP 程序安全提示：</strong>检测到本槽位配置了指向全局环境的 MCP 服务（<code>${esc(s.external_mcp_warnings.join("、"))}</code>）。SBClaude 已自动为其注入全套 20 项代理变量并开启 4.5 秒进程树抓流监控，但全局程序不受单文件防火墙死锁约束，建议仅启用受信任的 MCP。
+      </div>
     </div>` : ""}
 
     <!-- Top Asymmetric 12-Col Hero Bento -->
@@ -1331,7 +1358,7 @@ function renderRoutesIpsTab(rt) {
               </div>
               <div class="route-card-foot">
                 <span class="card-sub mono route-card-up" title="${esc(b.upstream_display || "")}">${esc(b.upstream_display || "")}</span>
-                <button class="btn xs soft" onclick="probeRoute('slot','${esc(b.slot_id)}')">🔍 实测在线</button>
+                <button class="btn xs soft" onclick="probeRoute('slot','${escJs(b.slot_id)}')">🔍 实测在线</button>
               </div>
             </div>`;
           }).join("")}
@@ -1372,9 +1399,9 @@ function renderRoutesIpsTab(rt) {
                 ${it.expire_at ? `<span class="badge ${expD !== null && expD <= 7 ? "rose" : ""}">到期 ${esc(it.expire_at)}</span>` : ""}
               </div>
               <div class="action-bar" style="margin-top:4px">
-                <button class="btn xs primary" onclick="bindPoolToNewSlot('${esc(it.id)}')">⚡ 一键绑定到新账号</button>
-                <button class="btn xs soft" onclick="probeRoute('pool','${esc(it.id)}')">探针测试</button>
-                <button class="btn xs danger-soft" style="margin-left:auto" onclick="removePoolItem('${esc(it.id)}')">移出</button>
+                <button class="btn xs primary" onclick="bindPoolToNewSlot('${escJs(it.id)}')">⚡ 一键绑定到新账号</button>
+                <button class="btn xs soft" onclick="probeRoute('pool','${escJs(it.id)}')">探针测试</button>
+                <button class="btn xs danger-soft" style="margin-left:auto" onclick="removePoolItem('${escJs(it.id)}')">移出</button>
               </div>
             </div>`;
           }).join("")}
@@ -1417,9 +1444,9 @@ function renderRoutesSubsTab(subs) {
             <div class="prog-bar"><div style="width:${Math.min(100, Number(ui.used_pct || 0))}%"></div></div>
           </div>` : ""}
           <div class="action-bar" style="margin-top:auto">
-            ${sb.source_type === "url" ? `<button class="btn xs soft" onclick="refreshSub('${esc(sb.id)}')">🔄 更新</button>` : ""}
-            ${!sb.active ? `<button class="btn xs soft" onclick="setActiveSub('${esc(sb.id)}')">设为当前</button>` : ""}
-            <button class="btn xs danger-soft" style="margin-left:auto" onclick="removeSub('${esc(sb.id)}')">移除</button>
+            ${sb.source_type === "url" ? `<button class="btn xs soft" onclick="refreshSub('${escJs(sb.id)}')">🔄 更新</button>` : ""}
+            ${!sb.active ? `<button class="btn xs soft" onclick="setActiveSub('${escJs(sb.id)}')">设为当前</button>` : ""}
+            <button class="btn xs danger-soft" style="margin-left:auto" onclick="removeSub('${escJs(sb.id)}')">移除</button>
           </div>
         </div>`;
       }).join("")}
@@ -1437,7 +1464,7 @@ function renderRoutesSubsTab(subs) {
         </div>
         <div class="action-bar">
           <input id="subNodeSearchInput" style="padding:6px 10px;border:1px solid var(--border-strong);border-radius:9px;font-size:12px;width:168px" placeholder="搜索节点名/协议..." value="${esc(STATE.nodeQuery)}" oninput="onSubNodeQueryInput(this.value)" />
-          <button class="btn sm blue" id="btnTestSubLat" onclick="testSubLatency('${esc(activeSub.id)}')">⚡ 全节点测速</button>
+          <button class="btn sm blue" id="btnTestSubLat" onclick="testSubLatency('${escJs(activeSub.id)}')">⚡ 全节点测速</button>
         </div>
       </div>
 
@@ -1689,8 +1716,15 @@ function renderNetDefenseTab(s) {
       <div class="setting-list" style="margin-bottom:16px">
         <div class="setting-row">
           <div>
+            <div class="setting-label">默认禁用 Cowork 虚拟机与宿主机浏览器桥接（推荐开启）</div>
+            <div class="setting-desc">防止 Claude 桌面版内置 Cowork/VM/Chrome 扩展绕过代理直连宿主机；桌面内置 Code 已占位锁死，付费写代码请使用本槽位受保护 CLI 终端</div>
+          </div>
+          <button class="switch-btn ${d.disable_cowork !== false ? "on" : ""}" onclick="toggleDisableCowork()" aria-label="切换默认禁用 Cowork"></button>
+        </div>
+        <div class="setting-row">
+          <div>
             <div class="setting-label">严格拦截模式（Strict Fail-Closed）</div>
-            <div class="setting-desc">开启后，宿主机系统时区不匹配或存在旧 Claude 残留时，启动门禁将直接硬拦截</div>
+            <div class="setting-desc">开启后，宿主机系统时区不匹配、出口归属地不明或存在旧 Claude 残留时，启动门禁将直接硬拦截</div>
           </div>
           <button class="switch-btn ${d.strict_mode ? "on" : ""}" onclick="toggleStrictMode()" aria-label="切换严格模式"></button>
         </div>
@@ -1744,10 +1778,14 @@ function renderNetHostTab(s) {
           <button class="btn sm primary" onclick="flushDnsCache()">🔄 一键刷新本机 DNS</button>
         </div>
         <div class="setting-list">
-          <div class="setting-row"><span class="card-sub">本机活跃网卡路由 IP</span><strong class="mono">${esc(d.host_route_ip || "检测中")}</strong></div>
+          <div class="setting-row"><span class="card-sub">本机活跃网卡路由 IP</span><strong class="mono">${esc(d.host_route_ip || "检测中")} ${d.host_tun_detected ? `<span class="badge claude" style="margin-left:6px">检测到 TUN</span>` : ""}</strong></div>
           <div class="setting-row"><span class="card-sub">本地保护台监听地址</span><strong class="mono">${esc(String(d.panel_url || "http://127.0.0.1:18865/").replace(/^https?:\/\//, "").replace(/\/$/, ""))}</strong></div>
           <div class="setting-row"><span class="card-sub">内置 Mihomo 引擎</span><span class="badge ${d.mihomo_ready ? "teal" : "claude"}">${d.mihomo_ready ? "✓ 已就绪" : "未检测到 Mihomo（可用桥接/外部端口）"}</span></div>
         </div>
+        ${d.host_tun_detected ? `<div class="callout warn" style="margin-top:12px;margin-bottom:0">
+          <div><strong>宿主机 TUN 防套娃提示：</strong>建议在宿主机 Clash Verge 的 Merge 覆写中放行 <code>cg-mihomo</code> 直连。</div>
+          <button class="btn xs primary" onclick="copyText(HOST_TUN_BYPASS_SNIPPET, '已复制宿主机 TUN 防套娃放行规则 ✅')">📋 复制规则</button>
+        </div>` : ""}
       </div>
 
       <div class="card">
@@ -2006,7 +2044,7 @@ function renderGuideHTML() {
       <div class="card">
         <h3 class="card-title" style="margin-bottom:10px">🛡️ 内置系统自适应指纹浏览器 vs AdsPower</h3>
         <div class="table-wrap"><table class="data-tbl">
-          <thead><tr><th>防护项</th><th>SBClaude 内置 (v2.6)</th><th>AdsPower 等专业浏览器</th></tr></thead>
+          <thead><tr><th>防护项</th><th>SBClaude 内置 (v2.7)</th><th>AdsPower 等专业浏览器</th></tr></thead>
           <tbody>
             <tr><td>代理 / 远程 DNS / WebRTC / QUIC 隔离</td><td><span class="badge teal">完整支持（启动自动验 ip.net.coffee）</span></td><td><span class="badge teal">完整支持</span></td></tr>
             <tr><td>独立 Cookie 与注册失败一键清零重来</td><td><span class="badge teal">独立 browser-data + 一键清空换新指纹</span></td><td><span class="badge teal">每环境独立</span></td></tr>
@@ -2021,12 +2059,12 @@ function renderGuideHTML() {
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">🖥️ 坦诚对照：SBClaude v2.6 vs 独立虚拟机 (VM)</h3>
+          <h3 class="card-title">🖥️ 坦诚对照：SBClaude v2.7 vs 独立虚拟机 (VM)</h3>
           <div class="card-sub">在不装高危内核驱动的前提下把用户态隔离做到极限，同时如实标注硬件边界</div>
         </div>
       </div>
       <div class="table-wrap"><table class="data-tbl">
-        <thead><tr><th>隔离维度</th><th>SBClaude v2.6（当前）</th><th>独立虚拟机 (VM)</th></tr></thead>
+        <thead><tr><th>隔离维度</th><th>SBClaude v2.7（当前）</th><th>独立虚拟机 (VM)</th></tr></thead>
         <tbody>
           <tr><td>网络出口 / 防火墙补集死锁 / IPv6·UDP·QUIC·国内 DoH 拦截</td><td><span class="badge teal">与 VM 同级</span>（仅放行专属端口，异常即强杀）</td><td><span class="badge teal">独立虚拟网卡</span></td></tr>
           <tr><td>桌面端 + 付费 CLI + 指纹浏览器全链路实时抓流监控</td><td><span class="badge teal">已覆盖全部 3 类进程</span>（异常秒杀拉闸）</td><td><span class="badge teal">整机隔离</span></td></tr>
@@ -3573,16 +3611,25 @@ async function toggleStrictMode() {
   try { const r = await api("/api/strict_mode/toggle", { method: "POST", body: JSON.stringify({ enabled: !cur }) }); toast(r.strict_mode ? "已开启严格拦截模式" : "已关闭严格拦截模式"); refreshAll(); }
   catch (e) { toast(e.message, true); }
 }
+async function toggleDisableCowork() {
+  const cur = STATE.data ? (STATE.data.disable_cowork !== false) : true;
+  if (cur && !confirm("确认关闭「默认禁用 Cowork 与宿主机浏览器桥接」？\nCowork 会启动独立虚拟机或调用宿主机浏览器，可能绕过隔离代理并增加风控风险；若仅需写代码请使用本槽位受保护 CLI 终端。")) return;
+  try {
+    const r = await api("/api/cowork/toggle", { method: "POST", body: JSON.stringify({ enabled: !cur }) });
+    toast(r.disable_cowork ? `已开启默认禁用 Cowork 并同步 ${r.updated_slots || 0} 个槽位 ✅` : "已允许 Cowork（已生成的只读占位目录需手动移除方可使用）");
+    refreshAll();
+  } catch (e) { toast(e.message, true); }
+}
 async function emergencyKillAll() {
   if (!confirm("确认立即触发紧急拉闸？将强杀所有运行中的受保护桌面端/CLI 并锁定全部槽位。")) return;
   try { const r = await api("/api/emergency/kill_all", { method: "POST", body: "{}" }); toast(`紧急拉闸完成，已锁定 ${(r.locked_slots || []).length} 个槽位 🔒`); refreshAll(); }
   catch (e) { toast(e.message, true); }
 }
 async function runSafeUpgrade() {
-  if (!confirm("确认执行一键安全升级？将经独立代理检查官方新版、验签下载、停机同步副本并自动重锁防火墙。")) return;
+  if (!confirm("确认执行一键安全升级全部槽位？将经当前槽位独立代理检查官方新版、验签下载、停机同步全部槽位副本并自动重锁防火墙。")) return;
   const cur = activeSlot();
   try {
-    await api("/api/upgrade/safe", { method: "POST", body: JSON.stringify(cur ? { slot_id: cur.id } : {}) });
+    await api("/api/upgrade/safe", { method: "POST", body: JSON.stringify({ proxy_slot_id: cur ? cur.id : "", sync_all: true }) });
     toast("安全升级任务已启动，正在实时同步进度...");
     await refreshAll();
     scheduleNextPoll();
