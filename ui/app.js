@@ -28,6 +28,8 @@ const STATE = {
   clashTplContent: "",
   inputs: { cliCwd: "", uriVal: "" },
   busyQuotaSlots: new Set(),
+  busyOps: {},
+  pollTimer: null,
   prevDlRunning: false,
   prevCliDlRunning: false,
   fwAutoPrompted: new Set(),
@@ -249,6 +251,63 @@ function selectSlot(sid) {
   fetchViewSupplements();
 }
 
+function getSlotBusy(s) {
+  if (!s) return null;
+  const local = STATE.busyOps[s.id];
+  if (local) {
+    if (Date.now() - local.ts > 26000) {
+      delete STATE.busyOps[s.id];
+    } else if (local.kind === "desktop" && s.runtime && s.runtime.running) {
+      delete STATE.busyOps[s.id];
+    } else if (local.kind === "stop" && s.runtime && !s.runtime.any_running) {
+      delete STATE.busyOps[s.id];
+    } else {
+      return local;
+    }
+  }
+  if (s.starting && !(s.runtime && s.runtime.running)) {
+    return { kind: "desktop", label: "正在校验 6 维门禁并拉起 Claude 桌面端…" };
+  }
+  return null;
+}
+
+function setSlotBusy(sid, kind, label) {
+  if (!sid) return;
+  if (!kind) delete STATE.busyOps[sid];
+  else STATE.busyOps[sid] = { kind, label: label || "处理中…", ts: Date.now() };
+  renderCurrentView();
+  scheduleNextPoll();
+}
+
+function hasFastPollActivity() {
+  const d = STATE.data || {};
+  const dl = d.download_state || {};
+  const cdl = d.cli_download_state || {};
+  const upg = d.upgrade_state || {};
+  if (dl.running || cdl.running || upg.running || STATE.autoPrepareRunning || STATE.checkingSlotId) return true;
+  if (Object.keys(STATE.busyOps).length > 0) return true;
+  return Boolean((d.slots || []).some(s => s && s.starting));
+}
+
+function scheduleNextPoll() {
+  if (STATE.pollTimer) clearTimeout(STATE.pollTimer);
+  const ms = hasFastPollActivity() ? 1200 : 5500;
+  STATE.pollTimer = setTimeout(async () => {
+    await refreshAll(true);
+    scheduleNextPoll();
+  }, ms);
+}
+
+function renderProgressBlock(st, titlePrefix) {
+  const pct = Math.max(3, Math.min(100, Number(st.percent || 5)));
+  const msg = st.message || "处理中...";
+  return `<div class="prog-meta">
+    <span style="display:inline-flex;align-items:center;gap:7px"><span class="btn-spin" style="color:var(--blue)"></span><span>${titlePrefix ? esc(titlePrefix) + "：" : ""}${esc(msg)}</span></span>
+    <span class="prog-pct">${pct}%</span>
+  </div>
+  <div class="prog-bar active"><div style="width:${pct}%"></div></div>`;
+}
+
 async function refreshAll(silent = false) {
   try {
     const prevDl = STATE.prevDlRunning;
@@ -292,6 +351,7 @@ async function refreshAll(silent = false) {
         }
       }
     }
+    if (!silent) scheduleNextPoll();
   } catch (e) {
     if (!silent) toast("连接保护台失败：" + e.message, true);
   }
@@ -374,19 +434,33 @@ function updateTopChrome() {
   }
 
   const upg = d.upgrade_state || {};
-  document.getElementById("btnSafeUpgTop").disabled = Boolean(upg.running);
+  const dl = d.download_state || {};
+  const cdl = d.cli_download_state || {};
+  const upgBtn = document.getElementById("btnSafeUpgTop");
+  if (upgBtn) {
+    upgBtn.disabled = Boolean(upg.running);
+    upgBtn.classList.toggle("is-busy", Boolean(upg.running));
+    upgBtn.innerHTML = upg.running
+      ? `<span class="btn-spin"></span><span>升级中 ${Math.max(3, Number(upg.percent || 5))}%</span>`
+      : `<svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg><span>安全升级</span>`;
+  }
   const upgBanner = document.getElementById("globalUpgradeBanner");
+  const banners = [];
   if (upg.running || (upg.stage && upg.stage !== "idle" && upg.message)) {
     const cls = upg.ok === false ? "err" : (upg.ok === true ? "ok" : "info");
-    upgBanner.innerHTML = `<div class="callout ${cls}">
+    banners.push(`<div class="callout ${cls}">
       <div style="flex:1">
-        <strong>安全升级：${esc(upg.message || "")}</strong>
-        ${upg.running ? `<div class="prog-bar"><div style="width:${Number(upg.percent || 10)}%"></div></div>` : ""}
+        ${upg.running ? renderProgressBlock(upg, "安全升级") : `<strong>安全升级：${esc(upg.message || "")}</strong>`}
       </div>
-    </div>`;
-  } else {
-    upgBanner.innerHTML = "";
+    </div>`);
   }
+  if (dl.running) {
+    banners.push(`<div class="callout info"><div style="flex:1">${renderProgressBlock(dl, "下载官方桌面母版")}</div></div>`);
+  }
+  if (cdl.running) {
+    banners.push(`<div class="callout info"><div style="flex:1">${renderProgressBlock(cdl, "下载官方 Claude Code CLI")}</div></div>`);
+  }
+  upgBanner.innerHTML = banners.join("");
 }
 
 function renderCurrentView() {
@@ -574,14 +648,18 @@ function renderOverviewHTML() {
   }
 
   const diag = (STATE.diagnosis && STATE.diagnosis.slot_id === s.id) ? STATE.diagnosis : null;
-  const isCheckingNow = STATE.checkingSlotId === s.id || STATE.fixingNow || (STATE.autoPrepareRunning && STATE.selectedSlotId === s.id);
+  const busyOp = getSlotBusy(s);
+  const isCheckingNow = Boolean(busyOp) || STATE.checkingSlotId === s.id || STATE.fixingNow || (STATE.autoPrepareRunning && STATE.selectedSlotId === s.id);
   const purityRisk = Boolean(s.last_purity && s.last_purity.grade === "risk");
   const gateFailed = Boolean(s.last_gate && s.last_gate.ok === false);
   const gatePassed = Boolean(s.last_gate && s.last_gate.ok === true);
 
   let stateKind = "standby";
   let stateLabel = "待检测 · 点击 6 维复检";
-  if (isCheckingNow) {
+  if (busyOp) {
+    stateKind = "checking";
+    stateLabel = busyOp.label;
+  } else if (isCheckingNow) {
     stateKind = "checking";
     stateLabel = "检测中 · 扫描链路与防护...";
   } else if (s.lock_state.locked) {
@@ -693,18 +771,31 @@ function renderOverviewHTML() {
 
         <!-- Primary Action Row -->
         <div class="action-bar">
-          ${s.runtime.running
-            ? `<button class="btn teal" onclick="startDesktop('${esc(s.id)}')">切回桌面窗口</button>`
-            : `<button class="btn primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || s.lock_state.locked) ? "disabled" : ""}>${!s.firewall.ok && s.exe_ready ? "🧱 施加死锁并启动桌面端" : "🚀 安全启动桌面端"}</button>`}
-          ${s.runtime.any_running ? `<button class="btn danger-soft" onclick="stopSlot('${esc(s.id)}')">⏹ 停止本槽位</button>` : ""}
-          <button class="btn soft" onclick="launchCliPrompt('${esc(s.id)}')" ${s.lock_state.locked ? "disabled" : ""}>&gt;_ 启动 CLI</button>
+          ${busyOp && busyOp.kind === "desktop"
+            ? `<button class="btn primary is-busy" disabled><span class="btn-spin"></span><span>正在打开桌面端…</span></button>`
+            : (s.runtime.running
+              ? `<button class="btn teal" onclick="startDesktop('${esc(s.id)}')" ${busyOp ? "disabled" : ""}>切回桌面窗口</button>`
+              : `<button class="btn primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || s.lock_state.locked || Boolean(busyOp)) ? "disabled" : ""}>${!s.firewall.ok && s.exe_ready ? "🧱 施加死锁并启动桌面端" : "🚀 安全启动桌面端"}</button>`)}
+          ${(s.runtime.any_running || (busyOp && busyOp.kind === "stop"))
+            ? `<button class="btn danger-soft ${busyOp && busyOp.kind === "stop" ? "is-busy" : ""}" onclick="stopSlot('${esc(s.id)}')" ${busyOp && busyOp.kind === "stop" ? "disabled" : ""}>${busyOp && busyOp.kind === "stop" ? `<span class="btn-spin"></span><span>停止中…</span>` : "⏹ 停止本槽位"}</button>`
+            : ""}
+          <button class="btn soft ${busyOp && busyOp.kind === "cli" ? "is-busy" : ""}" onclick="launchCliPrompt('${esc(s.id)}')" ${(s.lock_state.locked || Boolean(busyOp)) ? "disabled" : ""}>${busyOp && busyOp.kind === "cli" ? `<span class="btn-spin"></span><span>打开 CLI 中…</span>` : "&gt;_ 启动 CLI"}</button>
           <span class="split-group">
-            <button class="btn soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')" title="打开本账号系统自适应指纹浏览器，并加载 ip.net.coffee 验收网络与指纹（不自动打开 claude.ai）">🛡️ 指纹浏览器</button>
+            <button class="btn soft split-left ${busyOp && busyOp.kind === "browser" ? "is-busy" : ""}" onclick="openIsolatedBrowser('${esc(s.id)}')" ${busyOp ? "disabled" : ""} title="打开本账号系统自适应指纹浏览器，并加载 ip.net.coffee 验收网络与指纹（不自动打开 claude.ai）">${busyOp && busyOp.kind === "browser" ? `<span class="btn-spin"></span><span>正在打开浏览器…</span>` : "🛡️ 指纹浏览器"}</button>
             <button class="btn soft split-mid" onclick="openFingerprintModal('${esc(s.id)}')" title="查看/切换指纹档案与内核，或注册失败一键清空重来">${GEAR_ICON_SVG}</button>
             <button class="btn soft split-right" onclick="openAdsPower('${esc(s.id)}')">AdsPower</button>
           </span>
-          <button class="btn soft" onclick="checkSlot('${esc(s.id)}', false)">6 维门禁复检</button>
+          <button class="btn soft" onclick="checkSlot('${esc(s.id)}', false)" ${isCheckingNow ? "disabled" : ""}>${STATE.checkingSlotId === s.id ? `<span class="btn-spin"></span><span>复检中…</span>` : "6 维门禁复检"}</button>
         </div>
+
+        ${busyOp ? `<div class="launch-banner">
+          <div class="launch-banner-row">
+            <span class="btn-spin"></span>
+            <span>${esc(busyOp.label)}</span>
+            <span class="launch-banner-sub">请稍候，无需重复点击</span>
+          </div>
+          <div class="prog-bar indeterminate"><div></div></div>
+        </div>` : ""}
 
         <!-- NEW: Detect & One-Click Auto-Fix Card -->
         <div class="autofix-box ${diagHealthy ? "healthy" : "issues"}">
@@ -797,8 +888,12 @@ function renderOverviewHTML() {
           <h3 class="card-title">官方 Claude 客户端安全下载与更新中心</h3>
           <div class="card-sub">全程经当前槽位独立住宅代理拉取官方包并校验数字签名，绿色解压不污染系统盘</div>
         </div>
-        <button class="btn sm primary" onclick="runSafeUpgrade()" ${((d.upgrade_state && d.upgrade_state.running) || dl.running) ? "disabled" : ""}>${(d.upgrade_state && d.upgrade_state.running) ? "升级中..." : "⬆️ 一键安全升级全部"}</button>
+        <button class="btn sm primary ${(d.upgrade_state && d.upgrade_state.running) ? "is-busy" : ""}" onclick="runSafeUpgrade()" ${((d.upgrade_state && d.upgrade_state.running) || dl.running) ? "disabled" : ""}>${(d.upgrade_state && d.upgrade_state.running) ? `<span class="btn-spin"></span><span>升级中 ${Math.max(3, Number(d.upgrade_state.percent || 5))}%</span>` : "⬆️ 一键安全升级全部"}</button>
       </div>
+
+      ${(d.upgrade_state && d.upgrade_state.running) ? `<div class="callout info" style="margin-bottom:12px">
+        <div style="flex:1">${renderProgressBlock(d.upgrade_state, "一键安全升级进行中")}</div>
+      </div>` : ""}
 
       <div class="callout warn">
         <div>
@@ -813,11 +908,12 @@ function renderOverviewHTML() {
             <strong>Claude 桌面版程序（绿色母版 · 下载一次多号复用）</strong>
             <span class="badge ${tpl.ready ? "teal" : "claude"}">${tpl.ready ? ("母版就绪 v" + esc(tpl.version || "?")) : "尚未下载母版"}</span>
           </div>
-          <div class="card-sub">${dl.running ? esc(dl.message) : (tpl.ready ? (s.exe_ready ? `当前账号已同步专属锁墙副本 ${esc(s.exe_name)}` : "母版已就绪，点右侧同步到当前账号") : "首次使用请先点此下载官方桌面版母版；下载完成后会自动为每个账号复制独立锁墙副本")}</div>
-          ${dl.running ? `<div class="prog-bar"><div style="width:${Number(dl.percent || 5)}%"></div></div>` : ""}
+          ${dl.running
+            ? renderProgressBlock(dl, "")
+            : `<div class="card-sub">${tpl.ready ? (s.exe_ready ? `当前账号已同步专属锁墙副本 ${esc(s.exe_name)}` : "母版已就绪，点右侧同步到当前账号") : "首次使用请先点此下载官方桌面版母版；下载完成后会自动为每个账号复制独立锁墙副本"}</div>`}
           <div class="action-bar">
-            <button class="btn sm primary" onclick="downloadDesktopTemplate()" ${dl.running ? "disabled" : ""}>⬇️ 下载 / 更新桌面版</button>
-            <button class="btn sm soft" onclick="rebuildSlotDesktop('${esc(s.id)}')" ${!tpl.ready ? "disabled" : ""}>同步到当前账号</button>
+            <button class="btn sm primary ${dl.running ? "is-busy" : ""}" onclick="downloadDesktopTemplate()" ${dl.running ? "disabled" : ""}>${dl.running ? `<span class="btn-spin"></span><span>下载中 ${Math.max(3, Number(dl.percent || 5))}%</span>` : "⬇️ 下载 / 更新桌面版"}</button>
+            <button class="btn sm soft ${busyOp && busyOp.kind === "sync" ? "is-busy" : ""}" onclick="rebuildSlotDesktop('${esc(s.id)}')" ${(!tpl.ready || dl.running || (busyOp && busyOp.kind === "sync")) ? "disabled" : ""}>${busyOp && busyOp.kind === "sync" ? `<span class="btn-spin"></span><span>同步中…</span>` : "同步到当前账号"}</button>
           </div>
         </div>
 
@@ -826,11 +922,12 @@ function renderOverviewHTML() {
             <strong>Claude Code 命令行工具（仅 Pro / Max / API 付费账号按需下载）</strong>
             <span class="badge ${cliTpl.ready ? "teal" : ""}">${cliTpl.ready ? ("母版就绪 v" + esc(cliTpl.version || "?")) : "按需下载"}</span>
           </div>
-          <div class="card-sub">${cdl.running ? esc(cdl.message) : (cliTpl.ready ? (s.cli_ready ? `当前账号已锁墙 ${esc(s.cli_exe_name)}` : "母版已就绪，点右侧同步到当前账号") : "免费版用户无需下载；付费用户在终端写代码时必须从此下载，防止普通命令行裸连封号")}</div>
-          ${cdl.running ? `<div class="prog-bar"><div style="width:${Number(cdl.percent || 5)}%"></div></div>` : ""}
+          ${cdl.running
+            ? renderProgressBlock(cdl, "")
+            : `<div class="card-sub">${cliTpl.ready ? (s.cli_ready ? `当前账号已锁墙 ${esc(s.cli_exe_name)}` : "母版已就绪，点右侧同步到当前账号") : "免费版用户无需下载；付费用户在终端写代码时必须从此下载，防止普通命令行裸连封号"}</div>`}
           <div class="action-bar">
-            <button class="btn sm soft" onclick="downloadCliTemplate()" ${cdl.running ? "disabled" : ""}>⬇️ 下载 / 更新命令行</button>
-            <button class="btn sm ghost" onclick="syncSlotCli('${esc(s.id)}')" ${!cliTpl.ready ? "disabled" : ""}>同步到当前账号</button>
+            <button class="btn sm soft ${cdl.running ? "is-busy" : ""}" onclick="downloadCliTemplate()" ${cdl.running ? "disabled" : ""}>${cdl.running ? `<span class="btn-spin"></span><span>下载中 ${Math.max(3, Number(cdl.percent || 5))}%</span>` : "⬇️ 下载 / 更新命令行"}</button>
+            <button class="btn sm ghost" onclick="syncSlotCli('${esc(s.id)}')" ${(!cliTpl.ready || cdl.running) ? "disabled" : ""}>同步到当前账号</button>
           </div>
         </div>
       </div>
@@ -953,7 +1050,8 @@ function renderSingleAccountCard(s) {
   const cc = geo.countryCode || "";
   const expDays = daysUntil(s.expire_at);
   const initial = (s.name || s.id || "C").trim().slice(0, 1).toUpperCase();
-  const cardCls = s.lock_state.locked ? "locked" : (s.runtime.any_running ? "running" : "");
+  const busyOp = getSlotBusy(s);
+  const cardCls = s.lock_state.locked ? "locked" : (busyOp ? "starting" : (s.runtime.any_running ? "running" : ""));
   const fhPct = q.five_hour_pct;
   const sdPct = q.seven_day_pct;
   const isBusyQ = STATE.busyQuotaSlots.has(s.id);
@@ -961,13 +1059,13 @@ function renderSingleAccountCard(s) {
   return `<div class="acct-card ${cardCls}">
     <div class="acct-top">
       <div class="acct-identity">
-        <div class="acct-avatar ${s.runtime.any_running ? "running" : ""}">${esc(initial)}</div>
+        <div class="acct-avatar ${busyOp ? "starting" : (s.runtime.any_running ? "running" : "")}">${esc(initial)}</div>
         <div>
           <div class="acct-name-row">
             <span class="acct-name">${esc(s.name)}</span>
             ${s.is_default ? `<span class="badge teal">默认主槽</span>` : ""}
-            <span class="badge ${s.runtime.any_running ? "teal" : (s.lock_state.locked ? "rose" : "")}">
-              ${s.lock_state.locked ? "已拉闸" : (s.runtime.any_running ? "运行中" : "已隔离待命")}
+            <span class="badge ${busyOp ? "blue" : (s.runtime.any_running ? "teal" : (s.lock_state.locked ? "rose" : ""))}">
+              ${busyOp ? "启动/处理中…" : (s.lock_state.locked ? "已拉闸" : (s.runtime.any_running ? "运行中" : "已隔离待命"))}
             </span>
             <span class="badge ${s.logged_in.logged_in ? "teal" : "claude"}">${s.logged_in.logged_in ? "身份已登录" : "待登录"}</span>
             ${acct.plan_label ? `<span class="badge dark">${esc(acct.plan_label)}</span>` : ""}
@@ -1025,13 +1123,17 @@ function renderSingleAccountCard(s) {
     </div>
 
     <div class="action-bar">
-      ${s.runtime.running
-        ? `<button class="btn sm teal" onclick="startDesktop('${esc(s.id)}')">桌面端 (运行中)</button>`
-        : `<button class="btn sm primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || s.lock_state.locked) ? "disabled" : ""}>${!s.firewall.ok && s.exe_ready ? "🧱 上锁并启动" : "桌面端"}</button>`}
-      ${s.runtime.any_running ? `<button class="btn sm danger-soft" onclick="stopSlot('${esc(s.id)}')">⏹ 停止</button>` : ""}
-      <button class="btn sm soft" onclick="launchCliPrompt('${esc(s.id)}')" ${s.lock_state.locked ? "disabled" : ""}>&lt;&gt; 命令行</button>
+      ${busyOp && busyOp.kind === "desktop"
+        ? `<button class="btn sm primary is-busy" disabled><span class="btn-spin"></span><span>打开中…</span></button>`
+        : (s.runtime.running
+          ? `<button class="btn sm teal" onclick="startDesktop('${esc(s.id)}')" ${busyOp ? "disabled" : ""}>桌面端 (运行中)</button>`
+          : `<button class="btn sm primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || s.lock_state.locked || Boolean(busyOp)) ? "disabled" : ""}>${!s.firewall.ok && s.exe_ready ? "🧱 上锁并启动" : "桌面端"}</button>`)}
+      ${(s.runtime.any_running || (busyOp && busyOp.kind === "stop"))
+        ? `<button class="btn sm danger-soft ${busyOp && busyOp.kind === "stop" ? "is-busy" : ""}" onclick="stopSlot('${esc(s.id)}')" ${busyOp && busyOp.kind === "stop" ? "disabled" : ""}>${busyOp && busyOp.kind === "stop" ? `<span class="btn-spin"></span><span>停止中…</span>` : "⏹ 停止"}</button>`
+        : ""}
+      <button class="btn sm soft ${busyOp && busyOp.kind === "cli" ? "is-busy" : ""}" onclick="launchCliPrompt('${esc(s.id)}')" ${(s.lock_state.locked || Boolean(busyOp)) ? "disabled" : ""}>${busyOp && busyOp.kind === "cli" ? `<span class="btn-spin"></span><span>打开中…</span>` : "&lt;&gt; 命令行"}</button>
       <span class="split-group">
-        <button class="btn sm soft split-left" onclick="openIsolatedBrowser('${esc(s.id)}')" title="打开本账号系统自适应指纹浏览器，自动打开 ip.net.coffee 验收">🛡️ 指纹浏览器</button>
+        <button class="btn sm soft split-left ${busyOp && busyOp.kind === "browser" ? "is-busy" : ""}" onclick="openIsolatedBrowser('${esc(s.id)}')" ${busyOp ? "disabled" : ""} title="打开本账号系统自适应指纹浏览器，自动打开 ip.net.coffee 验收">${busyOp && busyOp.kind === "browser" ? `<span class="btn-spin"></span><span>打开中…</span>` : "🛡️ 指纹浏览器"}</button>
         <button class="btn sm soft split-mid" onclick="openFingerprintModal('${esc(s.id)}')" title="指纹档案配置与失败一键清空重来">${GEAR_ICON_SVG}</button>
         <button class="btn sm soft split-right" onclick="openAdsPower('${esc(s.id)}')">AdsPower</button>
       </span>
@@ -1041,6 +1143,10 @@ function renderSingleAccountCard(s) {
       <button class="btn sm ghost" onclick="openSlotModal('${esc(s.id)}')">编辑</button>
       <button class="btn sm danger-soft" style="margin-left:auto" onclick="removeSlot('${esc(s.id)}')">移出</button>
     </div>
+    ${busyOp ? `<div class="launch-banner" style="margin-top:10px">
+      <div class="launch-banner-row"><span class="btn-spin"></span><span>${esc(busyOp.label)}</span><span class="launch-banner-sub">请稍候，无需重复点击</span></div>
+      <div class="prog-bar indeterminate"><div></div></div>
+    </div>` : ""}
   </div>`;
 }
 
@@ -2607,6 +2713,7 @@ async function unlockAndRestartSlot(sid) {
 
 async function startDesktop(sid, skipFwPrompt = false) {
   const s = findSlotById(sid);
+  if (getSlotBusy(s)) return;
   const isMac = Boolean(STATE.data && STATE.data.platform === "macos");
   if (!skipFwPrompt && s && !s.runtime.running && s.exe_ready && s.firewall && !s.firewall.ok) {
     openFirewallPrompt(sid, {
@@ -2615,12 +2722,26 @@ async function startDesktop(sid, skipFwPrompt = false) {
     });
     return;
   }
-  try { const r = await api("/api/slot/start", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast(r.message || "已安全启动 ✅"); refreshAll(); }
-  catch (e) { toast(e.message, true); }
+  const alreadyRunning = Boolean(s && s.runtime && s.runtime.running);
+  if (!alreadyRunning) setSlotBusy(sid, "desktop", "正在校验 6 维门禁并打开 Claude 桌面端…");
+  try {
+    const r = await api("/api/slot/start", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
+    toast(r.message || "已安全启动 ✅");
+    if (!r.starting) setSlotBusy(sid, null);
+    await refreshAll();
+  } catch (e) {
+    setSlotBusy(sid, null);
+    toast(e.message, true);
+  }
 }
 async function stopSlot(sid) {
-  try { await api("/api/slot/stop", { method: "POST", body: JSON.stringify({ slot_id: sid }) }); toast("已安全停止该槽位进程"); refreshAll(); }
-  catch (e) { toast(e.message, true); }
+  setSlotBusy(sid, "stop", "正在安全停止本槽位全部受保护进程…");
+  try {
+    await api("/api/slot/stop", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
+    toast("已安全停止该槽位进程");
+    await refreshAll();
+  } catch (e) { toast(e.message, true); }
+  finally { setSlotBusy(sid, null); }
 }
 let _cliTargetSlotId = "";
 function launchCliPrompt(sid, skipFwPrompt = false) {
@@ -2649,14 +2770,23 @@ async function submitCliLaunchModal() {
   const btn = document.getElementById("btnConfirmCli");
   const cwd = (document.getElementById("fCliCwd").value || "").trim();
   STATE.inputs.cliCwd = cwd;
+  const prevBtnHtml = btn.innerHTML;
   try {
     btn.disabled = true;
+    btn.classList.add("is-busy");
+    btn.innerHTML = `<span class="btn-spin"></span><span>正在启动终端…</span>`;
+    setSlotBusy(sid, "cli", "正在拉起隔离代理并打开付费 CLI 终端…");
     const r = await api("/api/slot/launch_cli", { method: "POST", body: JSON.stringify({ slot_id: sid, cwd }) });
     closeModal("cliModal");
     toast(`已启动受保护 CLI 终端（${r.cli_exe}）✅`);
-    refreshAll();
+    await refreshAll();
   } catch (e) { toast(e.message, true); }
-  finally { btn.disabled = false; }
+  finally {
+    btn.disabled = false;
+    btn.classList.remove("is-busy");
+    btn.innerHTML = prevBtnHtml;
+    setSlotBusy(sid, null);
+  }
 }
 async function openDataRootDir() {
   try { await api("/api/env/open_data_dir", { method: "POST", body: "{}" }); toast("已打开 SBClaude 数据根目录 📁"); }
@@ -2665,6 +2795,8 @@ async function openDataRootDir() {
 let _fpModalState = { slotId: "", info: null, pendingResetMode: "", showSwapBox: false, busyPurity: false };
 
 async function openIsolatedBrowser(sid) {
+  if (getSlotBusy(findSlotById(sid))) return;
+  setSlotBusy(sid, "browser", "正在校验出口、注入系统自适应指纹并打开浏览器…");
   toast("正在校验专属出口、配置系统自适应指纹并打开 ip.net.coffee...");
   try {
     const r = await api("/api/slot/open_browser", {
@@ -2672,8 +2804,9 @@ async function openIsolatedBrowser(sid) {
       body: JSON.stringify({ slot_id: sid, url: "https://ip.net.coffee" }),
     });
     toast(r.message || "已启动指纹浏览器并打开 ip.net.coffee ✅");
-    refreshAll();
+    await refreshAll();
   } catch (e) { toast(e.message, true); }
+  finally { setSlotBusy(sid, null); }
 }
 
 async function runSlotPurityCheck(sid, fromModal = false) {
@@ -3094,20 +3227,33 @@ async function emergencyKillAll() {
 async function runSafeUpgrade() {
   if (!confirm("确认执行一键安全升级？将经独立代理检查官方新版、验签下载、停机同步副本并自动重锁防火墙。")) return;
   const cur = activeSlot();
-  try { await api("/api/upgrade/safe", { method: "POST", body: JSON.stringify(cur ? { slot_id: cur.id } : {}) }); toast("安全升级任务已启动..."); refreshAll(); }
-  catch (e) { toast(e.message, true); }
+  try {
+    await api("/api/upgrade/safe", { method: "POST", body: JSON.stringify(cur ? { slot_id: cur.id } : {}) });
+    toast("安全升级任务已启动，正在实时同步进度...");
+    await refreshAll();
+    scheduleNextPoll();
+  } catch (e) { toast(e.message, true); }
 }
 async function downloadDesktopTemplate() {
   const cur = activeSlot();
-  try { await api("/api/template/download", { method: "POST", body: JSON.stringify(cur ? { slot_id: cur.id } : {}) }); toast("已开始经专属代理安全下载官方桌面版母版..."); refreshAll(); }
-  catch (e) { toast(e.message, true); }
+  try {
+    await api("/api/template/download", { method: "POST", body: JSON.stringify(cur ? { slot_id: cur.id } : {}) });
+    toast("已开始经专属代理安全下载官方桌面版母版...");
+    await refreshAll();
+    scheduleNextPoll();
+  } catch (e) { toast(e.message, true); }
 }
 async function downloadCliTemplate() {
   const cur = activeSlot();
-  try { await api("/api/cli/download", { method: "POST", body: JSON.stringify(cur ? { slot_id: cur.id } : {}) }); toast("已开始经专属代理安全下载官方 Claude Code CLI..."); refreshAll(); }
-  catch (e) { toast(e.message, true); }
+  try {
+    await api("/api/cli/download", { method: "POST", body: JSON.stringify(cur ? { slot_id: cur.id } : {}) });
+    toast("已开始经专属代理安全下载官方 Claude Code CLI...");
+    await refreshAll();
+    scheduleNextPoll();
+  } catch (e) { toast(e.message, true); }
 }
 async function rebuildSlotDesktop(sid) {
+  setSlotBusy(sid, "sync", "正在同步桌面版独立锁墙副本…");
   try {
     await api("/api/slot/rebuild", { method: "POST", body: JSON.stringify({ slot_id: sid }) });
     toast("已同步最新桌面版副本 ✅");
@@ -3117,6 +3263,7 @@ async function rebuildSlotDesktop(sid) {
       openFirewallPrompt(sid, { reason: `桌面端副本已同步到「${s.name}」，请点击确认立即弹出 Windows 管理员授权施加防火墙死锁。` });
     }
   } catch (e) { toast(e.message, true); }
+  finally { setSlotBusy(sid, null); }
 }
 async function syncSlotCli(sid) {
   try {
@@ -3171,5 +3318,4 @@ async function copyDiagnosticReport() {
 }
 
 applySceneBgState();
-refreshAll(false);
-setInterval(() => refreshAll(true), 5500);
+refreshAll(false).finally(() => scheduleNextPoll());

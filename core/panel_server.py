@@ -178,6 +178,8 @@ def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, 
         last_gate = state.last_gates.get(sid)
         last_audit = state.last_audits.get(sid)
         last_purity = state.last_purities.get(sid)
+        starting_ts = state.starting_slots.get(sid, 0.0)
+    is_starting = bool((not rt["running"]) and starting_ts and (time.monotonic() - starting_ts) < 20.0)
     return {
         "id": sid,
         "name": slot["name"],
@@ -199,6 +201,7 @@ def _inspect_slot_overview(state: PanelState, slot: dict, default_slot_id: str, 
         "cli_ready": os.path.isfile(paths["cli_exe_path"]),
         "launch_cli_script": paths["launch_cli_script"],
         "runtime": rt,
+        "starting": is_starting,
         "port_alive": port_alive,
         "firewall": fw,
         "lock_state": lk,
