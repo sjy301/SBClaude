@@ -721,11 +721,12 @@ def encode_ws_client_frame(payload: bytes, opcode: int = 0x1, mask_key: bytes | 
     return bytes(header) + masked
 
 
-def decode_ws_frame_from_bytes(buf: bytes) -> tuple[int, bytes, bytes] | None:
-    """Decode one RFC6455 frame from `buf`. Returns (opcode, payload, remaining) or None if incomplete."""
+def _decode_ws_frame_full(buf: bytes) -> tuple[bool, int, bytes, bytes] | None:
+    """Decode one RFC6455 frame from `buf`. Returns (fin, opcode, payload, remaining) or None if incomplete."""
     if len(buf) < 2:
         return None
     b0, b1 = buf[0], buf[1]
+    fin = bool(b0 & 0x80)
     opcode = b0 & 0x0F
     masked = bool(b1 & 0x80)
     length = b1 & 0x7F
@@ -751,7 +752,16 @@ def decode_ws_frame_from_bytes(buf: bytes) -> tuple[int, bytes, bytes] | None:
     raw = buf[idx:idx + length]
     if masked:
         raw = bytes(b ^ mask_key[i & 3] for i, b in enumerate(raw))
-    return opcode, raw, buf[idx + length:]
+    return fin, opcode, raw, buf[idx + length:]
+
+
+def decode_ws_frame_from_bytes(buf: bytes) -> tuple[int, bytes, bytes] | None:
+    """Decode one RFC6455 frame from `buf`. Returns (opcode, payload, remaining) or None if incomplete."""
+    res = _decode_ws_frame_full(buf)
+    if res is None:
+        return None
+    _fin, opcode, raw, rest = res
+    return opcode, raw, rest
 
 
 class SimpleWebSocketClient:
@@ -809,10 +819,11 @@ class SimpleWebSocketClient:
         if not self.sock:
             return None
         self.sock.settimeout(timeout)
+        fragments: list[bytes] = []
         while True:
-            parsed = decode_ws_frame_from_bytes(self._buf)
+            parsed = _decode_ws_frame_full(self._buf)
             if parsed is not None:
-                opcode, payload, rest = parsed
+                fin, opcode, payload, rest = parsed
                 self._buf = rest
                 if opcode == 0x8:  # Close
                     self.close()
@@ -824,7 +835,10 @@ class SimpleWebSocketClient:
                         pass
                     continue
                 if opcode in (0x1, 0x0):
-                    return payload.decode("utf-8", errors="replace")
+                    fragments.append(payload)
+                    if fin:
+                        return b"".join(fragments).decode("utf-8", errors="replace")
+                    continue
                 continue
             try:
                 chunk = self.sock.recv(65536)

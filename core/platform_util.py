@@ -495,14 +495,17 @@ def set_autostart_enabled(enabled: bool, panel_script: str) -> bool:
         return get_autostart_enabled()
 
     if IS_MACOS:
+        from xml.sax.saxutils import escape as _xml_esc
         agents_dir = os.path.expanduser("~/Library/LaunchAgents")
         plist = os.path.join(agents_dir, f"{MAC_LAUNCH_AGENT_LABEL}.plist")
         if enabled:
             os.makedirs(agents_dir, exist_ok=True)
+            exe_x = _xml_esc(sys.executable)
+            scr_x = _xml_esc(panel_script)
             prog_args = (
-                f"    <string>{sys.executable}</string>\n    <string>--internal-panel_server</string>\n    <string>--no-browser</string>"
+                f"    <string>{exe_x}</string>\n    <string>--internal-panel_server</string>\n    <string>--no-browser</string>"
                 if is_frozen
-                else f"    <string>{sys.executable}</string>\n    <string>{panel_script}</string>\n    <string>--no-browser</string>"
+                else f"    <string>{exe_x}</string>\n    <string>{scr_x}</string>\n    <string>--no-browser</string>"
             )
             body = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

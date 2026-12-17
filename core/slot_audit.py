@@ -51,6 +51,8 @@ def classify_tcp_connection(
     lport = int(local_port or 0)
     if st in ("bound", "listen") and rport == 0 and raddr in ("0.0.0.0", "::", "127.0.0.1", ""):
         return True, "本地监听/未建外连"
+    if st in ("timewait", "time_wait", "closewait", "close_wait", "closed") and raddr in ("127.0.0.1", "::1"):
+        return True, "回环历史连接收尾"
     if raddr == "127.0.0.1" and rport == int(allowed_port):
         return True, f"专属端口 127.0.0.1:{allowed_port}"
     if raddr == "127.0.0.1" and extra_loopback_ports:
@@ -128,9 +130,13 @@ def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str 
                     continue
                 pid = int(parts[1])
                 role = pid_role.get(pid, "Slot")
+                ep = parts[2].strip()
+                # Chromium passively opens local-only loopback / mDNS (:5353) listeners; only flag non-local UDP
+                if role == "Browser" and (ep.endswith(":5353") or ep.startswith(("127.0.0.1:", "[::1]:", "::1:"))):
+                    continue
                 udp_count += 1
                 unsafe_count += 1
-                conns.append({"pid": pid, "role": role, "process": role, "proto": "UDP", "local": parts[2], "remote": "*:*", "state": "UDP", "safe": False, "label": "高危: 检测到 UDP 端点!"})
+                conns.append({"pid": pid, "role": role, "process": role, "proto": "UDP", "local": ep, "remote": "*:*", "state": "UDP", "safe": False, "label": "高危: 检测到 UDP 端点!"})
     else:
         pid_csv = ",".join(str(p) for p in all_pids)
         res = platform_util.run_quiet(["lsof", "-nP", "-a", "-p", pid_csv, "-i"], timeout=6)
@@ -143,6 +149,8 @@ def query_slot_live_connections(slot_id: str, allowed_port: int, slots_dir: str 
             proto = parts[7].upper()
             name = parts[8]
             if proto == "UDP":
+                if role == "Browser" and "->" not in name and (name.endswith(":5353") or name.startswith(("127.0.0.1:", "[::1]:"))):
+                    continue
                 udp_count += 1
                 unsafe_count += 1
                 conns.append({"pid": pid, "role": role, "process": role, "proto": "UDP", "local": name, "remote": "*:*", "state": "UDP", "safe": False, "label": "高危: 检测到 UDP 端点!"})

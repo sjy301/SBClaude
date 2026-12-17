@@ -162,10 +162,12 @@
         </div>
       </div>
 
+      <div id="mihomoMissingNotice" class="callout warn" style="display:none;margin-bottom:12px"></div>
+
       <div id="panelSelfHosted" class="sub-form-box">
         <div class="field">
-          <label>节点配置（支持 Clash YAML 节点，或单行 IP:端口:用户名:密码 / socks5://）</label>
-          <textarea id="fSelfUpstream" rows="4" placeholder="示例 1（自建 VLESS-Reality / Hysteria2 / Trojan YAML 节点）：&#10;- {name: US-Home, type: hysteria2, server: 1.2.3.4, port: 443, password: your-password, sni: example.com}&#10;&#10;示例 2（海外直连四段式静态住宅 IP）：&#10;1.2.3.4:12345:username:password"></textarea>
+          <label>节点配置（支持 Clash YAML、单行 VLESS/Trojan/Hysteria2/SS 分享链接、或 IP/域名:端口:用户名:密码）</label>
+          <textarea id="fSelfUpstream" rows="4" placeholder="示例 1（Clash YAML 节点）：&#10;- {name: US-Home, type: hysteria2, server: 1.2.3.4, port: 443, password: your-password, sni: example.com}&#10;&#10;示例 2（单行协议分享链接或四段式住宅 IP）：&#10;1.2.3.4:12345:username:password"></textarea>
         </div>
       </div>
 
@@ -291,7 +293,7 @@
         <label>出口公网 IP</label>
         <div class="input-with-btn">
           <input id="pExitIp" placeholder="自动探测或手动填写" />
-          <button type="button" class="btn soft" onclick="detectPoolExitIp()">实测出口</button>
+          <button type="button" class="btn soft" id="btnDetectPoolIp" onclick="detectPoolExitIp()">实测出口</button>
         </div>
       </div>
       <div class="field">
@@ -301,7 +303,7 @@
     </div>
     <div class="modal-foot">
       <button type="button" class="btn ghost" onclick="closeModal('poolModal')">取消</button>
-      <button type="button" class="btn primary" onclick="submitPoolModal()">存入备用 IP 池</button>
+      <button type="button" class="btn primary" id="btnSavePool" onclick="submitPoolModal()">存入备用 IP 池</button>
     </div>
   </div>
 </div>
@@ -322,14 +324,14 @@
     </div>
     <div class="seg-2" style="margin-bottom:12px">
       <button type="button" class="seg-btn active" id="subTabUrl" onclick="switchSubInputMode('url')">订阅链接 (URL)</button>
-      <button type="button" class="seg-btn" id="subTabYaml" onclick="switchSubInputMode('yaml')">直接粘贴 Clash YAML</button>
+      <button type="button" class="seg-btn" id="subTabYaml" onclick="switchSubInputMode('yaml')">粘贴 YAML / Base64 / 节点链接</button>
     </div>
     <div class="field" id="subUrlField">
-      <label>Clash / Mihomo 订阅链接（仅本机加密存储，绝不上传）</label>
+      <label>Clash / Mihomo / V2Ray / Base64 订阅链接（仅本机加密存储，绝不上传）</label>
       <input id="sUrl" placeholder="https://example.com/api/v1/client/subscribe?token=..." />
     </div>
     <div class="field" id="subYamlField" style="display:none">
-      <label>粘贴完整 Clash YAML 或 proxies 节点片段</label>
+      <label>粘贴完整 Clash YAML、JSON、Base64 或多协议节点链接（每行一条）</label>
       <textarea id="sYaml" rows="6" placeholder="proxies:&#10;  - {name: SG-Relay-01, type: trojan, server: relay.example.com, port: 443, password: ...}"></textarea>
     </div>
     <div class="modal-foot">

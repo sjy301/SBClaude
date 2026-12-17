@@ -6,8 +6,10 @@ import base64
 import ctypes
 from ctypes import wintypes
 import hashlib
+import hmac
 import os
 import secrets
+import struct
 import subprocess
 import sys
 
@@ -17,6 +19,51 @@ import platform_util
 KEYCHAIN_SERVICE = "com.sbclaude.proxy"
 KEYCHAIN_MASTER_SERVICE = "com.sbclaude.master"
 KEYCHAIN_MASTER_ACCOUNT = "master-key-v1"
+
+
+def _seal_with_master_key(master_key: str, raw: bytes) -> str:
+    """Pure-stdlib authenticated encryption (PBKDF2-HMAC-SHA256 + HMAC-SHA256-CTR + EtM MAC).
+    Avoids macOS LibreSSL incompatibilities (no `-pbkdf2` flag in Apple `/usr/bin/openssl`)."""
+    salt = secrets.token_bytes(16)
+    nonce = secrets.token_bytes(16)
+    km = hashlib.pbkdf2_hmac("sha256", master_key.encode("utf-8"), salt, 100_000, dklen=64)
+    enc_key, mac_key = km[:32], km[32:]
+    out = bytearray(len(raw))
+    pos = 0
+    ctr = 0
+    while pos < len(raw):
+        block = hmac.new(enc_key, nonce + struct.pack(">I", ctr), hashlib.sha256).digest()
+        take = min(len(block), len(raw) - pos)
+        for i in range(take):
+            out[pos + i] = raw[pos + i] ^ block[i]
+        pos += take
+        ctr += 1
+    ct = bytes(out)
+    tag = hmac.new(mac_key, b"kcaes2:" + salt + nonce + ct, hashlib.sha256).digest()
+    return "kcaes2:" + base64.b64encode(salt + nonce + tag + ct).decode("ascii")
+
+
+def _open_with_master_key(master_key: str, payload: str) -> bytes:
+    blob = base64.b64decode(payload[len("kcaes2:"):].encode("ascii"))
+    if len(blob) < 64:
+        raise ValueError("凭据密文已损坏")
+    salt, nonce, tag, ct = blob[:16], blob[16:32], blob[32:64], blob[64:]
+    km = hashlib.pbkdf2_hmac("sha256", master_key.encode("utf-8"), salt, 100_000, dklen=64)
+    enc_key, mac_key = km[:32], km[32:]
+    expected = hmac.new(mac_key, b"kcaes2:" + salt + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected):
+        raise RuntimeError("macOS Keychain 大凭据完整性校验失败")
+    out = bytearray(len(ct))
+    pos = 0
+    ctr = 0
+    while pos < len(ct):
+        block = hmac.new(enc_key, nonce + struct.pack(">I", ctr), hashlib.sha256).digest()
+        take = min(len(block), len(ct) - pos)
+        for i in range(take):
+            out[pos + i] = ct[pos + i] ^ block[i]
+        pos += take
+        ctr += 1
+    return bytes(out)
 
 
 def _get_or_create_macos_master_key() -> str:
@@ -74,20 +121,9 @@ def encrypt_secret(plaintext: str, key_hint: str = "default") -> str:
         encoded = base64.b64encode(raw_bytes).decode("ascii")
         if len(encoded) > 2048:
             # Large payloads (e.g. full Clash subscriptions) bypass CLI ARG_MAX / Keychain item size limits
-            # by encrypting with a Keychain-backed master key via OpenSSL stdin/stdout (never exposed in ps).
+            # using a Keychain-backed master key with pure-stdlib authenticated encryption (LibreSSL-safe).
             mkey = _get_or_create_macos_master_key()
-            env = dict(os.environ, SBCLAUDE_KC_KEY=mkey)
-            proc = subprocess.run(
-                ["/usr/bin/openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-pass", "env:SBCLAUDE_KC_KEY"],
-                input=raw_bytes,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=env,
-                timeout=15,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"macOS OpenSSL 加密大凭据失败: {proc.stderr.decode('utf-8', errors='replace').strip()}")
-            return "kcaes:" + base64.b64encode(proc.stdout).decode("ascii")
+            return _seal_with_master_key(mkey, raw_bytes)
         acct = "slot-" + hashlib.sha256(key_hint.encode("utf-8")).hexdigest()[:16]
         res = platform_util.run_quiet(
             ["security", "add-generic-password", "-U", "-s", KEYCHAIN_SERVICE, "-a", acct, "-w", encoded],
@@ -127,23 +163,32 @@ def decrypt_secret(payload: str) -> str:
         finally:
             ctypes.windll.kernel32.LocalFree(blob_out.pbData)
 
+    if payload.startswith("kcaes2:"):
+        if not platform_util.IS_MACOS:
+            raise RuntimeError("Keychain 凭据仅支持在 macOS 解密")
+        mkey = _get_or_create_macos_master_key()
+        return _open_with_master_key(mkey, payload).decode("utf-8")
+
     if payload.startswith("kcaes:"):
         if not platform_util.IS_MACOS:
             raise RuntimeError("Keychain 凭据仅支持在 macOS 解密")
         mkey = _get_or_create_macos_master_key()
         env = dict(os.environ, SBCLAUDE_KC_KEY=mkey)
         cipher = base64.b64decode(payload[len("kcaes:"):].encode("ascii"))
-        proc = subprocess.run(
-            ["/usr/bin/openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-pass", "env:SBCLAUDE_KC_KEY"],
-            input=cipher,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            timeout=15,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"macOS OpenSSL 解密大凭据失败: {proc.stderr.decode('utf-8', errors='replace').strip()}")
-        return proc.stdout.decode("utf-8")
+        last_err = ""
+        for kdf_flag in (["-pbkdf2"], ["-md", "sha256"]):
+            proc = subprocess.run(
+                ["/usr/bin/openssl", "enc", "-d", "-aes-256-cbc", *kdf_flag, "-pass", "env:SBCLAUDE_KC_KEY"],
+                input=cipher,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=15,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.decode("utf-8")
+            last_err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"macOS OpenSSL 解密大凭据失败: {last_err}")
 
     if payload.startswith("keychain:"):
         if not platform_util.IS_MACOS:

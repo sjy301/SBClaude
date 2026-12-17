@@ -277,10 +277,13 @@ def provision_slot_cli(
         if config.IS_FROZEN:
             wd_invoke = f'"{sys.executable}" --internal-slot_watchdog'
         else:
-            wd_invoke = f'"{sys.executable}" "{os.path.join(config.CORE_DIR, "slot_watchdog.py")}"'
+            py_cli = sys.executable[:-len("pythonw.exe")] + "python.exe" if sys.executable.lower().endswith("pythonw.exe") else sys.executable
+            if not os.path.isfile(py_cli):
+                py_cli = sys.executable
+            wd_invoke = f'"{py_cli}" "{os.path.join(config.CORE_DIR, "slot_watchdog.py")}"'
         body = (
             "@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\n"
-            f'{wd_invoke} --slot "{sid}" --launch-cli --cwd "%CD%" %*\r\n'
+            f'{wd_invoke} --slot "{sid}" --launch-cli --cwd "%CD%"\r\n'
             "endlocal\r\n"
         )
         with open(paths["launch_cli_script"], "w", encoding="utf-8", newline="") as f:
@@ -366,6 +369,20 @@ def provision_slot_files(
     return {"exe_path": paths["exe_path"], "copied": copied, "cli_copied": cli_copied}
 
 
+def _move_with_retry(src: str, dst: str, retries: int = 6, delay: float = 0.35) -> None:
+    last_err: Exception | None = None
+    for idx in range(retries):
+        try:
+            shutil.move(src, dst)
+            return
+        except OSError as exc:
+            last_err = exc
+            if idx + 1 < retries:
+                time.sleep(delay)
+    if last_err is not None:
+        raise last_err
+
+
 def rebuild_slot_desktop(slot: dict, slots_dir: str = config.SLOTS_DIR, source_desktop_dir: str | None = None) -> dict:
     sid = slot["id"]
     paths = config.slot_paths(sid, slots_dir)
@@ -377,7 +394,7 @@ def rebuild_slot_desktop(slot: dict, slots_dir: str = config.SLOTS_DIR, source_d
     if os.path.isdir(paths["desktop_dir"]):
         stamp = time.strftime("%Y%m%d-%H%M%S")
         archived = os.path.join(paths["root"], f"desktop-archive-{stamp}")
-        shutil.move(paths["desktop_dir"], archived)
+        _move_with_retry(paths["desktop_dir"], archived)
     res = provision_slot_files(slot, slots_dir=slots_dir, source_desktop_dir=src)
     append_slot_log(sid, f"[Rebuild] 已同步最新独立桌面模板 (旧副本归档至 {os.path.basename(archived) or '无'})", "OK", slots_dir)
     return {"exe_path": res["exe_path"], "archived": archived}
@@ -1099,12 +1116,61 @@ def run_six_dim_gate(
     return {"ok": passed == len(dims), "passed": passed, "total": len(dims), "strict_mode": strict_mode, "dims": dims, "lock_state": lock_st, "firewall_locked": fw["ok"]}
 
 
+def _has_claude_auth_cookie(cookies_path: str) -> bool:
+    """Return True only when Electron's Cookies SQLite DB contains an actual Anthropic/Claude session cookie
+    (prevents Electron's empty ~20KB initial Cookies file on the login screen from falsely flagging logged-in)."""
+    if not os.path.isfile(cookies_path) or os.path.getsize(cookies_path) <= 0:
+        return False
+    try:
+        with open(cookies_path, "rb") as f:
+            magic = f.read(16)
+    except OSError:
+        return False
+    if not magic.startswith(b"SQLite format 3\x00"):
+        return False
+    import sqlite3
+    uri = "file:" + urllib.parse.quote(os.path.abspath(cookies_path).replace("\\", "/"), safe="/:") + "?mode=ro"
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        cur = conn.execute(
+            "SELECT name, host_key FROM cookies WHERE host_key LIKE '%claude.ai%' OR host_key LIKE '%anthropic.com%' LIMIT 50"
+        )
+        rows = cur.fetchall()
+        non_auth_prefixes = ("__cf", "cf_", "_cf", "intercom", "ajs_", "amp_", "_ga", "_gid", "cookie", "consent", "last_visited")
+        for cname, _host in rows:
+            nm = str(cname or "").strip()
+            low = nm.lower()
+            if nm in ("sessionKey", "lastActiveOrg", "anthropic-session") or (low and not low.startswith(non_auth_prefixes)):
+                return True
+        return False
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def detect_slot_logged_in(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
     paths = config.slot_paths(slot_id, slots_dir)
     sources: list[str] = []
     cookies = os.path.join(paths["user_data_dir"], "Network", "Cookies")
-    if os.path.isfile(cookies) and os.path.getsize(cookies) > 0:
-        sources.append("桌面端 Cookies")
+    if _has_claude_auth_cookie(cookies):
+        sources.append("桌面端会话 Cookies")
+    usage_hist = os.path.join(paths["user_data_dir"], "plan-usage-history.json")
+    if os.path.isfile(usage_hist) and os.path.getsize(usage_hist) > 20:
+        try:
+            with open(usage_hist, "r", encoding="utf-8", errors="ignore") as f:
+                ud = json.load(f)
+            if any(isinstance(s, dict) and s.get("org") for s in (ud.get("samples") or [])):
+                sources.append("桌面端组织额度快照")
+        except Exception:
+            pass
+    if os.path.isfile(os.path.join(paths["profile_dir"], ".credentials.json")):
+        sources.append("CLI OAuth 凭据")
     if os.path.isfile(os.path.join(paths["profile_dir"], ".claude.json")):
         sources.append("Profile 登录态")
     return {"logged_in": bool(sources), "sources": sources}
@@ -1117,18 +1183,20 @@ def archive_reset_slot(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
     os.makedirs(archive_dir, exist_ok=True)
     moved: list[str] = []
     if os.path.isdir(paths["user_data_dir"]):
-        shutil.move(paths["user_data_dir"], os.path.join(archive_dir, "desktop-data"))
+        _move_with_retry(paths["user_data_dir"], os.path.join(archive_dir, "desktop-data"))
         os.makedirs(paths["user_data_dir"], exist_ok=True)
         ensure_claude_code_blocker_file(paths["user_data_dir"])
         moved.append("desktop-data")
     if os.path.isdir(paths["browser_data_dir"]):
-        shutil.move(paths["browser_data_dir"], os.path.join(archive_dir, "browser-data"))
+        _move_with_retry(paths["browser_data_dir"], os.path.join(archive_dir, "browser-data"))
         moved.append("browser-data")
     if os.path.isdir(paths["env_dir"]):
-        shutil.move(paths["env_dir"], os.path.join(archive_dir, "env"))
-        for d in (paths["appdata_dir"], paths["localappdata_dir"], paths["temp_dir"]):
-            os.makedirs(d, exist_ok=True)
+        _move_with_retry(paths["env_dir"], os.path.join(archive_dir, "env"))
+        ensure_slot_sandbox_env_files(slot_id, slots_dir)
         moved.append("env")
+    if os.path.isfile(paths["quota_cache_path"]):
+        _move_with_retry(paths["quota_cache_path"], os.path.join(archive_dir, os.path.basename(paths["quota_cache_path"])))
+        moved.append("account_quota_cache.json")
     if os.path.isdir(paths["profile_dir"]):
         keep = {"settings.json", "skills", "claude.md"}
         prof_arch = os.path.join(archive_dir, "profile")
@@ -1136,7 +1204,7 @@ def archive_reset_slot(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
             if entry.lower() in keep:
                 continue
             os.makedirs(prof_arch, exist_ok=True)
-            shutil.move(os.path.join(paths["profile_dir"], entry), os.path.join(prof_arch, entry))
+            _move_with_retry(os.path.join(paths["profile_dir"], entry), os.path.join(prof_arch, entry))
             moved.append(f"profile/{entry}")
     append_slot_log(slot_id, f"[Reset] 已归档重置会话与 Profile 到 {archive_dir}", "WARN", slots_dir)
     return {"archived_to": archive_dir, "moved": moved}

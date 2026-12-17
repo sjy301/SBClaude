@@ -6,6 +6,7 @@ single-line IP:PORT:USER:PASS / socks5:// shorthand on both Windows and macOS.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -31,18 +32,34 @@ FORBIDDEN_YAML_PATTERNS = (
 
 
 def find_source_mihomo() -> str:
-    """Locate an existing Clash Verge / Mihomo binary on Windows or macOS."""
-    candidates: list[str] = []
+    """Locate an existing Clash Verge / Mihomo Party / Clash Nyanpasu / Mihomo binary on Windows or macOS."""
+    candidates: list[str] = [os.path.join(config.BUNDLE_DIR, "runtime", MIHOMO_BIN_NAME)]
     if platform_util.IS_WINDOWS:
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        lad = os.environ.get("LOCALAPPDATA", "")
         candidates.extend([
-            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Clash Verge", "verge-mihomo.exe"),
-            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Clash Verge", "verge-mihomo.exe"),
+            os.path.join(pf, "Clash Verge", "verge-mihomo.exe"),
+            os.path.join(pf, "Clash Verge", "verge-mihomo-alpha.exe"),
+            os.path.join(lad, "Programs", "Clash Verge", "verge-mihomo.exe"),
+            os.path.join(lad, "Programs", "Clash Verge", "verge-mihomo-alpha.exe"),
+            os.path.join(pf, "Mihomo Party", "resources", "sidecar", "mihomo.exe"),
+            os.path.join(pf, "Mihomo Party", "resources", "sidecar", "mihomo-alpha.exe"),
+            os.path.join(lad, "Programs", "Mihomo Party", "resources", "sidecar", "mihomo.exe"),
+            os.path.join(pf, "Clash Party", "resources", "sidecar", "mihomo.exe"),
+            os.path.join(lad, "Programs", "Clash Party", "resources", "sidecar", "mihomo.exe"),
+            os.path.join(pf, "Clash Nyanpasu", "resources", "sidecar", "mihomo.exe"),
+            os.path.join(lad, "Programs", "Clash Nyanpasu", "resources", "sidecar", "mihomo.exe"),
             shutil.which("mihomo") or "",
             shutil.which("verge-mihomo") or "",
         ])
     elif platform_util.IS_MACOS:
         candidates.extend([
             "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo",
+            "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo-alpha",
+            "/Applications/Mihomo Party.app/Contents/Resources/sidecar/mihomo",
+            "/Applications/Mihomo Party.app/Contents/Resources/sidecar/mihomo-alpha",
+            "/Applications/Clash Party.app/Contents/Resources/sidecar/mihomo",
+            "/Applications/Clash Nyanpasu.app/Contents/Resources/sidecar/mihomo",
             "/opt/homebrew/bin/mihomo",
             "/usr/local/bin/mihomo",
             shutil.which("mihomo") or "",
@@ -72,13 +89,163 @@ def ensure_cg_mihomo_exe(source_path: str = "") -> str:
     return CG_MIHOMO_EXE
 
 
+def parse_inline_yaml_mapping(line: str) -> dict[str, str]:
+    """Parse top-level scalar key:value pairs from a Clash inline flow mapping `- { ... }`."""
+    s = str(line or "").strip()
+    if s.startswith("-"):
+        s = s[1:].lstrip()
+    if not s.startswith("{"):
+        return {}
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    prev_non_ws = ""
+    end_idx = -1
+    for i, ch in enumerate(s):
+        if in_quote:
+            if in_quote == '"' and not escaped and ch == "\\":
+                escaped = True
+                continue
+            if not escaped and ch == in_quote:
+                if in_quote == "'" and i + 1 < len(s) and s[i + 1] == "'":
+                    escaped = True
+                    continue
+                in_quote = None
+                prev_non_ws = ch
+            escaped = False
+            continue
+        if ch in ('"', "'") and prev_non_ws in ("", "{", ",", ":", "["):
+            in_quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end_idx = i
+                break
+        if not ch.isspace():
+            prev_non_ws = ch
+    if end_idx <= 0:
+        return {}
+    inner = s[1:end_idx]
+
+    parts: list[str] = []
+    buf: list[str] = []
+    b_depth = 0
+    sq_depth = 0
+    in_quote = None
+    escaped = False
+    prev_non_ws = ""
+    for i, ch in enumerate(inner):
+        if in_quote:
+            buf.append(ch)
+            if in_quote == '"' and not escaped and ch == "\\":
+                escaped = True
+                continue
+            if not escaped and ch == in_quote:
+                if in_quote == "'" and i + 1 < len(inner) and inner[i + 1] == "'":
+                    escaped = True
+                    continue
+                in_quote = None
+                prev_non_ws = ch
+            escaped = False
+            continue
+        if ch in ('"', "'") and prev_non_ws in ("", "{", ",", ":", "["):
+            in_quote = ch
+            buf.append(ch)
+        elif ch == "{":
+            b_depth += 1
+            buf.append(ch)
+        elif ch == "}":
+            b_depth = max(0, b_depth - 1)
+            buf.append(ch)
+        elif ch == "[":
+            sq_depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            sq_depth = max(0, sq_depth - 1)
+            buf.append(ch)
+        elif ch == "," and b_depth == 0 and sq_depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        if not ch.isspace():
+            prev_non_ws = ch
+    if buf:
+        parts.append("".join(buf))
+
+    def _unquote(v: str) -> str:
+        t = v.strip()
+        if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
+            try:
+                dec = json.loads(t)
+                if isinstance(dec, str):
+                    return dec
+            except Exception:
+                pass
+            return t[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        if len(t) >= 2 and t[0] == "'" and t[-1] == "'":
+            return t[1:-1].replace("''", "'")
+        return t
+
+    out: dict[str, str] = {}
+    for item in parts:
+        q: str | None = None
+        esc = False
+        p_nw = ""
+        colon = -1
+        for i, ch in enumerate(item):
+            if q:
+                if q == '"' and not esc and ch == "\\":
+                    esc = True
+                    continue
+                if not esc and ch == q:
+                    if q == "'" and i + 1 < len(item) and item[i + 1] == "'":
+                        esc = True
+                        continue
+                    q = None
+                    p_nw = ch
+                esc = False
+                continue
+            if ch in ('"', "'") and p_nw == "":
+                q = ch
+            elif ch == ":":
+                colon = i
+                break
+            if not ch.isspace():
+                p_nw = ch
+        if colon <= 0:
+            continue
+        k = _unquote(item[:colon]).strip().lower()
+        v = _unquote(item[colon + 1 :]).strip()
+        if k:
+            out[k] = v
+    return out
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    t = str(raw or "").strip()
+    if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
+        try:
+            dec = json.loads(t)
+            if isinstance(dec, str):
+                return dec
+        except Exception:
+            pass
+        return t[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    if len(t) >= 2 and t[0] == "'" and t[-1] == "'":
+        return t[1:-1].replace("''", "'")
+    return t
+
+
 def normalize_and_extract_proxy_names(raw_yaml: str) -> tuple[str, list[str]]:
     if not isinstance(raw_yaml, str) or not raw_yaml.strip():
-        raise ValueError("请粘贴至少 1 条节点配置（Clash YAML 或单行 IP:端口:用户名:密码）")
+        raise ValueError("请粘贴至少 1 条节点配置（Clash YAML、单行协议链接或 IP:端口:用户名:密码）")
     if len(raw_yaml) > 32768 or "\x00" in raw_yaml:
         raise ValueError("节点配置过大或包含非法字符")
 
-    norm_nl = raw_yaml.replace("\r\n", "\n").replace("\r", "\n")
+    norm_nl = raw_yaml.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     raw_lines = norm_nl.split("\n")
     while raw_lines and not raw_lines[0].strip():
         raw_lines.pop(0)
@@ -89,12 +256,21 @@ def normalize_and_extract_proxy_names(raw_yaml: str) -> tuple[str, list[str]]:
         if pat.search(text):
             raise ValueError("节点配置包含禁止项（不允许包含 tun / external-controller / listeners / mixed-port）")
 
-    # Auto-convert single-line shorthand `IP:PORT:USER:PASS` or `http://` / `socks5://`
-    if "\n" not in text and not text.lstrip().startswith("-") and not re.match(r"^\s*proxies\s*:", text, re.IGNORECASE):
-        parsed = config.parse_upstream_proxy(text.strip())
+    # Auto-convert single-line share URI (vless/vmess/trojan/ss/hy2/tuic) OR shorthand `HOST:PORT:USER:PASS` / `http://` / `socks5://`
+    if "\n" not in text and not text.lstrip().startswith("-") and not re.match(r"^\s*(?:proxies|proxy)\s*:", text, re.IGNORECASE):
+        t_one = text.strip()
+        if "://" in t_one:
+            scheme = t_one.split("://", 1)[0].strip().lower()
+            if scheme in ("vmess", "vless", "trojan", "ss", "hysteria2", "hy2", "tuic"):
+                import subscription_store
+                uri_dict = subscription_store._parse_single_proxy_uri(t_one)
+                if not uri_dict:
+                    raise ValueError(f"无法解析 {scheme} 节点分享链接，请检查链接是否完整有效")
+                return "  - " + json.dumps(uri_dict, ensure_ascii=False), [uri_dict["name"]]
+        parsed = config.parse_upstream_proxy(t_one, allow_hostname=True)
 
         def _yq(val: str) -> str:
-            return '"' + val.replace("\\", "\\\\").replace('"', '\\"') + '"'
+            return json.dumps(str(val), ensure_ascii=False)
 
         fields = [
             f"name: {_yq('Slot-Node')}",
@@ -110,9 +286,10 @@ def normalize_and_extract_proxy_names(raw_yaml: str) -> tuple[str, list[str]]:
         return "  - {" + ", ".join(fields) + "}", ["Slot-Node"]
 
     lines = text.split("\n")
-    # If user pasted a snippet starting with proxies: and trailing proxy-groups:/rules:, extract only the proxies section
-    if re.match(r"^\s*proxies\s*:\s*$", lines[0], re.IGNORECASE):
-        lines = lines[1:]
+    # Skip leading comment lines before checking optional `proxies:` header
+    first_non_comment = next((i for i, l in enumerate(lines) if l.strip() and not l.strip().startswith("#")), -1)
+    if first_non_comment >= 0 and re.match(r"^\s*(?:proxies|proxy)\s*:\s*(?:#.*)?$", lines[first_non_comment], re.IGNORECASE):
+        lines = lines[first_non_comment + 1 :]
     trimmed_lines: list[str] = []
     for ln in lines:
         if re.match(r"^(?:proxy-groups|rules|rule-providers|proxy-providers)\s*:", ln, re.IGNORECASE):
@@ -129,30 +306,50 @@ def normalize_and_extract_proxy_names(raw_yaml: str) -> tuple[str, list[str]]:
     base_indent = min(dash_indents)
 
     reindented: list[str] = []
-    names: list[str] = []
-    relay_hops: set[str] = set()
+    chunks: list[list[str]] = []
+    cur_ch: list[str] = []
     for ln in lines:
-        if not ln.strip():
+        if not ln.strip() or ln.strip().startswith("#"):
             continue
+        ind = len(ln) - len(ln.lstrip(" "))
         stripped = ln[base_indent:] if len(ln) >= base_indent and ln[:base_indent].strip() == "" else ln.lstrip(" ")
         reindented.append("  " + stripped)
-        m_dp = re.search(r"\bdialer-proxy\s*:\s*(?:\"([^\"]+)\"|'([^']+)'|([^,}\n#]+))", stripped)
-        if m_dp:
-            hop = (m_dp.group(1) or m_dp.group(2) or m_dp.group(3) or "").strip()
-            if hop:
-                relay_hops.add(hop)
-        if stripped.startswith("-") and "{" in stripped:
-            m_inline = re.search(r"(?:^-\s*\{|,\s*)\bname\s*:\s*(?:\"([^\"]+)\"|'([^']+)'|([^,}\s][^,}]*?))\s*(?:,|})", stripped)
-            if m_inline:
-                nm = (m_inline.group(1) or m_inline.group(2) or m_inline.group(3) or "").strip()
+        if ind == base_indent and ln.lstrip(" ").startswith("-"):
+            if cur_ch:
+                chunks.append(cur_ch)
+            cur_ch = [stripped]
+        elif cur_ch:
+            cur_ch.append(stripped)
+    if cur_ch:
+        chunks.append(cur_ch)
+
+    names: list[str] = []
+    relay_hops: set[str] = set()
+    _re_block_name = re.compile(r"^\s{0,4}(?:-\s+)?[\"']?name[\"']?\s*:\s*(\"(?:[^\"\\]|\\.)*\"|'(?:[^']|'')*'|.+?)(?:\s+#.*)?$")
+    _re_block_dp = re.compile(r"^\s{0,4}(?:-\s+)?[\"']?dialer-proxy[\"']?\s*:\s*(\"(?:[^\"\\]|\\.)*\"|'(?:[^']|'')*'|.+?)(?:\s+#.*)?$")
+    for ch in chunks:
+        first = ch[0].strip()
+        if first.startswith("-") and first[1:].lstrip().startswith("{"):
+            imap = parse_inline_yaml_mapping(" ".join(x.strip() for x in ch))
+            if imap:
+                hop = imap.get("dialer-proxy", "").strip()
+                if hop:
+                    relay_hops.add(hop)
+                nm = imap.get("name", "").strip()
                 if nm and nm not in names:
                     names.append(nm)
                 continue
-        m_line = re.match(r"^\s{0,4}(?:-\s+)?name\s*:\s*(?:\"([^\"]+)\"|'([^']+)'|([^#\n]+?))\s*(?:#.*)?$", stripped)
-        if m_line:
-            nm = (m_line.group(1) or m_line.group(2) or m_line.group(3) or "").strip()
-            if nm and nm not in names:
-                names.append(nm)
+        for ln_c in ch:
+            m_dp = _re_block_dp.match(ln_c)
+            if m_dp:
+                hop = _unquote_yaml_scalar(m_dp.group(1))
+                if hop:
+                    relay_hops.add(hop)
+            m_nm = _re_block_name.match(ln_c)
+            if m_nm:
+                nm = _unquote_yaml_scalar(m_nm.group(1))
+                if nm and nm not in names:
+                    names.append(nm)
 
     if not names:
         raise ValueError("未能从节点 YAML 解析出 name 字段")
@@ -189,7 +386,7 @@ def build_mihomo_config_yaml(
 ) -> tuple[str, list[str]]:
     port = config.validate_local_port(local_port)
     proxies_block, names = normalize_and_extract_proxy_names(proxies_yaml)
-    quoted_names = "\n".join(f'      - "{n.replace(chr(34), chr(92) + chr(34))}"' for n in names)
+    quoted_names = "\n".join(f"      - {json.dumps(n, ensure_ascii=False)}" for n in names)
     dl_rule = "" if allow_downloads_claude else "  - DOMAIN-SUFFIX,downloads.claude.ai,REJECT\n"
     ctrl_block = (
         f'external-controller: 127.0.0.1:{int(ctrl_port)}\nsecret: "{ctrl_secret}"\n'
@@ -212,7 +409,18 @@ tcp-concurrent: true
 {ctrl_block}tun:
   enable: false
 dns:
-  enable: false
+  enable: true
+  ipv6: false
+  enhanced-mode: normal
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  proxy-server-nameserver:
+    - https://223.5.5.5/dns-query
+    - 119.29.29.29
+  nameserver:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
 
 proxies:
 {proxies_block}

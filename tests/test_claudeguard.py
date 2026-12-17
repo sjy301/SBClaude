@@ -11,11 +11,13 @@ import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import ipaddress
 import json
 import os
 import re
 import socket
 import socketserver
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -338,7 +340,9 @@ class TestSBClaude(unittest.TestCase):
         self.assertIn("DOMAIN-SUFFIX,downloads.claude.ai,REJECT", yml_1)
         self.assertIn("AND,((NETWORK,UDP),(DST-PORT,443)),REJECT", yml_1)
         self.assertIn("IP-CIDR6,2607:6bc0::/48,REJECT,no-resolve", yml_1)
-        self.assertIn("enable: false", yml_1)
+        self.assertIn("enable: true", yml_1)
+        self.assertIn("proxy-server-nameserver:", yml_1)
+        self.assertNotIn("listen:", yml_1)
 
         # 2) Multi-node with dialer-proxy excludes relay hop from SLOT-PROXY
         chain_yaml = """
@@ -553,7 +557,7 @@ rules:
             self.assertIn("--disable-quic", bargs)
             self.assertIn("--disable-extensions", bargs)
             self.assertIn("--disable-sync", bargs)
-            self.assertIn("--disable-features=AsyncDns,DnsOverHttps,MediaRouter,DialMediaRouteProvider", bargs)
+            self.assertIn("--disable-features=AsyncDns,DnsOverHttps,MediaRouter,DialMediaRouteProvider,WebRtcHideLocalIpsWithMdns", bargs)
             self.assertIn("--disable-component-extensions-with-background-pages", bargs)
             with self.assertRaises(ValueError):
                 slot_watchdog.build_isolated_browser_args(slot, "chrome", "file:///etc/passwd", slots_dir=slots_dir)
@@ -783,12 +787,12 @@ rules:
                 h = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(h["ok"])
                 self.assertEqual(h["app"], "SBClaude")
-                self.assertEqual(h["version"], "2.6.0")
+                self.assertEqual(h["version"], "2.6.1")
 
                 c.request("GET", "/api/overview")
                 ov = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(ov["ok"])
-                self.assertEqual(ov["version"], "2.6.0")
+                self.assertEqual(ov["version"], "2.6.1")
                 self.assertIsInstance(ov["shortcuts_ready"], bool)
 
                 # v2.6 animated scene.svg & monochrome pixel Clawd SVG assets serve cleanly offline
@@ -1234,6 +1238,70 @@ proxy-groups:
         )
         _, nc_landing = slot_mihomo.normalize_and_extract_proxy_names(no_collide)
         self.assertEqual(nc_landing, ["Residential-Exit-Hop"])
+
+        # Real-world Clash flow mappings: space after `{`, nested `{...}` opts, quoted keys, `proxy-groups:` before `proxies:`, and Traditional Chinese regions
+        spaced_flow_yaml = """proxy-groups:
+  - name: AUTO
+    type: select
+    proxies:
+      - "🇺🇸 美國 Node, 01"
+rules:
+  - MATCH,AUTO
+proxies:
+  - { name: "Info Notice", type: direct }
+  - { name: "🇺🇸 美國 Node, 01", server: 1.2.3.4, port: 443, type: vless, uuid: "placeholder-not-uuid", reality-opts: { public-key: "pub", short-id: "1234" }, udp: true }
+  - { "name": "🇩🇪 德國 02", "server": "1.2.3.5", "port": 8443, "type": "trojan", "password": "p2", "ws-opts": { "path": "/ws", "headers": { "Host": "example.com" } } }
+"""
+        sf_nodes = subscription_store.parse_clash_proxies_yaml(spaced_flow_yaml)
+        self.assertEqual(len(sf_nodes), 2)
+        self.assertEqual(sf_nodes[0]["name"], "🇺🇸 美國 Node, 01")
+        self.assertEqual(sf_nodes[0]["region_code"], "US")
+        self.assertEqual(sf_nodes[1]["name"], "🇩🇪 德國 02")
+        self.assertEqual(sf_nodes[1]["region_code"], "DE")
+        sf_direct = subscription_store.compose_direct_sub_mihomo_yaml(sf_nodes[0]["raw_yaml"], sf_nodes[0]["name"])
+        _, sf_names = slot_mihomo.normalize_and_extract_proxy_names(sf_direct)
+        self.assertEqual(sf_names, ["🇺🇸 美國 Node, 01"])
+
+        # Universal formats: Clash JSON, bare-dash block YAML, HTML error hint, and Base64 multi-protocol URI list
+        json_sub = json.dumps({"proxies": [{"name": "JP-JSON", "type": "trojan", "server": "1.2.3.4", "port": 443, "password": "pw"}]})
+        jn = subscription_store.parse_clash_proxies_yaml(json_sub)
+        self.assertEqual([(n["name"], n["region_code"]) for n in jn], [("JP-JSON", "JP")])
+
+        bare_dash_yaml = "Proxy:\n  -\n    name: SG-Bare\n    type: socks5\n    server: 1.2.3.5\n    port: 1080\n"
+        bn = subscription_store.parse_clash_proxies_yaml(bare_dash_yaml)
+        self.assertEqual(bn[0]["name"], "SG-Bare")
+
+        with self.assertRaises(ValueError) as html_cm:
+            subscription_store.parse_clash_proxies_yaml("<!DOCTYPE html><html><body>Login</body></html>")
+        self.assertIn("HTML", str(html_cm.exception))
+
+        vm_json = base64.b64encode(json.dumps({
+            "ps": "US-VMess-01", "add": "1.2.3.4", "port": "443", "id": "demo-not-uuid",
+            "aid": "0", "net": "ws", "path": "/ws", "host": "cdn.example.com", "tls": "tls",
+        }).encode()).decode()
+        ss_cred = base64.b64encode(b"aes-256-gcm:demo-ss-pass").decode()
+        sep = "://"
+        uri_lines = "\n".join([
+            f"vmess{sep}{vm_json}",
+            f"vless{sep}demo-not-uuid@1.2.3.4:443?security=reality&sni=example.com&pbk=PUBKEY&sid=abcd&fp=chrome&flow=xtls-rprx-vision#SG-Reality",
+            f"trojan{sep}pass123@1.2.3.5:8443?sni=example.com#JP-Trojan",
+            f"ss{sep}{ss_cred}@1.2.3.4:8388#UK-SS",
+            f"hy2{sep}hy2pass@1.2.3.5:443?sni=example.com&obfs=salamander&obfs-password=op#DE-Hy2",
+            f"tuic{sep}demo-uid:tuicpass@1.2.3.4:443?sni=example.com&alpn=h3#CA-Tuic",
+            f"socks5{sep}u:p@1.2.3.5:10800#AU-Socks",
+        ])
+        b64_sub = base64.b64encode(uri_lines.encode("utf-8")).decode("ascii")
+        unodes = subscription_store.parse_clash_proxies_yaml(b64_sub)
+        self.assertEqual(len(unodes), 7)
+        self.assertEqual([n["type"] for n in unodes], ["vmess", "vless", "trojan", "ss", "hysteria2", "tuic", "socks5"])
+        self.assertEqual([n["region_code"] for n in unodes], ["US", "SG", "JP", "UK", "DE", "CA", "AU"])
+        # Verify converted URI node round-trips cleanly through Mihomo direct & chain composers
+        u_dir = subscription_store.compose_direct_sub_mihomo_yaml(unodes[1]["raw_yaml"], unodes[1]["name"])
+        _, u_names = slot_mihomo.build_mihomo_config_yaml(18298, u_dir)
+        self.assertEqual(u_names, ["SG-Reality"])
+        u_chain = subscription_store.compose_chained_mihomo_yaml(unodes[2]["raw_yaml"], unodes[2]["name"], "1.2.3.5:10800:u:p")
+        _, u_cnames = slot_mihomo.build_mihomo_config_yaml(18298, u_chain)
+        self.assertEqual(u_cnames, ["Residential-Exit"])
 
         # Encrypted SubscriptionStore + HTTP fetch + TCP latency test against local listener
         tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1684,6 +1752,156 @@ proxy-groups:
             if REPO_ROOT in sys.path:
                 sys.path.remove(REPO_ROOT)
 
+    def test_v261_end_to_end_hardening_regressions(self):
+        """Regression guard for v2.6.1: pure-stdlib macOS kcaes2 crypto, universal YAML/URI/hostname parser,
+        SQLite auth cookie login detection, fragmented WS frames, loopback TimeWait audit, and >512KB sub POST."""
+        # 1) Pure-stdlib authenticated encryption kcaes2 round-trip + tamper rejection
+        mkey = "demo-master-key-hex-not-real"
+        raw_secret = ("proxies:\n  - {name: 'BigSub', type: trojan, server: 1.2.3.4, port: 443}\n" * 60).encode("utf-8")
+        sealed = secret_store._seal_with_master_key(mkey, raw_secret)
+        self.assertTrue(sealed.startswith("kcaes2:"))
+        self.assertEqual(secret_store._open_with_master_key(mkey, sealed), raw_secret)
+        tampered_blob = bytearray(base64.b64decode(sealed[len("kcaes2:"):]))
+        tampered_blob[-1] ^= 0x01
+        tampered = "kcaes2:" + base64.b64encode(bytes(tampered_blob)).decode("ascii")
+        with self.assertRaises(RuntimeError):
+            secret_store._open_with_master_key(mkey, tampered)
+
+        # 2) SLOT_NAME_RE allows harmless punctuation while blocking HTML/shell injection; parse_upstream_proxy allow_hostname
+        self.assertTrue(config.SLOT_NAME_RE.match("Work (US) [Pro] + A/B & Co"))
+        self.assertIsNone(config.SLOT_NAME_RE.match("Bad<script>"))
+        self.assertIsNone(config.SLOT_NAME_RE.match("Bad;rm"))
+        with self.assertRaises(ValueError):
+            config.parse_upstream_proxy("res.example.com:10800:u:p")
+        hp = config.parse_upstream_proxy("res.example.com:10800:u:p", allow_hostname=True)
+        self.assertEqual((hp["host"], hp["port"], hp["username"]), ("res.example.com", 10800, "u"))
+        with self.assertRaises(ValueError):
+            config.parse_upstream_proxy("localhost:10800:u:p", allow_hostname=True)
+
+        # 3) Mihomo parser: unquoted apostrophe, unquoted `#` without leading space, backslash name, single-line share URI, hostname residential proxy
+        tricky_yaml = (
+            "# leading comment before proxies\n"
+            "proxies:\n"
+            "  - {name: Bob's US, type: trojan, server: 1.2.3.4, port: 443, password: p1}\n"
+            "  - name: 美国#01\n"
+            "    type: socks5\n"
+            "    server: 1.2.3.5\n"
+            "    port: 1080\n"
+            '  - {name: "US\\\\Backslash", type: http, server: 1.2.3.4, port: 8080}\n'
+        )
+        yml_t, names_t = slot_mihomo.build_mihomo_config_yaml(18311, tricky_yaml)
+        self.assertEqual(names_t, ["Bob's US", "美国#01", "US\\Backslash"])
+        self.assertIn(json.dumps("US\\Backslash", ensure_ascii=False), yml_t)
+
+        sep = "://"
+        single_uri = f"vless{sep}demo-not-uuid@1.2.3.4:443?security=reality&sni=example.com&pbk=PUB&sid=01#URI-SelfHost"
+        _, uri_names = slot_mihomo.normalize_and_extract_proxy_names(single_uri)
+        self.assertEqual(uri_names, ["URI-SelfHost"])
+
+        _, host_names = slot_mihomo.normalize_and_extract_proxy_names("res.example.com:10800:u:p")
+        self.assertEqual(host_names, ["Slot-Node"])
+
+        # 4) Subscription parser & composer hardening: JSON dialer-proxy reject, trailing comment/comma, backslash relay, duplicate landing rename, proxies: [], h2/httpupgrade, Fake-IP SSRF allow
+        with self.assertRaises(ValueError):
+            subscription_store.compose_chained_mihomo_yaml(
+                '  - {"name": "BadJ", "type": "trojan", "server": "1.2.3.4", "port": 443, "dialer-proxy": "Hop"}',
+                "BadJ",
+                "1.2.3.5:10800:u:p",
+            )
+        chained_edge = subscription_store.compose_chained_mihomo_yaml(
+            '  - {name: "Relay\\\\01", type: trojan, server: 1.2.3.4, port: 443, password: p1}',
+            "Relay\\01",
+            '  - {name: "Relay\\\\01", type: socks5, server: 1.2.3.5, port: 10800,} # trailing note',
+        )
+        _, ce_names = slot_mihomo.normalize_and_extract_proxy_names(chained_edge)
+        self.assertEqual(ce_names, ["Relay\\01-Landing"])
+        self.assertIn(json.dumps("Relay\\01", ensure_ascii=False), chained_edge)
+
+        with self.assertRaises(ValueError):
+            subscription_store.parse_clash_proxies_yaml("proxies: []\nproxy-groups:\n  - name: AUTO\n    type: select\n")
+
+        tr_uris = "\n".join([
+            f"vless{sep}demo-uid@1.2.3.4:443?type=h2&path=/h2p&host=cdn.example.com&security=tls#US-H2",
+            f"vless{sep}demo-uid@1.2.3.5:443?type=httpupgrade&path=/up&host=cdn.example.com&security=tls#SG-HU",
+        ])
+        tr_nodes = subscription_store.parse_clash_proxies_yaml(tr_uris)
+        self.assertEqual([n["name"] for n in tr_nodes], ["US-H2", "SG-HU"])
+        self.assertIn("h2-opts", tr_nodes[0]["raw_yaml"])
+        self.assertIn("ws-opts", tr_nodes[1]["raw_yaml"])
+
+        self.assertFalse(subscription_store._is_forbidden_ssrf_ip(ipaddress.ip_address("198.18.0.1")))  # Clash Fake-IP must pass
+        self.assertTrue(subscription_store._is_forbidden_ssrf_ip(ipaddress.ip_address("127.0.0.1")))
+        self.assertTrue(subscription_store._is_forbidden_ssrf_ip(ipaddress.ip_address("192.168.1.1")))
+        self.assertTrue(subscription_store._is_forbidden_ssrf_ip(ipaddress.ip_address("10.0.0.0")))
+
+        # 5) detect_slot_logged_in: empty Electron Cookies DB (only __cf_bm) MUST be False; real .claude.ai sessionKey MUST be True
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = os.path.join(tmp, "slots")
+            paths = config.slot_paths("slot-ck", sdir)
+            ck_dir = os.path.join(paths["user_data_dir"], "Network")
+            os.makedirs(ck_dir, exist_ok=True)
+            ck_db = os.path.join(ck_dir, "Cookies")
+            conn = sqlite3.connect(ck_db)
+            conn.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT)")
+            conn.execute("INSERT INTO cookies VALUES ('.claude.ai', '__cf_bm', 'cf-bot-token')")
+            conn.commit()
+            conn.close()
+            self.assertFalse(slot_guard.detect_slot_logged_in("slot-ck", sdir)["logged_in"])
+
+            conn = sqlite3.connect(ck_db)
+            conn.execute("INSERT INTO cookies VALUES ('.claude.ai', 'sessionKey', 'sk-ant-sid-demo')")
+            conn.commit()
+            conn.close()
+            self.assertTrue(slot_guard.detect_slot_logged_in("slot-ck", sdir)["logged_in"])
+
+        # 6) Audit loopback TimeWait / CloseWait does not false-positive
+        self.assertTrue(slot_audit.classify_tcp_connection("127.0.0.1", 59999, "TimeWait", 18101)[0])
+        self.assertTrue(slot_audit.classify_tcp_connection("127.0.0.1", 59999, "CloseWait", 18101)[0])
+        self.assertFalse(slot_audit.classify_tcp_connection("160.79.104.10", 443, "TimeWait", 18101)[0])
+
+        # 7) Fragmented RFC6455 WebSocket frames reassemble cleanly in SimpleWebSocketClient.recv_text()
+        part1 = b'{"id":1,"result":'
+        part2 = b'{"ok":true}}'
+        f1 = bytes([0x01, len(part1)]) + part1  # FIN=0, opcode=text(0x1)
+        f2 = bytes([0x80, len(part2)]) + part2  # FIN=1, opcode=continuation(0x0)
+        p1 = slot_browser_fp._decode_ws_frame_full(f1 + f2)
+        self.assertIsNotNone(p1)
+        self.assertEqual((p1[0], p1[1], p1[2]), (False, 0x1, part1))
+        ws_mock = slot_browser_fp.SimpleWebSocketClient.__new__(slot_browser_fp.SimpleWebSocketClient)
+        s_a, s_b = socket.socketpair()
+        try:
+            ws_mock.sock = s_a
+            ws_mock._buf = f1 + f2
+            self.assertEqual(ws_mock.recv_text(timeout=1.0), '{"id":1,"result":{"ok":true}}')
+        finally:
+            s_a.close()
+            s_b.close()
+
+        # 8) /api/subs/add accepts >512 KB subscription payload (up to 8 MB) without 400 body-too-large
+        with tempfile.TemporaryDirectory() as tmp:
+            sjson = os.path.join(tmp, "slots.json")
+            sdir = os.path.join(tmp, "slots")
+            state = panel_server.PanelState(sjson, sdir, 0)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), panel_server.make_handler(state))
+            port = srv.server_address[1]
+            state.port = port
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                big_pad = ("# padding comment line for large subscription test\n" * 12000)
+                big_yaml = big_pad + 'proxies:\n  - {name: "US-BigSub-01", type: trojan, server: 1.2.3.4, port: 443, password: p1}\n'
+                body = json.dumps({"name": "BigSub600KB", "raw_yaml": big_yaml}).encode("utf-8")
+                self.assertGreater(len(body), 550_000)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                c.request("POST", "/api/subs/add", body=body, headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
+                resp = c.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200, data)
+                self.assertEqual(data["subscription"]["node_count"], 1)
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
     def test_repo_privacy_sanitization(self):
         """Assert ZERO real secrets, private keys, personal paths, or non-allowlisted public IPs exist anywhere in the repo."""
         allowed_ips = {
@@ -1693,7 +1911,7 @@ proxy-groups:
             "126.255.255.255", "127.0.0.0", "127.0.0.1", "128.0.0.0",
             "153.61.224.0", "160.79.104.0", "160.79.104.10",
             "169.254.0.0", "172.16.0.0", "192.168.0.0", "192.168.1.1",
-            "198.18.0.1", "198.51.100.77", "223.5.5.5",
+            "198.18.0.0", "198.18.0.1", "198.51.100.77", "223.5.5.5",
             "255.0.0.0", "255.255.255.255",
         }
         generic_patterns = [

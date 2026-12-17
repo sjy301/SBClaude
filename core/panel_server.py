@@ -29,6 +29,11 @@ if sys.version_info < (3, 10):
             ctypes.windll.user32.MessageBoxW(None, _msg, "SBClaude Python 版本过低", 0x10)
         except Exception:
             pass
+    elif sys.platform == "darwin":
+        try:
+            subprocess.run(["osascript", "-e", 'on run argv\ndisplay alert "SBClaude Python 版本过低" message (item 1 of argv) as critical\nend run', "--", _msg], timeout=8)
+        except Exception:
+            pass
     sys.stderr.write(_msg + "\n")
     sys.exit(1)
 
@@ -57,6 +62,7 @@ class PanelState:
         self.ip_pool = config.IpPoolStore(os.path.join(base_dir, "ip_pool.json"))
         self.sub_store = subscription_store.SubscriptionStore(os.path.join(base_dir, "subscriptions.json"))
         self.lock = threading.Lock()
+        self._slot_probe_locks: dict[str, threading.Lock] = {}
         self.last_gates: dict[str, dict] = {}
         self.last_audits: dict[str, dict] = {}
         self.last_purities: dict[str, dict] = {}
@@ -71,6 +77,14 @@ class PanelState:
 
     def is_strict_mode(self) -> bool:
         return bool(config.load_prefs(self.prefs_json).get("strict_mode"))
+
+    def get_slot_probe_lock(self, slot_id: str) -> threading.Lock:
+        with self.lock:
+            lk = self._slot_probe_locks.get(slot_id)
+            if lk is None:
+                lk = threading.Lock()
+                self._slot_probe_locks[slot_id] = lk
+            return lk
 
     def invalidate_slot_gate(self, slot_id: str | None = None) -> None:
         with self.lock:
@@ -275,7 +289,7 @@ def build_overview(state: PanelState) -> dict:
 
     return {
         "ok": True,
-        "version": "2.6.0",
+        "version": "2.6.1",
         "edition": "app" if config.IS_FROZEN else "lite",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
         "host_os_kind": slot_browser_fp.current_host_os_kind(),
@@ -405,7 +419,7 @@ def diagnose_slot_issues(state: PanelState, slot: dict) -> dict:
             "key": "firewall",
             "title": "内核数学补集防火墙死锁",
             "ok": bool(fw["ok"]),
-            "auto_fixable": (not fw["ok"]) and exe_ok,
+            "auto_fixable": (not fw["ok"]) and (exe_ok or os.path.exists(paths["cli_exe_path"])),
             "severity": "error" if not fw["ok"] else "ok",
             "detail": fw["summary"],
         },
@@ -496,7 +510,7 @@ def auto_fix_slot_issues(
     # 5. Optional firewall re-lock (triggers UAC on Windows)
     if fix_firewall:
         fw = slot_guard.check_slot_firewall(sid, int(slot["local_port"]), state.slots_dir)
-        if not fw["ok"] and os.path.exists(paths["exe_path"]):
+        if not fw["ok"] and (os.path.exists(paths["exe_path"]) or os.path.exists(paths["cli_exe_path"])):
             try:
                 _apply_slot_firewall(slot, state.slots_dir, remove_only=False)
                 state.invalidate_fw_cache(sid)
@@ -548,7 +562,7 @@ def _apply_slot_firewall(slot: dict, slots_dir: str, *, remove_only: bool = Fals
         arg_list = f'-NoProfile -ExecutionPolicy Bypass -File "{ps_script}" -SlotId "{sid}" -AllowedPort {port} -SlotsDir "{slots_dir}"{extra}'
         safe_args = arg_list.replace("'", "''")
         ps_elev = f"$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '{safe_args}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
-        res = platform_util.run_quiet(["powershell.exe", "-NoProfile", "-Command", ps_elev], timeout=60)
+        res = platform_util.run_quiet(["powershell.exe", "-NoProfile", "-Command", ps_elev], timeout=120)
         fw = slot_guard.check_slot_firewall(sid, port, slots_dir)
         action_txt = "移除死锁" if remove_only else "施加死锁"
         slot_guard.append_slot_log(sid, f"[Firewall] UAC {action_txt}结束 rc={res.returncode} | {fw['summary']}", "OK" if (remove_only or fw["ok"]) else "WARN", slots_dir)
@@ -761,11 +775,11 @@ def make_handler(state: PanelState):
             self.end_headers()
             self.wfile.write(body)
 
-        def _read_json(self) -> dict:
+        def _read_json(self, max_bytes: int = 524288) -> dict:
             length = int(self.headers.get("Content-Length") or "0")
             if length <= 0:
                 return {}
-            if length > 524288:
+            if length > max_bytes:
                 raise ValueError("请求体过大")
             raw = self.rfile.read(length)
             data = json.loads(raw.decode("utf-8"))
@@ -829,7 +843,7 @@ def make_handler(state: PanelState):
                     self._send_json(200, {
                         "ok": True,
                         "app": "SBClaude",
-                        "version": "2.6.0",
+                        "version": "2.6.1",
                         "edition": "app" if config.IS_FROZEN else "lite",
                         "pid": os.getpid(),
                         "port": state.port,
@@ -969,7 +983,7 @@ def make_handler(state: PanelState):
                 return
             path = urllib.parse.urlsplit(self.path).path
             try:
-                body = self._read_json()
+                body = self._read_json(max_bytes=(subscription_store.MAX_SUB_BYTES + 65536) if path == "/api/subs/add" else 524288)
 
                 if path == "/api/autostart/toggle":
                     enabled = bool(body.get("enabled"))
@@ -1024,7 +1038,7 @@ def make_handler(state: PanelState):
 
                             for idx, s in enumerate(slots_to_sync):
                                 sid_i = s["id"]
-                                _set_u("syncing", f"正在停机并同步槽位 {sid_i} 二进制副本...", 82 + idx * 3)
+                                _set_u("syncing", f"正在停机并同步槽位 {sid_i} 二进制副本...", min(96, 82 + idx * 3))
                                 slot_watchdog.stop_slot_processes(sid_i, state.slots_dir)
                                 slot_guard.rebuild_slot_desktop(s, slots_dir=state.slots_dir)
                                 if include_cli and template_downloader.get_cli_template_info()["ready"]:
@@ -1194,42 +1208,52 @@ def make_handler(state: PanelState):
                     if not slot:
                         raise ValueError("未找到槽位")
                     all_slots = state.store.list_slots()
-                    temp_mh = temp_br = temp_th = None
                     port = int(slot["local_port"])
-                    if not slot_guard.is_local_port_open(port, timeout=0.35) and slot.get("mode") in ("mihomo", "bridge"):
-                        paths = config.slot_paths(sid, state.slots_dir)
-                        if slot["mode"] == "mihomo":
-                            temp_mh = slot_mihomo.ManagedMihomoProcess(port, state.store.decrypt_upstream(slot), paths["mihomo_dir"])
-                            temp_mh.start(wait_timeout=8.0)
-                        else:
-                            from slot_proxy import SlotProxyServer
-                            temp_br = SlotProxyServer(port, state.store.decrypt_upstream(slot))
-                            temp_th = threading.Thread(target=temp_br.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
-                            temp_th.start()
-                    try:
+                    with state.get_slot_probe_lock(sid):
+                        temp_mh = temp_br = temp_th = None
+                        if not slot_guard.is_local_port_open(port, timeout=0.35) and slot.get("mode") in ("mihomo", "bridge"):
+                            paths = config.slot_paths(sid, state.slots_dir)
+                            if slot["mode"] == "mihomo":
+                                temp_mh = slot_mihomo.ManagedMihomoProcess(port, state.store.decrypt_upstream(slot), paths["mihomo_dir"])
+                                temp_mh.start(wait_timeout=8.0)
+                            else:
+                                from slot_proxy import SlotProxyServer
+                                temp_br = SlotProxyServer(port, state.store.decrypt_upstream(slot))
+                                temp_th = threading.Thread(target=temp_br.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
+                                temp_th.start()
                         prev_lk = slot_guard.get_lock_state(sid, state.slots_dir)
                         unlocked_attempt = bool(body.get("unlock") and prev_lk.get("locked"))
-                        if unlocked_attempt:
-                            slot_guard.set_lock_state(sid, False, "用户复检请求解锁", slots_dir=state.slots_dir)
-                        gate = slot_guard.run_six_dim_gate(slot, all_slots, slots_dir=state.slots_dir, require_firewall=True, strict_mode=state.is_strict_mode())
-                        if unlocked_attempt and not gate.get("ok"):
-                            slot_guard.set_lock_state(
-                                sid,
-                                True,
-                                prev_lk.get("reason") or "6 维复检未通过，维持 Fail-Closed 锁定",
-                                slots_dir=state.slots_dir,
-                            )
-                        with state.lock:
-                            state.last_gates[sid] = gate
-                        state.invalidate_fw_cache(sid)
-                        self._send_json(200, {"ok": True, "gate": gate})
-                    finally:
-                        if temp_br is not None:
-                            temp_br.shutdown_and_sever()
-                        if temp_th is not None:
-                            temp_th.join(timeout=2.0)
-                        if temp_mh is not None:
-                            temp_mh.stop()
+                        try:
+                            if unlocked_attempt:
+                                slot_guard.set_lock_state(sid, False, "用户复检请求解锁", slots_dir=state.slots_dir)
+                            gate = slot_guard.run_six_dim_gate(slot, all_slots, slots_dir=state.slots_dir, require_firewall=True, strict_mode=state.is_strict_mode())
+                            if unlocked_attempt and not gate.get("ok"):
+                                slot_guard.set_lock_state(
+                                    sid,
+                                    True,
+                                    prev_lk.get("reason") or "6 维复检未通过，维持 Fail-Closed 锁定",
+                                    slots_dir=state.slots_dir,
+                                )
+                            with state.lock:
+                                state.last_gates[sid] = gate
+                            state.invalidate_fw_cache(sid)
+                            self._send_json(200, {"ok": True, "gate": gate})
+                        except Exception:
+                            if unlocked_attempt:
+                                slot_guard.set_lock_state(
+                                    sid,
+                                    True,
+                                    prev_lk.get("reason") or "6 维复检异常，维持 Fail-Closed 锁定",
+                                    slots_dir=state.slots_dir,
+                                )
+                            raise
+                        finally:
+                            if temp_br is not None:
+                                temp_br.shutdown_and_sever()
+                            if temp_th is not None:
+                                temp_th.join(timeout=2.0)
+                            if temp_mh is not None:
+                                temp_mh.stop()
                     return
 
                 if path == "/api/slot/start":
@@ -1257,7 +1281,8 @@ def make_handler(state: PanelState):
                     slot = state.store.get(str(body.get("slot_id") or ""))
                     if not slot:
                         raise ValueError("未找到槽位")
-                    rep = slot_audit.run_deep_audit(slot, state.store.list_slots(), slots_dir=state.slots_dir, store=state.store)
+                    with state.get_slot_probe_lock(slot["id"]):
+                        rep = slot_audit.run_deep_audit(slot, state.store.list_slots(), slots_dir=state.slots_dir, store=state.store)
                     with state.lock:
                         state.last_audits[slot["id"]] = rep
                     self._send_json(200, {"ok": True, "audit": rep})
@@ -1334,7 +1359,8 @@ def make_handler(state: PanelState):
                     slot = state.store.get(str(body.get("slot_id") or ""))
                     if not slot:
                         raise ValueError("未找到槽位")
-                    res = slot_audit.run_slot_purity_check(slot, slots_dir=state.slots_dir, store=state.store)
+                    with state.get_slot_probe_lock(slot["id"]):
+                        res = slot_audit.run_slot_purity_check(slot, slots_dir=state.slots_dir, store=state.store)
                     with state.lock:
                         state.last_purities[slot["id"]] = res
                     self._send_json(200, res)
@@ -1751,6 +1777,11 @@ def make_handler(state: PanelState):
                     res = env_cleaner.archive_legacy_residue(safe_paths)
                     with state.lock:
                         state.env_cache = (0.0, {})
+                    moved_cnt = len(res.get("moved") or [])
+                    errs = res.get("errors") or []
+                    if moved_cnt == 0 and errs:
+                        self._send_json(400, {**res, "ok": False, "error": f"未能归档所选残留：{errs[0]}"})
+                        return
                     self._send_json(200, {**res, "all_moved": bool(res.get("ok")), "ok": True})
                     return
 

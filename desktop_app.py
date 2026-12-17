@@ -13,6 +13,7 @@ import http.client
 from http.server import ThreadingHTTPServer
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -116,6 +117,14 @@ def launch_desktop_gui() -> int:
             if platform_util.IS_WINDOWS:
                 import ctypes
                 ctypes.windll.user32.MessageBoxW(None, msg, "SBClaude 端口冲突", 0x10)
+            elif platform_util.IS_MACOS:
+                try:
+                    subprocess.run(
+                        ["osascript", "-e", 'on run argv\ndisplay alert "SBClaude 端口冲突" message (item 1 of argv) as critical\nend run', "--", msg],
+                        timeout=8,
+                    )
+                except Exception:
+                    pass
             else:
                 _safe_write(sys.stderr, msg + "\n")
             return 1
@@ -144,14 +153,21 @@ def launch_desktop_gui() -> int:
         )
         webview.start(private_mode=False)
     except Exception:
-        # Graceful fallback if OS WebView2 runtime is missing on an older Windows install
-        platform_util.open_app_window(url)
+        # Graceful fallback if OS WebView2/WKWebView runtime is unavailable: hand off cleanly to background panel + browser
+        if state is not None:
+            state.stop_bg.set()
         if server is not None:
-            try:
-                while True:
-                    time.sleep(1.0)
-            except KeyboardInterrupt:
-                pass
+            server.shutdown()
+            server.server_close()
+            server = None
+            state = None
+        kwargs: dict = {"cwd": config.DATA_ROOT}
+        if platform_util.IS_WINDOWS:
+            kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            subprocess.Popen(platform_util.build_internal_cmd("panel_server", ["--browser"]), **kwargs)
+        except Exception:
+            platform_util.open_app_window(url)
     finally:
         if state is not None:
             state.stop_bg.set()

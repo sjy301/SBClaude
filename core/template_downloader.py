@@ -105,9 +105,13 @@ def verify_code_signature(target_path: str) -> tuple[bool, str]:
         return (out.startswith("Valid|") and ("Anthropic" in out)), out
 
     if platform_util.IS_MACOS:
-        res = platform_util.run_quiet(["codesign", "--verify", "--deep", "--strict", "-dv", target_path], timeout=20)
-        out = (res.stdout + "\n" + res.stderr).strip()
-        return (res.returncode == 0 and ("Anthropic" in out)), out[:220]
+        v_res = platform_util.run_quiet(["codesign", "--verify", "--deep", "--strict", target_path], timeout=20)
+        if v_res.returncode != 0:
+            v_out = (v_res.stdout + "\n" + v_res.stderr).strip()
+            return False, f"codesign verify failed: {v_out[:200]}"
+        d_res = platform_util.run_quiet(["codesign", "-dv", "--verbose=4", target_path], timeout=20)
+        out = (d_res.stdout + "\n" + d_res.stderr).strip()
+        return (d_res.returncode == 0 and ("Anthropic" in out)), out[:220]
 
     return False, "Unsupported OS for code signature verification"
 
@@ -180,7 +184,7 @@ def _http_get_via_local_proxy(
                 headers={
                     "Host": host if port in (80, 443) else f"{host}:{port}",
                     "Connection": "close",
-                    "User-Agent": "SBClaude-Downloader/1.0",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
                 },
             )
             resp = conn.getresponse()
@@ -407,8 +411,11 @@ def download_official_template(
     except Exception as exc:
         if stage_extract and os.path.isdir(stage_extract):
             shutil.rmtree(stage_extract, ignore_errors=True)
-        _emit("error", str(exc), 100, ok=False)
-        raise
+        msg = str(exc)
+        if str(mode or "").strip().lower() == "external" and "downloads.claude.ai" in msg:
+            msg += "（提示：若外部代理启用了阻断 downloads.claude.ai 的防更新规则，请改用内置独立代理或临时放行该域名后重试）"
+        _emit("error", msg, 100, ok=False)
+        raise RuntimeError(msg) from exc
     finally:
         _stop_ephemeral_download_proxy(mh, br, th)
         try:

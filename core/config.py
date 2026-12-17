@@ -83,7 +83,8 @@ FORBIDDEN_PORTS = frozenset({53, 1053, 5353, PANEL_PORT})
 BLOCKED_COUNTRIES = frozenset({"CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU"})
 
 SLOT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
-SLOT_NAME_RE = re.compile(r"^[\w\u4e00-\u9fff .-]{1,32}$")
+SLOT_NAME_RE = re.compile(r"^[\w\u4e00-\u9fff .\-()\[\]+/@&]{1,32}$")
+_VALID_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
 STORE_LOCK = threading.Lock()
 
 
@@ -147,16 +148,17 @@ def complement_tcp_port_ranges(allowed_port: int) -> list[str]:
     return ranges
 
 
-def parse_upstream_proxy(raw: str) -> dict:
-    """Parse 4-part (`IP:PORT:USER:PASS`) or URL (`http://` / `socks5://`) upstream proxy."""
+def parse_upstream_proxy(raw: str, *, allow_hostname: bool = False) -> dict:
+    """Parse 4-part (`HOST:PORT:USER:PASS`) or URL (`http://` / `socks5://`) upstream proxy."""
     if not isinstance(raw, str) or not raw.strip() or len(raw) > 1024:
         raise ValueError("请输入有效的代理地址")
     text = raw.strip()
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         raise ValueError("代理地址包含非法控制字符或换行")
 
-    m4 = re.match(r"^(?:(http|socks5h?)://)?(\d+\.\d+\.\d+\.\d+):(\d{1,5}):([^:\s]+):(.+)$", text, re.IGNORECASE)
-    m_at = None if "://" in text else re.match(r"^([^:\s/@]+):([^@\s/]+)@(\d+\.\d+\.\d+\.\d+):(\d{1,5})$", text)
+    host_pat = r"([A-Za-z0-9.-]+)" if allow_hostname else r"(\d+\.\d+\.\d+\.\d+)"
+    m4 = re.match(rf"^(?:(http|socks5h?)://)?{host_pat}:(\d{{1,5}}):([^:\s]+):(.+)$", text, re.IGNORECASE)
+    m_at = None if "://" in text else re.match(rf"^([^:\s/@]+):([^@\s/]+)@{host_pat}:(\d{{1,5}})$", text)
     if m4:
         scheme = "socks5" if (m4.group(1) or "").lower().startswith("socks5") else (m4.group(1) or "http").lower()
         host = m4.group(2)
@@ -186,10 +188,15 @@ def parse_upstream_proxy(raw: str) -> dict:
         username = urllib.parse.unquote(parsed.username or "")
         password = urllib.parse.unquote(parsed.password or "")
 
-    if not is_valid_ipv4(host):
+    if is_valid_ipv4(host):
+        if host != "127.0.0.1" and not is_public_ipv4(host):
+            raise ValueError("代理入口仅接受 127.0.0.1 或公网 IPv4 地址")
+    elif allow_hostname:
+        low_h = host.lower().rstrip(".")
+        if not _VALID_HOST_RE.match(low_h) or low_h in ("localhost",) or low_h.endswith((".localhost", ".local", ".internal")):
+            raise ValueError("代理主机名无效或指向本地内网域名")
+    else:
         raise ValueError("代理入口仅接受数字 IPv4 地址（避免域名解析泄露）")
-    if host != "127.0.0.1" and not is_public_ipv4(host):
-        raise ValueError("代理入口仅接受 127.0.0.1 或公网 IPv4 地址")
     if port < 1 or port > 65535:
         raise ValueError("代理端口超出 1-65535 范围")
     if host == "127.0.0.1" and port in FORBIDDEN_PORTS:

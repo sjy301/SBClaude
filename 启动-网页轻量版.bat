@@ -9,16 +9,19 @@ for %%N in (pythonw.exe pyw.exe python.exe) do (
     for /f "delims=" %%P in ('where %%N 2^>nul') do (
       if not defined PYEXE (
         echo "%%P" | findstr /i "WindowsApps" >nul
-        if errorlevel 1 set "PYEXE=%%P"
+        if errorlevel 1 (
+          "%%P" -c "import sys; raise SystemExit(0 if sys.version_info>=(3,10) else 1)" >nul 2>&1
+          if not errorlevel 1 set "PYEXE=%%P"
+        )
       )
     )
   )
 )
 if not defined PYEXE (
-  for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*") do (
+  for %%V in (Python314 Python313 Python312 Python311 Python310) do (
     if not defined PYEXE (
-      if exist "%%D\pythonw.exe" set "PYEXE=%%D\pythonw.exe"
-      if not defined PYEXE if exist "%%D\python.exe" set "PYEXE=%%D\python.exe"
+      if exist "%LOCALAPPDATA%\Programs\Python\%%V\pythonw.exe" set "PYEXE=%LOCALAPPDATA%\Programs\Python\%%V\pythonw.exe"
+      if not defined PYEXE if exist "%LOCALAPPDATA%\Programs\Python\%%V\python.exe" set "PYEXE=%LOCALAPPDATA%\Programs\Python\%%V\python.exe"
     )
   )
 )
