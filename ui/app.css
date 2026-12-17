@@ -585,14 +585,14 @@ body:not(.scene-off) .callout.err { background: rgba(254, 242, 242, 0.78); }
 
 /* Live Route Hits + Light Editorial Audit Timeline (ZERO BLACK BOX!) */
 .claude-hit-box {
-  background: linear-gradient(135deg, #FFFDF7 0%, #FFF7ED 100%);
-  border: 1px solid var(--claude-border);
+  background: linear-gradient(135deg, #F0FDF4 0%, #ECFDF5 100%);
+  border: 1px solid #A7F3D0;
   border-radius: 14px; padding: 13px 15px; margin-bottom: 13px;
 }
 .rule-tags { display: flex; flex-wrap: wrap; gap: 5px; margin: 7px 0 10px; }
 .rule-tag {
   font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 6px;
-  background: rgba(217, 119, 6, 0.11); color: var(--claude-deep);
+  background: rgba(16, 185, 129, 0.13); color: #047857;
 }
 .rule-tag.reject { background: var(--rose-soft); color: var(--rose); }
 
@@ -603,19 +603,64 @@ body:not(.scene-off) .callout.err { background: rgba(254, 242, 242, 0.78); }
   padding: 6.5px 10px; border-radius: 10px;
   background: var(--surface-tint); border: 1px solid var(--border); font-size: 12px;
 }
-.hit-row.claude { background: #FFF; border-color: var(--claude-border); }
+.hit-row.claude { background: #FFF; border-color: #A7F3D0; }
 .hit-row.blocked { background: var(--rose-soft); border-color: var(--rose-border); }
 .hit-time { font-family: var(--mono); font-size: 11px; color: var(--muted); flex-shrink: 0; }
 .hit-domain { font-family: var(--mono); font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 90px; }
-.hit-arrow { color: #94A3B8; font-weight: 700; flex-shrink: 0; }
+.hit-arrow { color: #10B981; font-weight: 700; flex-shrink: 0; }
+.hit-row.blocked .hit-arrow { color: var(--rose); }
 .hit-target {
   font-family: var(--mono); font-size: 11px; font-weight: 700;
   padding: 2px 8px; border-radius: 7px; flex-shrink: 0;
   max-width: 48%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  background: var(--teal-soft); color: var(--teal-deep);
+  background: #ECFDF5; color: #047857; border: 1px solid #A7F3D0;
 }
-.hit-target.claude { background: var(--claude-soft); color: var(--claude-deep); }
-.hit-target.blocked { background: var(--rose); color: #FFF; }
+.hit-target.claude { background: #ECFDF5; color: #047857; border: 1px solid #6EE7B7; }
+.hit-target.blocked { background: var(--rose); color: #FFF; border-color: var(--rose); }
+
+/* Progressive-Disclosure "More Tools" Popover Menu */
+.more-menu { position: relative; display: inline-block; }
+.more-menu > summary { list-style: none; }
+.more-menu > summary::-webkit-details-marker { display: none; }
+.more-menu[open] > summary { background: var(--surface-tint); border-color: var(--border-strong); color: var(--ink); }
+.more-panel {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 45;
+  min-width: 264px; max-width: 310px; padding: 6px;
+  background: rgba(255, 255, 255, 0.98); backdrop-filter: blur(12px);
+  border: 1px solid var(--border-strong); border-radius: 14px;
+  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.16);
+  display: flex; flex-direction: column; gap: 2px;
+  animation: modalPop 0.14s ease;
+}
+.more-panel.align-left { right: auto; left: 0; }
+.more-item {
+  width: 100%; border: none; background: transparent; text-align: left;
+  padding: 8px 10px; border-radius: 10px; cursor: pointer;
+  display: flex; flex-direction: column; gap: 1px;
+  font: inherit; color: var(--ink); transition: background 0.12s ease;
+}
+.more-item:hover:not(:disabled) { background: var(--bg-subtle); }
+.more-item:disabled { opacity: 0.45; cursor: not-allowed; }
+.more-item strong { font-size: 12.5px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+.more-item span { font-size: 11px; color: var(--muted); font-weight: 500; line-height: 1.35; }
+.more-item.danger strong { color: var(--rose); }
+.more-item.danger:hover:not(:disabled) { background: var(--rose-soft); }
+.more-sep { height: 1px; background: var(--border); margin: 4px 6px; }
+
+/* Cleanup Jump Highlight Target */
+.route-card.cleanup-focus {
+  border-color: var(--claude);
+  background: #FFFBEB;
+  box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.22);
+}
+.residue-tip-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 9px 13px; border-radius: 12px; font-size: 12px;
+  background: #FFFBEB; border: 1px solid #FDE68A; color: #92400E;
+}
+.residue-tip-bar.soft {
+  background: var(--surface-tint); border: 1px dashed var(--border-strong); color: var(--ink-2);
+}
 
 /* Light Editorial Audit Feed (Replaces ugly black console!) */
 .light-log-feed {

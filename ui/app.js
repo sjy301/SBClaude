@@ -39,8 +39,39 @@ const STATE = {
   probingAllPool: false,
   standbyProbeMap: {},
   subDirectProbe: null,
+  cleanupHighlightSlotId: null,
+  dismissedLoginTipSlots: new Set(),
   sceneBgEnabled: (function () { try { return localStorage.getItem("sbclaude_scene_bg") !== "0"; } catch (_e) { return true; } })(),
 };
+
+document.addEventListener("click", (ev) => {
+  const inside = ev.target && ev.target.closest ? ev.target.closest("details.more-menu") : null;
+  document.querySelectorAll("details.more-menu[open]").forEach(el => {
+    if (el !== inside) el.removeAttribute("open");
+  });
+});
+
+function closeMoreMenus() {
+  document.querySelectorAll("details.more-menu[open]").forEach(el => el.removeAttribute("open"));
+}
+
+function jumpToSlotCleanup(sid, focusKind = "slot") {
+  closeMoreMenus();
+  if (sid) STATE.selectedSlotId = sid;
+  STATE.cleanupHighlightSlotId = focusKind === "slot" ? (sid || null) : "__host__";
+  STATE.cleanSubTab = "residue";
+  switchView("cleanup");
+  setTimeout(() => {
+    const targetId = focusKind === "slot" && sid ? `cleanup-slot-${sid}` : "cleanup-host-residue";
+    const el = document.getElementById(targetId);
+    if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, 220);
+}
+
+function dismissLoginResidueTip(sid) {
+  if (sid) STATE.dismissedLoginTipSlots.add(sid);
+  renderCurrentView();
+}
 
 const COUNTRY_LANG_MAP = {
   US: "en-US", GB: "en-GB", UK: "en-GB", CA: "en-CA", AU: "en-AU",
@@ -212,6 +243,7 @@ function activeSlot() {
 }
 
 function isTypingInView() {
+  if (document.querySelector("details.more-menu[open]")) return true;
   const el = document.activeElement;
   if (!el) return false;
   return ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) && Boolean(el.closest("#viewMount"));
@@ -714,12 +746,20 @@ function renderOverviewHTML() {
   if (s.lock_state.locked) autoSteps.push("复检解锁");
   if (!s.firewall.ok) autoSteps.push("弹出防火墙死锁确认");
   const needsAutoPrep = !s.runtime.running && autoSteps.length > 0;
+  const hostRes = (d.env_quick && d.env_quick.residue) || {};
+  const hostResCount = ((hostRes.items || []).length) + ((hostRes.msix_packages || []).length);
+  const showSlotLoginTip = Boolean(s.logged_in && s.logged_in.logged_in && !STATE.dismissedLoginTipSlots.has(s.id));
 
   return `
     ${renderSlotSelectorBar()}
     ${expiringSlots.length ? `<div class="callout warn">
       <div><strong>⏰ 静态住宅 IP 临期提醒：</strong>${expiringSlots.map(x => `「${esc(x.sl.name)}」(${esc(x.sl.expected_exit_ip)}) ${x.days <= 0 ? "已到期" : `仅剩 ${x.days} 天到期`}`).join("；")}，请提前续费或在备用池准备新 IP 防止突然断连。</div>
       <button class="btn xs soft" onclick="switchView('routes')">前往线路池</button>
+    </div>` : ""}
+
+    ${hostResCount > 0 ? `<div class="callout warn">
+      <div><strong>🧹 检测到本机存在 ${hostResCount} 处旧 Claude 全局登录/配置残留：</strong>如果之前裸连用过或旧号被封，建议先安全归档清理再继续，避免新号被旧记录关联。</div>
+      <button class="btn sm primary" onclick="jumpToSlotCleanup('${esc(s.id)}', 'host')">🧹 前往清理</button>
     </div>` : ""}
 
     <!-- Top Asymmetric 12-Col Hero Bento -->
@@ -744,10 +784,9 @@ function renderOverviewHTML() {
           <div class="shield-exit-meta">127.0.0.1:${s.local_port} · 48h 变更 ${s.cnt_48h} 次</div>
           <div class="shield-exit-meta">${esc(s.tz)}</div>
         </div>
-        <button class="btn xs soft" style="margin-top:8px" onclick="runSlotPurityCheck('${esc(s.id)}')">🧪 注册前 IP 纯净度 &amp; CF 排雷</button>
       </div>
 
-      <!-- Right 8 cols: Command & One-Click Diagnose/Auto-Fix Hub -->
+      <!-- Right 8 cols: Simplified 3-Button Command Hub + Progressive "More Tools" Menu -->
       <div class="span-8 command-hub">
         <div class="hub-header">
           <div>
@@ -759,33 +798,79 @@ function renderOverviewHTML() {
               <span class="badge ${s.logged_in.logged_in ? "teal" : "claude"}">${s.logged_in.logged_in ? "已登录" : "待登录"}</span>
             </div>
             <div class="hub-email">
-              ${acct.email ? `登录邮箱：${esc(acct.email)}` : "未检测到登录邮箱（登录后自动识别，或点击编辑手动备注）"}
+              ${acct.email ? `登录邮箱：${esc(acct.email)}` : "未检测到登录邮箱（登录后自动识别，或从「更多工具」编辑备注）"}
               ${s.expire_at ? ` · 静态 IP 到期 ${esc(s.expire_at)}` : ""}
             </div>
           </div>
-          <div class="action-bar">
-            <button class="btn sm soft" onclick="openSlotFolder('${esc(s.id)}', '')">📁 打开沙箱</button>
-            <button class="btn sm ghost" onclick="openSlotModal('${esc(s.id)}')">编辑</button>
-          </div>
         </div>
 
-        <!-- Primary Action Row -->
+        <!-- Primary Action Row: Only 3 Clear Plain-Chinese Buttons + "More Tools" Popover -->
         <div class="action-bar">
           ${busyOp && busyOp.kind === "desktop"
             ? `<button class="btn primary is-busy" disabled><span class="btn-spin"></span><span>正在打开桌面端…</span></button>`
             : (s.runtime.running
               ? `<button class="btn teal" onclick="startDesktop('${esc(s.id)}')" ${busyOp ? "disabled" : ""}>切回桌面窗口</button>`
-              : `<button class="btn primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || s.lock_state.locked || Boolean(busyOp)) ? "disabled" : ""}>${!s.firewall.ok && s.exe_ready ? "🧱 施加死锁并启动桌面端" : "🚀 安全启动桌面端"}</button>`)}
+              : (needsAutoPrep && !s.lock_state.locked
+                ? `<button class="btn primary ${(STATE.autoPrepareRunning || dl.running) ? "is-busy" : ""}" onclick="runAutoPrepareSlot('${esc(s.id)}')" ${(STATE.autoPrepareRunning || dl.running || Boolean(busyOp)) ? "disabled" : ""} title="自动完成：${esc(autoSteps.join(' -> '))}">${(STATE.autoPrepareRunning || dl.running) ? `<span class="btn-spin"></span><span>自动配齐中…</span>` : "✨ 一键准备并启动"}</button>`
+                : `<button class="btn primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || s.lock_state.locked || Boolean(busyOp)) ? "disabled" : ""}>🚀 启动 Claude 桌面端</button>`))}
+
           ${(s.runtime.any_running || (busyOp && busyOp.kind === "stop"))
-            ? `<button class="btn danger-soft ${busyOp && busyOp.kind === "stop" ? "is-busy" : ""}" onclick="stopSlot('${esc(s.id)}')" ${busyOp && busyOp.kind === "stop" ? "disabled" : ""}>${busyOp && busyOp.kind === "stop" ? `<span class="btn-spin"></span><span>停止中…</span>` : "⏹ 停止本槽位"}</button>`
+            ? `<button class="btn danger-soft ${busyOp && busyOp.kind === "stop" ? "is-busy" : ""}" onclick="stopSlot('${esc(s.id)}')" ${busyOp && busyOp.kind === "stop" ? "disabled" : ""}>${busyOp && busyOp.kind === "stop" ? `<span class="btn-spin"></span><span>停止中…</span>` : "⏹ 停止"}</button>`
             : ""}
-          <button class="btn soft ${busyOp && busyOp.kind === "cli" ? "is-busy" : ""}" onclick="launchCliPrompt('${esc(s.id)}')" ${(s.lock_state.locked || Boolean(busyOp)) ? "disabled" : ""}>${busyOp && busyOp.kind === "cli" ? `<span class="btn-spin"></span><span>打开 CLI 中…</span>` : "&gt;_ 启动 CLI"}</button>
-          <span class="split-group">
-            <button class="btn soft split-left ${busyOp && busyOp.kind === "browser" ? "is-busy" : ""}" onclick="openIsolatedBrowser('${esc(s.id)}')" ${busyOp ? "disabled" : ""} title="打开本账号系统自适应指纹浏览器，并加载 ip.net.coffee 验收网络与指纹（不自动打开 claude.ai）">${busyOp && busyOp.kind === "browser" ? `<span class="btn-spin"></span><span>正在打开浏览器…</span>` : "🛡️ 指纹浏览器"}</button>
-            <button class="btn soft split-mid" onclick="openFingerprintModal('${esc(s.id)}')" title="查看/切换指纹档案与内核，或注册失败一键清空重来">${GEAR_ICON_SVG}</button>
-            <button class="btn soft split-right" onclick="openAdsPower('${esc(s.id)}')">AdsPower</button>
-          </span>
-          <button class="btn soft" onclick="checkSlot('${esc(s.id)}', false)" ${isCheckingNow ? "disabled" : ""}>${STATE.checkingSlotId === s.id ? `<span class="btn-spin"></span><span>复检中…</span>` : "6 维门禁复检"}</button>
+
+          <button class="btn soft ${busyOp && busyOp.kind === "browser" ? "is-busy" : ""}" onclick="openIsolatedBrowser('${esc(s.id)}')" ${busyOp ? "disabled" : ""} title="打开独立指纹浏览器注册或登录网页版 Claude，自动打开 ip.net.coffee 验收网络">${busyOp && busyOp.kind === "browser" ? `<span class="btn-spin"></span><span>正在打开浏览器…</span>` : "🌐 指纹浏览器"}</button>
+
+          <button class="btn ${diagHealthy ? "soft" : "blue"} ${STATE.fixingNow ? "is-busy" : ""}" id="btnAutoFixNow" onclick="runSlotAutoFix('${esc(s.id)}')" ${STATE.fixingNow ? "disabled" : ""} title="自动检查并一键修复防封配置、DNS 缓存、防火墙与时区问题">
+            ${STATE.fixingNow ? `<span class="btn-spin"></span><span>检测修复中…</span>` : (diagHealthy ? "⚡ 一键检测修复" : `⚡ 一键修复 (${diagIssues})`)}
+          </button>
+
+          <details class="more-menu">
+            <summary class="btn ghost">更多工具 ▾</summary>
+            <div class="more-panel">
+              <button class="more-item" onclick="closeMoreMenus();checkSlot('${esc(s.id)}', false)" ${isCheckingNow ? "disabled" : ""}>
+                <strong>🔍 6 维门禁复检</strong>
+                <span>重新核验出口 IP、防火墙死锁与系统时区</span>
+              </button>
+              <button class="more-item" onclick="closeMoreMenus();runSlotPurityCheck('${esc(s.id)}')">
+                <strong>🧪 注册前 IP 纯净度排雷</strong>
+                <span>检测是否被标记为机房 IP 或 Cloudflare 拦截</span>
+              </button>
+              <button class="more-item" onclick="closeMoreMenus();runDeepAudit('${esc(s.id)}')">
+                <strong>🩺 11 项深度防泄漏体检</strong>
+                <span>全面核查实时连接、DNS/WebRTC 与防封规则</span>
+              </button>
+              <div class="more-sep"></div>
+              <button class="more-item" onclick="closeMoreMenus();launchCliPrompt('${esc(s.id)}')" ${(s.lock_state.locked || Boolean(busyOp)) ? "disabled" : ""}>
+                <strong>&gt;_ 启动付费 CLI 终端</strong>
+                <span>仅 Pro / Max / API 付费用户终端写代码使用</span>
+              </button>
+              <button class="more-item" onclick="closeMoreMenus();openFingerprintModal('${esc(s.id)}')">
+                <strong>⚙️ 指纹档案与失败重来</strong>
+                <span>切换浏览器内核，或注册失败一键清空重开</span>
+              </button>
+              <button class="more-item" onclick="closeMoreMenus();openAdsPower('${esc(s.id)}')">
+                <strong>🧭 打开 AdsPower</strong>
+                <span>搭配专业商业指纹浏览器多开使用</span>
+              </button>
+              <div class="more-sep"></div>
+              <button class="more-item" onclick="closeMoreMenus();openSlotModal('${esc(s.id)}')">
+                <strong>✏️ 编辑槽位与线路</strong>
+                <span>修改名称、切换中转节点、住宅 IP 或备注邮箱</span>
+              </button>
+              <button class="more-item" onclick="closeMoreMenus();openSlotFolder('${esc(s.id)}', '')">
+                <strong>📁 打开独立沙箱目录</strong>
+                <span>查看本账号隔离数据文件夹 slots/${esc(s.id)}/</span>
+              </button>
+              <button class="more-item" onclick="jumpToSlotCleanup('${esc(s.id)}', 'slot')">
+                <strong>🧹 清理 / 重置本槽登录残留</strong>
+                <span>原号被封或换新号时，安全归档旧登录记录</span>
+              </button>
+              <button class="more-item" onclick="closeMoreMenus();copyDiagnosticReport()">
+                <strong>📋 复制脱敏诊断报告</strong>
+                <span>自动打码公网 IP，方便排查问题</span>
+              </button>
+            </div>
+          </details>
         </div>
 
         ${busyOp ? `<div class="launch-banner">
@@ -797,18 +882,14 @@ function renderOverviewHTML() {
           <div class="prog-bar indeterminate"><div></div></div>
         </div>` : ""}
 
-        <!-- NEW: Detect & One-Click Auto-Fix Card -->
+        ${needsAutoPrep && !s.lock_state.locked ? `<div class="card-sub" style="padding:0 2px">✨ 点击上方「一键准备并启动」将自动依次完成：${esc(autoSteps.join(" ➔ "))}${dl.running ? `（正在下载母版 ${Number(dl.percent || 5)}%...）` : ""}</div>` : ""}
+
+        <!-- Compact Health Chips Card (No Duplicate Buttons) -->
         <div class="autofix-box ${diagHealthy ? "healthy" : "issues"}">
           <div class="autofix-head">
             <div>
-              <strong style="font-size:13.5px">${diagHealthy ? "✅ 槽位健康自检全绿通过" : `⚡ 检测到 ${diagIssues} 项异常 / 待处理项`}</strong>
-              <div class="card-sub">${diag ? `上次检测 ${esc(diag.checked_at)} · 自动覆盖防封变量、DNS 缓存、防火墙死锁、解锁与时区对齐` : "点击右侧立即检测当前槽位防护状态并一键修复"}</div>
-            </div>
-            <div class="action-bar">
-              <button class="btn sm soft" onclick="runDiagnoseNow('${esc(s.id)}')">🔍 立即检测</button>
-              <button class="btn sm ${diagHealthy ? "teal" : "blue"}" id="btnAutoFixNow" onclick="runSlotAutoFix('${esc(s.id)}')" ${STATE.fixingNow ? "disabled" : ""}>
-                ${STATE.fixingNow ? "修复中..." : "⚡ 一键检测并修复"}
-              </button>
+              <strong style="font-size:13px">${diagHealthy ? "✅ 防护状态健康（全部就绪）" : `⚡ 发现 ${diagIssues} 项待处理项（点上方「一键修复」即可解决）`}</strong>
+              <div class="card-sub">${diag ? `上次检测 ${esc(diag.checked_at)}` : "点击上方「一键检测修复」自动检查并修复"}</div>
             </div>
           </div>
           ${diag && diag.checks ? `<div class="autofix-chips">
@@ -818,23 +899,23 @@ function renderOverviewHTML() {
           </div>` : ""}
         </div>
 
-        ${needsAutoPrep ? `<div class="callout ok" style="margin-bottom:0">
-          <div style="flex:1">
-            <strong>✨ 一键省心自动配齐（还差 ${autoSteps.length} 步即可安全开用）</strong>
-            <div class="card-sub" style="margin-top:2px">自动依次完成：${esc(autoSteps.join(" ➔ "))} ➔ 安全启动桌面端${dl.running ? `（正在下载母版 ${Number(dl.percent || 5)}%...）` : ""}</div>
+        ${showSlotLoginTip ? `<div class="residue-tip-bar ${s.lock_state.locked ? "" : "soft"}">
+          <div style="flex:1;min-width:220px">
+            <strong>💡 检测到本槽位已有 Claude 登录记录：</strong>原号正常使用请保留；<strong>若之前该槽位账号已被封或要换新号</strong>，请先归档清理旧登录残留再重登，防关联连坐。
           </div>
-          <button class="btn sm teal" onclick="runAutoPrepareSlot('${esc(s.id)}')" ${(STATE.autoPrepareRunning || dl.running) ? "disabled" : ""}>
-            ${(STATE.autoPrepareRunning || dl.running) ? "自动配齐中..." : "✨ 一键自动配齐并启动"}
-          </button>
+          <div class="action-bar" style="gap:6px">
+            <button class="btn xs primary" onclick="jumpToSlotCleanup('${esc(s.id)}', 'slot')">🧹 前往清理本槽</button>
+            <button class="btn xs ghost" onclick="dismissLoginResidueTip('${esc(s.id)}')" title="原号正常在用，暂时收起提醒">已知晓</button>
+          </div>
         </div>` : ""}
 
         ${!s.logged_in.logged_in ? `<div class="callout info" style="margin-bottom:0">
           <div style="flex:1">
-            <strong>🔗 新号/待登录快速接力（省去切页找粘贴框）</strong>
-            <div class="card-sub" style="margin-top:2px">在指纹浏览器完成网页授权后，右键复制「Open Claude」按钮的 <code>claude://...</code> 链接，点右侧一键读取剪贴板直接完成桌面端登录。</div>
+            <strong>🔗 新号登录快速接力</strong>
+            <div class="card-sub" style="margin-top:2px">在指纹浏览器网页登录后，右键复制「Open Claude」的 <code>claude://...</code> 链接，点右侧一键完成桌面端登录。</div>
           </div>
           <div class="action-bar">
-            <button class="btn xs primary" onclick="pasteAndDeliverClaudeUri('${esc(s.id)}')">📋 读取剪贴板 claude:// 一键登录</button>
+            <button class="btn xs primary" onclick="pasteAndDeliverClaudeUri('${esc(s.id)}')">📋 读取剪贴板一键登录</button>
           </div>
         </div>` : ""}
 
@@ -845,10 +926,9 @@ function renderOverviewHTML() {
     <!-- 6-Dim Security Strip -->
     <div class="card">
       <div class="card-head">
-        <h3 class="card-title">6 维 Fail-Closed 安全矩阵</h3>
-        <div class="action-bar">
-          <button class="btn sm soft" onclick="runDeepAudit('${esc(s.id)}')">🩺 11 项深度体检</button>
-          <button class="btn sm ghost" onclick="copyDiagnosticReport()">📋 复制脱敏诊断</button>
+        <div>
+          <h3 class="card-title">6 维安全护盾状态</h3>
+          <div class="card-sub">点击任意一项查看详细说明（绿=正常、黄=提醒、红=拦截）</div>
         </div>
       </div>
       <div class="dims-6">
@@ -970,7 +1050,7 @@ function buildRouteHitsInnerHTML() {
 
     <div class="claude-hit-box">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-        <strong style="color:var(--claude-deep)">✦ Claude 专线独立监控（内置 24 域 + Anthropic IPv4 兜底）</strong>
+        <strong style="color:#047857">✦ Claude 专线独立监控（绿色=安全命中专线 · 红色=已拦截）</strong>
         <span class="badge ${s && s.port_alive ? "teal" : ""}">${s && s.port_alive ? ("活跃连接 " + (rh.counts.active_conns || 0)) : "待启动监听"}</span>
       </div>
       <div class="rule-tags">
@@ -1126,22 +1206,54 @@ function renderSingleAccountCard(s) {
       ${busyOp && busyOp.kind === "desktop"
         ? `<button class="btn sm primary is-busy" disabled><span class="btn-spin"></span><span>打开中…</span></button>`
         : (s.runtime.running
-          ? `<button class="btn sm teal" onclick="startDesktop('${esc(s.id)}')" ${busyOp ? "disabled" : ""}>桌面端 (运行中)</button>`
-          : `<button class="btn sm primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || s.lock_state.locked || Boolean(busyOp)) ? "disabled" : ""}>${!s.firewall.ok && s.exe_ready ? "🧱 上锁并启动" : "桌面端"}</button>`)}
+          ? `<button class="btn sm teal" onclick="startDesktop('${esc(s.id)}')" ${busyOp ? "disabled" : ""}>切回桌面窗口</button>`
+          : `<button class="btn sm primary" onclick="startDesktop('${esc(s.id)}')" ${(!s.exe_ready || s.lock_state.locked || Boolean(busyOp)) ? "disabled" : ""}>${!s.firewall.ok && s.exe_ready ? "🧱 上锁并启动" : "🚀 启动桌面端"}</button>`)}
       ${(s.runtime.any_running || (busyOp && busyOp.kind === "stop"))
         ? `<button class="btn sm danger-soft ${busyOp && busyOp.kind === "stop" ? "is-busy" : ""}" onclick="stopSlot('${esc(s.id)}')" ${busyOp && busyOp.kind === "stop" ? "disabled" : ""}>${busyOp && busyOp.kind === "stop" ? `<span class="btn-spin"></span><span>停止中…</span>` : "⏹ 停止"}</button>`
         : ""}
-      <button class="btn sm soft ${busyOp && busyOp.kind === "cli" ? "is-busy" : ""}" onclick="launchCliPrompt('${esc(s.id)}')" ${(s.lock_state.locked || Boolean(busyOp)) ? "disabled" : ""}>${busyOp && busyOp.kind === "cli" ? `<span class="btn-spin"></span><span>打开中…</span>` : "&lt;&gt; 命令行"}</button>
-      <span class="split-group">
-        <button class="btn sm soft split-left ${busyOp && busyOp.kind === "browser" ? "is-busy" : ""}" onclick="openIsolatedBrowser('${esc(s.id)}')" ${busyOp ? "disabled" : ""} title="打开本账号系统自适应指纹浏览器，自动打开 ip.net.coffee 验收">${busyOp && busyOp.kind === "browser" ? `<span class="btn-spin"></span><span>打开中…</span>` : "🛡️ 指纹浏览器"}</button>
-        <button class="btn sm soft split-mid" onclick="openFingerprintModal('${esc(s.id)}')" title="指纹档案配置与失败一键清空重来">${GEAR_ICON_SVG}</button>
-        <button class="btn sm soft split-right" onclick="openAdsPower('${esc(s.id)}')">AdsPower</button>
-      </span>
-      ${!s.firewall.ok ? `<button class="btn sm blue" onclick="applyFirewall('${esc(s.id)}')">🧱 施加死锁</button>` : ""}
-      ${!s.is_default ? `<button class="btn sm ghost" onclick="setDefaultSlot('${esc(s.id)}')">设为默认</button>` : ""}
-      <button class="btn sm ghost" onclick="resetSlotArchive('${esc(s.id)}')">归档重置</button>
-      <button class="btn sm ghost" onclick="openSlotModal('${esc(s.id)}')">编辑</button>
-      <button class="btn sm danger-soft" style="margin-left:auto" onclick="removeSlot('${esc(s.id)}')">移出</button>
+      <button class="btn sm soft ${busyOp && busyOp.kind === "browser" ? "is-busy" : ""}" onclick="openIsolatedBrowser('${esc(s.id)}')" ${busyOp ? "disabled" : ""} title="打开本账号系统自适应指纹浏览器，自动打开 ip.net.coffee 验收">${busyOp && busyOp.kind === "browser" ? `<span class="btn-spin"></span><span>打开中…</span>` : "🌐 指纹浏览器"}</button>
+      ${!s.firewall.ok ? `<button class="btn sm blue" onclick="applyFirewall('${esc(s.id)}')">🧱 施加防火墙死锁</button>` : ""}
+      ${s.logged_in && s.logged_in.logged_in ? `<button class="btn sm ghost" onclick="jumpToSlotCleanup('${esc(s.id)}', 'slot')" title="仅当原号被封或准备换新号时使用，安全归档旧登录残留">🧹 被封/换号清理</button>` : ""}
+
+      <details class="more-menu" style="margin-left:auto">
+        <summary class="btn sm ghost">⋯ 更多 ▾</summary>
+        <div class="more-panel">
+          <button class="more-item" onclick="closeMoreMenus();launchCliPrompt('${esc(s.id)}')" ${(s.lock_state.locked || Boolean(busyOp)) ? "disabled" : ""}>
+            <strong>&gt;_ 启动付费 CLI 终端</strong>
+            <span>仅 Pro / Max / API 付费账号写代码用</span>
+          </button>
+          <button class="more-item" onclick="closeMoreMenus();openFingerprintModal('${esc(s.id)}')">
+            <strong>⚙️ 指纹档案与失败重来</strong>
+            <span>切换浏览器内核或一键清空注册缓存</span>
+          </button>
+          <button class="more-item" onclick="closeMoreMenus();openAdsPower('${esc(s.id)}')">
+            <strong>🧭 打开 AdsPower</strong>
+            <span>搭配专业商业指纹浏览器使用</span>
+          </button>
+          <div class="more-sep"></div>
+          ${!s.is_default ? `<button class="more-item" onclick="closeMoreMenus();setDefaultSlot('${esc(s.id)}')">
+            <strong>⭐ 设为默认主槽</strong>
+            <span>桌面快捷方式默认启动本账号</span>
+          </button>` : ""}
+          <button class="more-item" onclick="closeMoreMenus();openSlotModal('${esc(s.id)}')">
+            <strong>✏️ 编辑槽位与线路</strong>
+            <span>修改名称、住宅 IP、中转节点或邮箱备注</span>
+          </button>
+          <button class="more-item" onclick="closeMoreMenus();openSlotFolder('${esc(s.id)}', '')">
+            <strong>📁 打开独立沙箱目录</strong>
+            <span>查看磁盘上的 slots/${esc(s.id)}/ 文件夹</span>
+          </button>
+          <button class="more-item" onclick="closeMoreMenus();resetSlotArchive('${esc(s.id)}')">
+            <strong>🧹 归档重置登录态（被封换号）</strong>
+            <span>将旧登录 Cookie 移入备份目录，保留 IP 绑定</span>
+          </button>
+          <div class="more-sep"></div>
+          <button class="more-item danger" onclick="closeMoreMenus();removeSlot('${esc(s.id)}')">
+            <strong>🗑️ 从列表移出槽位</strong>
+            <span>仅移出列表，不删除磁盘上的数据文件夹</span>
+          </button>
+        </div>
+      </details>
     </div>
     ${busyOp ? `<div class="launch-banner" style="margin-top:10px">
       <div class="launch-banner-row"><span class="btn-spin"></span><span>${esc(busyOp.label)}</span><span class="launch-banner-sub">请稍候，无需重复点击</span></div>
@@ -1378,7 +1490,7 @@ function onSubNodeQueryInput(val) {
 
 function renderRoutesRulesTab() {
   return `
-    <div class="card">
+    <div class="card" id="cleanup-host-residue">
       <div class="card-head">
         <div>
           <h3 class="card-title">✦ SBClaude 内置槽位级防护分流规则（自动生效，零配置）</h3>
@@ -1506,7 +1618,7 @@ function renderNetTakeoverTab(s) {
   const cn = STATE.liveConns || { connections: [], safe_count: 0, unsafe_count: 0, udp_count: 0, running: false };
   const conns = cn.connections || [];
   return `
-    <div class="card">
+    <div class="card" id="cleanup-host-residue">
       <div class="card-head">
         <div>
           <h3 class="card-title">实时流量接管与 OS 套接字审计 · ${esc(s.name)}</h3>
@@ -1557,7 +1669,7 @@ function renderNetDefenseTab(s) {
   const fw = s.firewall || {};
   const isWin = d.platform === "windows";
   return `
-    <div class="card">
+    <div class="card" id="cleanup-host-residue">
       <div class="card-head">
         <div>
           <h3 class="card-title">全域防御拦截 · ${esc(s.name)}</h3>
@@ -1711,7 +1823,7 @@ function renderCleanResidueTab(es) {
   const slots = (STATE.data && STATE.data.slots) || [];
 
   return `
-    <div class="card">
+    <div class="card" id="cleanup-host-residue">
       <div class="card-head">
         <div>
           <h3 class="card-title">系统旧 Claude 残留检查（${items.length} 处）</h3>
@@ -1752,19 +1864,19 @@ function renderCleanResidueTab(es) {
     ${slots.length ? `<div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">单槽位会话归档重置（换号专用）</h3>
-          <div class="card-sub">将指定槽位的登录态、Cookie、会话与 CLI 凭据移入 <code>reset-archive-*</code>，保留代理与端口绑定</div>
+          <h3 class="card-title">单槽位登录残留归档重置（被封 / 换号专用）</h3>
+          <div class="card-sub">原号正常使用无需清理；<strong>若该槽位原号被封或准备换新号</strong>，点下方按钮把旧登录 Cookie、会话与 CLI 凭据移入 <code>reset-archive-*</code> 备份目录（保留代理与端口绑定）</div>
         </div>
       </div>
       <div class="grid-3">
-        ${slots.map(sl => `<div class="route-card">
+        ${slots.map(sl => `<div class="route-card ${STATE.cleanupHighlightSlotId === sl.id ? "cleanup-focus" : ""}" id="cleanup-slot-${esc(sl.id)}">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <strong>${esc(sl.name)}</strong>
-            <span class="badge ${sl.logged_in.logged_in ? "teal" : ""}">${sl.logged_in.logged_in ? "已登录" : "空会话"}</span>
+            <span class="badge ${sl.logged_in.logged_in ? "claude" : "teal"}">${sl.logged_in.logged_in ? "有登录残留" : "干净空会话"}</span>
           </div>
           <div class="card-sub mono">slots/${esc(sl.id)}/ · ${Number(((sl.account || {}).folder || {}).size_mb || 0).toFixed(1)} MB</div>
           <div class="action-bar">
-            <button class="btn xs soft" onclick="resetSlotArchive('${esc(sl.id)}')">🔄 归档重置会话</button>
+            <button class="btn xs ${sl.logged_in.logged_in ? "primary" : "soft"}" onclick="resetSlotArchive('${esc(sl.id)}')">🧹 归档清理旧登录</button>
             <button class="btn xs ghost" onclick="openSlotFolder('${esc(sl.id)}', '')">打开目录</button>
           </div>
         </div>`).join("")}
@@ -1781,7 +1893,7 @@ function renderCleanDiskTab(dk) {
   const pArch = Math.max(0, 100 - pSlots - pTpl);
 
   return `
-    <div class="card">
+    <div class="card" id="cleanup-host-residue">
       <div class="card-head">
         <div>
           <h3 class="card-title">磁盘总占用：${Number(dk.total_mb || 0).toFixed(1)} MB</h3>
