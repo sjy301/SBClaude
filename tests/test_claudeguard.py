@@ -2244,6 +2244,7 @@ proxies:
             slot = {"id": "slot-b1", "name": "BackupSlot", "mode": "external", "local_port": 18279, "expected_exit_ip": "8.8.8.8", "tz": "America/Los_Angeles"}
             paths = config.slot_paths("slot-b1", sdir)
             os.makedirs(paths["desktop_dir"], exist_ok=True)
+            os.makedirs(os.path.dirname(paths["exe_path"]), exist_ok=True)
             os.makedirs(paths["user_data_dir"], exist_ok=True)
             os.makedirs(paths["bin_dir"], exist_ok=True)
             with open(os.path.join(paths["desktop_dir"], "slot-version.json"), "w", encoding="utf-8") as f:
