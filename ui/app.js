@@ -118,7 +118,7 @@ const BUILTIN_RULES_PREVIEW = [
   { group: "REJECT", kind: "防 QUIC / 全量 UDP 泄露", rule: "UDP / 443, STUN(3478/3479/5349/19302/19305) & NETWORK,UDP -> REJECT", desc: "全量封死 HTTP/3、WebRTC STUN 与一切裸 UDP 逃逸，强制走 TCP 隧道" },
   { group: "REJECT", kind: "防国内 DoH 绕过", rule: "dns.alidns.com, doh.pub, doh.360.cn, dns.pub -> REJECT", desc: "阻断应用内嵌国内 DoH 绕过远端 DNS 解析" },
   { group: "REJECT", kind: "防 IPv6 / CGNAT / 私网穿透", rule: "IP-CIDR6 ::/0, 2607:6bc0::/48, 100.64.0.0/10, RFC1918 -> REJECT", desc: "阻断 IPv6、CGNAT/Tailscale 与局域网私网侧信道回环探测" },
-  { group: "CLAUDE", kind: "Claude 专线域名", rule: "42 个 2026 Anthropic/Claude 核心、风控与遥测域名 -> CLAUDE-DEDICATED", desc: "claude.ai, anthropic.com, claude.app, browser-intake-us5-datadoghq.com, withpersona.com 等全量走专属落地" },
+  { group: "CLAUDE", kind: "Claude 专线域名", rule: "45 个 2026 Anthropic/Claude、Stripe 支付与风控遥测域名 -> CLAUDE-DEDICATED", desc: "claude.ai, anthropic.com, stripe.com, stripe.network, browser-intake-us5-datadoghq.com, withpersona.com 等全量走专属落地" },
   { group: "CLAUDE", kind: "Anthropic IP 段", rule: "160.79.104.0/21, 153.61.224.0/22, 153.61.208.0/20, 34.50.145.103/32 -> CLAUDE-DEDICATED", desc: "按目标 IPv4 CIDR 兜底，防止直连 IP 逃逸" },
   { group: "PROXY",  kind: "默认全量出口", rule: "MATCH -> SLOT-PROXY", desc: "其余所有常规域名同样锁定在当前槽位出口，杜绝分流不一致" },
 ];
@@ -1108,7 +1108,7 @@ function buildRouteHitsInnerHTML() {
         <span class="badge ${s && s.port_alive ? "teal" : ""}">${s && s.port_alive ? ("活跃连接 " + (rh.counts.active_conns || 0)) : "待启动监听"}</span>
       </div>
       <div class="rule-tags">
-        <span class="rule-tag">claude.ai / anthropic.com → CLAUDE-DEDICATED</span>
+        <span class="rule-tag">claude.ai / anthropic.com / stripe.com → CLAUDE-DEDICATED</span>
         <span class="rule-tag reject">downloads.claude.ai → REJECT</span>
         <span class="rule-tag reject">QUIC / WebRTC STUN / IPv6 → REJECT</span>
       </div>
@@ -2134,6 +2134,7 @@ function renderGuideHTML() {
           <tr><td>桌面端 + 付费 CLI + 指纹浏览器全链路实时抓流监控</td><td><span class="badge teal">已覆盖全部 3 类进程</span>（异常秒杀拉闸）</td><td><span class="badge teal">整机隔离</span></td></tr>
           <tr><td>Git 全局邮箱 / XDG / npm / 代理环境变量沙箱</td><td><span class="badge teal">每号独立 gitconfig 与缓存目录</span></td><td><span class="badge teal">独立系统用户</span></td></tr>
           <tr><td>浏览器主线程 vs WebWorker 一致性 &amp; IP 纯净度预检</td><td><span class="badge teal">默认真机零穿帮 + 注册前 CF/机房排雷</span></td><td><span class="badge teal">独立系统环境</span></td></tr>
+          <tr><td>Stripe 升级付款 / 账单防跨 IP 串流</td><td><span class="badge teal">指纹浏览器内全走同出口 + 专线绿灯监控</span>（勿从桌面端直点跳转）</td><td><span class="badge teal">整机同出口</span></td></tr>
           <tr><td>OS 底层硬件 ID（MachineGuid / MAC / 硬盘序列号 / 物理显卡）</td><td><span class="badge claude">共享物理宿主机</span>（单号无影响，多开过多有风险）</td><td><span class="badge teal">完全独立虚拟硬件</span></td></tr>
         </tbody>
       </table></div>
@@ -2152,6 +2153,10 @@ function renderGuideHTML() {
       <details class="faq-item">
         <summary>「环境清理」会直接删除我的旧文件吗？升级旧版备份怎么释放？</summary>
         <p>所有旧残留清理与换号重置均<strong>绝不会自动删除</strong>，仅移入可见的 <code>cleanup-archive-*</code> / <code>reset-archive-*</code> 目录；每次升级 Claude 桌面端或 CLI 时也会自动保留旧版备份。确认新版稳定运行后，可在「环境清理 → 磁盘与归档」中查看旧版本号并手动二次确认删除释放空间，新版异常时也可一键回滚旧版。</p>
+      </details>
+      <details class="faq-item">
+        <summary>升级 Pro / Max 或绑定 Stripe 付款时，怎么防止跨 IP 串流？</summary>
+        <p><strong>切勿在 Claude 桌面端内直接点「Upgrade / 升级」按钮</strong>——Electron 桌面端调用系统默认浏览器打开外链，可能跳进宿主机挂国内网或另一条机场的常规浏览器，导致 Stripe 付款 IP 与账号 IP 割裂！正确做法是打开当前槽位的<strong>「自适应指纹浏览器」</strong>（高敏或大额多号更推荐绑定同一槽位本地端口的 AdsPower），手动访问 <code>claude.ai</code> 完成付款；全程可在概览台「Claude 专线独立监控」里看到 <code>stripe.com</code> / <code>m.stripe.network</code> 绿色命中当前槽位住宅 IP。</p>
       </details>
       <details class="faq-item">
         <summary>SBClaude 的隔离边界是什么？（与虚拟机/硬件级设备 ID 的区别）</summary>
@@ -3367,6 +3372,10 @@ function renderFingerprintModal() {
       <button type="button" class="btn sm ${pGrade === "clean" ? "teal" : "blue"}" onclick="runSlotPurityCheck('${esc(info.slot_id)}', true)" ${_fpModalState.busyPurity ? "disabled" : ""}>
         ${_fpModalState.busyPurity ? "排雷检测中..." : "🧪 注册前排雷检测"}
       </button>
+    </div>
+
+    <div class="callout warn" style="margin-bottom:12px">
+      <div><strong>💳 升级订阅 / Stripe 付款红线：</strong>切勿在 Claude 桌面端内直接点「Upgrade / 升级」（会跳宿主机默认浏览器导致跨 IP 串流）；请务必在本指纹浏览器（或绑定本槽位本地端口的 AdsPower）内手动打开 <code>claude.ai</code> 完成付费，全程可在概览台看到 <code>stripe.com</code> 绿色命中当前住宅 IP。</div>
     </div>
 
     <div class="field" style="margin-bottom:12px">

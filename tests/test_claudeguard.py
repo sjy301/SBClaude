@@ -2123,6 +2123,11 @@ proxies:
             self.assertIn("DOMAIN-SUFFIX,us5.datadoghq.com,CLAUDE-DEDICATED", ym_27)
             self.assertIn("DOMAIN-SUFFIX,browser-intake-us5-datadoghq.com,CLAUDE-DEDICATED", ym_27)
             self.assertIn("DOMAIN-SUFFIX,api.interface.feedback,CLAUDE-DEDICATED", ym_27)
+            self.assertIn("DOMAIN-SUFFIX,stripe.com,CLAUDE-DEDICATED", ym_27)
+            self.assertIn("DOMAIN-SUFFIX,stripe.network,CLAUDE-DEDICATED", ym_27)
+            self.assertIn("DOMAIN-SUFFIX,stripecdn.com,CLAUDE-DEDICATED", ym_27)
+            self.assertTrue(slot_mihomo.is_claude_domain("checkout.stripe.com"))
+            self.assertTrue(slot_mihomo.is_claude_domain("m.stripe.network"))
             self.assertIn("DOMAIN-SUFFIX,withpersona.com,CLAUDE-DEDICATED", ym_27)
             with self.assertRaises(ValueError):
                 slot_mihomo.normalize_and_extract_proxy_names("- {name: Leak, type: direct}")

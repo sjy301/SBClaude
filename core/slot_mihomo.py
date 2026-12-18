@@ -415,6 +415,7 @@ CLAUDE_CORE_SUFFIXES = (
     "us5.datadoghq.com", "browser-intake-us5-datadoghq.com", "api.interface.feedback",
     "segment.io", "segment.com", "withpersona.com", "yoti.com",
     "siftscience.com", "usefathom.com", "challenges.cloudflare.com", "hcaptcha.com",
+    "stripe.com", "stripe.network", "stripecdn.com",
     "intercom.io", "intercomcdn.com", "intercomassets.com", "intercom-messenger.com",
     "anthropic.auth0.com", "servd-anthropic-website.b-cdn.net", "anthropic-com.ghost.io",
 )
