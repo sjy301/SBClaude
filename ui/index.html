@@ -100,6 +100,7 @@
 
   <!-- Spatial Airy Canvas -->
   <main class="main-canvas">
+    <div id="pendingUriBar" class="pending-uri-bar" style="display:none"></div>
     <div id="globalUpgradeBanner"></div>
     <div id="viewMount" class="view-enter"></div>
   </main>
@@ -448,6 +449,24 @@
       <button type="button" class="btn ghost" onclick="closeModal('launchFailModal')">关闭</button>
       <button type="button" class="btn soft" id="btnLaunchFailHelper" style="display:none" onclick="runLaunchFailHelper()"></button>
       <button type="button" class="btn blue" id="btnOpenLaunchFixConfirm" onclick="toggleLaunchFixConfirm(true)">⚡ 一键修复</button>
+    </div>
+  </div>
+</div>
+
+<!-- Smart claude:// Pending URI Picker Modal -->
+<div class="modal-backdrop" id="pendingUriModal" onclick="if(event.target===this)minimizePendingUriModal()">
+  <div class="modal-card modal-lg">
+    <div class="modal-head">
+      <div>
+        <h3>🔗 claude:// 登录回调 · 防串号智能路由确认</h3>
+        <div class="modal-sub" id="pendingUriSub">已拦截防多号 OAuth 串号，请确认本次登录回调的目标隔离槽位（零明文落盘，限时自动销毁）</div>
+      </div>
+      <button class="icon-close" onclick="minimizePendingUriModal()" aria-label="最小化">&times;</button>
+    </div>
+    <div id="pendingUriBody"></div>
+    <div class="modal-foot">
+      <button type="button" class="btn ghost" onclick="minimizePendingUriModal()">稍后选择（保留顶部提示）</button>
+      <button type="button" class="btn danger-soft" id="btnDismissPendingUri" onclick="dismissPendingUri()">🗑️ 放弃本次回调</button>
     </div>
   </div>
 </div>

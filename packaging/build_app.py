@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import platform
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,28 @@ CORE_HIDDEN_IMPORTS = [
 def _run(cmd: list[str], cwd: str = REPO_ROOT, timeout: int | None = None) -> None:
     print("[BUILD]", " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=cwd, check=True, timeout=timeout)
+
+
+def _inject_macos_url_scheme(info_plist_path: str) -> None:
+    """Register `claude://` CFBundleURLTypes in SBClaude.app/Contents/Info.plist for native macOS smart URI routing."""
+    if not os.path.isfile(info_plist_path):
+        return
+    with open(info_plist_path, "rb") as f:
+        plist = plistlib.load(f)
+    url_types = list(plist.get("CFBundleURLTypes") or [])
+    has_claude = any(
+        isinstance(entry, dict) and "claude" in [str(s).lower() for s in (entry.get("CFBundleURLSchemes") or [])]
+        for entry in url_types
+    )
+    if not has_claude:
+        url_types.append({
+            "CFBundleTypeRole": "Viewer",
+            "CFBundleURLName": "com.sbclaude.claude-uri",
+            "CFBundleURLSchemes": ["claude"],
+        })
+        plist["CFBundleURLTypes"] = url_types
+        with open(info_plist_path, "wb") as f:
+            plistlib.dump(plist, f)
 
 
 def _generate_macos_icns(png_path: str, out_icns: str) -> str:
@@ -141,6 +164,7 @@ def build_app() -> str:
 
     if is_mac:
         app_bundle = os.path.join(DIST_DIR, "SBClaude.app")
+        _inject_macos_url_scheme(os.path.join(app_bundle, "Contents", "Info.plist"))
         built_exe = os.path.join(app_bundle, "Contents", "MacOS", "SBClaude")
         _run_self_test_exe(built_exe, cwd=DIST_DIR)
         arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"

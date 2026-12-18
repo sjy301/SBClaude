@@ -49,6 +49,8 @@ const STATE = {
   subDirectProbe: null,
   cleanupHighlightSlotId: null,
   dismissedLoginTipSlots: new Set(),
+  dismissedPendingUriModalId: null,
+  pendingUriBusy: false,
   sceneBgEnabled: (function () { try { return localStorage.getItem("sbclaude_scene_bg") !== "0"; } catch (_e) { return true; } })(),
 };
 
@@ -389,6 +391,7 @@ async function refreshAll(silent = false) {
     STATE.prevCliDlRunning = Boolean(cliDlSt.running);
 
     updateTopChrome();
+    syncPendingUriUI(STATE.data);
     const skipSilentRender = effectiveSilent && (isTypingInView() || STATE.view === "guide" || STATE.view === "cleanup");
     const hasActiveSlot = Boolean(activeSlot());
     const willRenderInSupplements = effectiveSilent && (
@@ -1845,14 +1848,15 @@ function renderNetHostTab(s) {
     <div class="card">
       <div class="card-head">
         <div>
-          <h3 class="card-title">桌面安全快捷方式与 claude:// 协议接管</h3>
-          <div class="card-sub">防止误点桌面上未受保护的官方裸连图标，所有入口强制路由回 SBClaude 保护台</div>
+          <h3 class="card-title">桌面安全快捷方式与 claude:// 智能协议路由</h3>
+          <div class="card-sub">防止误点桌面上未受保护的官方裸连图标；绑定 <code>claude://</code> 后自动按前台隔离指纹浏览器与在运槽位精准路由，多开歧义时弹窗确认防串号</div>
         </div>
       </div>
+      ${es && es.claude_uri_binding ? `<div class="callout info" style="margin-bottom:10px;font-size:12px">当前系统 <code>claude://</code> 绑定：<span class="mono">${esc(es.claude_uri_binding)}</span></div>` : ""}
       <div class="action-bar">
         <button class="btn sm primary" onclick="createShortcuts(false)">🛡️ 生成安全桌面启动器</button>
         <button class="btn sm soft" onclick="createShortcuts(true)">📦 生成并备份接管旧裸连快捷方式</button>
-        ${d.platform === "windows" ? `<button class="btn sm soft" onclick="bindClaudeUri()">🔗 绑定 claude:// 到默认安全槽位</button>` : ""}
+        <button class="btn sm soft" onclick="bindClaudeUri()">🔗 绑定 claude:// 智能路由</button>
       </div>
     </div>
   `;
@@ -3840,8 +3844,144 @@ async function createShortcuts(takeover) {
   catch (e) { toast(e.message, true); }
 }
 async function bindClaudeUri() {
-  try { await api("/api/env/bind_uri", { method: "POST", body: "{}" }); toast("已安全绑定 claude:// 回调协议 ✅"); fetchViewSupplements(false); }
+  try { await api("/api/env/bind_uri", { method: "POST", body: "{}" }); toast("已安全绑定 claude:// 智能路由协议 ✅"); fetchViewSupplements(false); }
   catch (e) { toast(e.message, true); }
+}
+
+function syncPendingUriUI(d) {
+  const bar = document.getElementById("pendingUriBar");
+  const modal = document.getElementById("pendingUriModal");
+  const p = d && d.pending_uri;
+  if (!p || !p.id) {
+    if (bar) { bar.style.display = "none"; bar.innerHTML = ""; }
+    if (modal && modal.classList.contains("open")) closeModal("pendingUriModal");
+    STATE.dismissedPendingUriModalId = null;
+    return;
+  }
+  const recSlot = p.recommended_slot_id ? findSlotById(p.recommended_slot_id) : null;
+  if (bar) {
+    bar.style.display = "flex";
+    bar.innerHTML = `
+      <div class="pending-uri-bar-text">
+        <strong>🔗 收到待确认的 <code>claude://</code> 登录回调</strong>
+        <span class="mono" style="opacity:.85">${esc(p.uri_preview || "claude://[已脱敏]")}</span>
+        ${recSlot ? `<span class="tag ok">推荐：${esc(recSlot.name)}</span>` : ""}
+        <span class="tag neutral">剩余 ${esc(String(p.expires_in_sec || 0))}s</span>
+      </div>
+      <div class="action-bar">
+        <button type="button" class="btn sm primary" onclick="openPendingUriModal()">选择目标槽位投递</button>
+        <button type="button" class="btn sm ghost" onclick="dismissPendingUri()">放弃</button>
+      </div>
+    `;
+  }
+  if (modal && modal.classList.contains("open")) {
+    renderPendingUriModal();
+  } else if (STATE.dismissedPendingUriModalId !== p.id) {
+    openPendingUriModal();
+  }
+}
+
+function openPendingUriModal() {
+  renderPendingUriModal();
+  openModal("pendingUriModal");
+}
+
+function minimizePendingUriModal() {
+  const p = STATE.data && STATE.data.pending_uri;
+  if (p && p.id) STATE.dismissedPendingUriModalId = p.id;
+  closeModal("pendingUriModal");
+}
+
+function renderPendingUriModal() {
+  const body = document.getElementById("pendingUriBody");
+  const d = STATE.data;
+  const p = d && d.pending_uri;
+  if (!body || !p) return;
+  const slots = (d && d.slots) || [];
+  const recId = p.recommended_slot_id || "";
+  const sorted = [...slots].sort((a, b) => {
+    const sa = (a.id === recId ? 4 : 0) + (a.runtime && a.runtime.running ? 2 : 0) + (a.runtime && a.runtime.browser_running ? 1 : 0);
+    const sb = (b.id === recId ? 4 : 0) + (b.runtime && b.runtime.running ? 2 : 0) + (b.runtime && b.runtime.browser_running ? 1 : 0);
+    return sb - sa;
+  });
+  const busyDis = STATE.pendingUriBusy ? "disabled" : "";
+  body.innerHTML = `
+    <div class="callout warn" style="margin-bottom:12px">
+      <div>
+        <strong>防串号拦截原因：</strong>${esc(p.recommended_reason || p.reason || "检测到多槽位歧义，请手动核对目标账号后投递。")}<br/>
+        <span class="mono" style="font-size:12px">${esc(p.uri_preview || "claude://[已脱敏]")}</span>
+        <span class="tag neutral" style="margin-left:6px">内存暂存 · ${esc(String(p.expires_in_sec || 0))}s 后自动销毁</span>
+      </div>
+    </div>
+    <div class="pending-slot-list">
+      ${sorted.length ? sorted.map(s => {
+        const isRec = s.id === recId;
+        const isRun = Boolean(s.runtime && s.runtime.running);
+        const isBr = Boolean(s.runtime && s.runtime.browser_running);
+        const email = (s.account && s.account.email) || s.account_email || "未记录邮箱";
+        return `
+          <div class="pending-slot-row ${isRec ? "is-rec" : ""}">
+            <div class="pending-slot-meta">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <strong>${esc(s.name)}</strong>
+                <span class="mono" style="font-size:11.5px;color:var(--ink-3)">${esc(s.id)}</span>
+                ${isRec ? `<span class="tag ok">⭐ 智能推荐</span>` : ""}
+                ${isRun ? `<span class="tag ok">桌面端运行中</span>` : `<span class="tag neutral">桌面端未启动</span>`}
+                ${isBr ? `<span class="tag blue">指纹浏览器运行中</span>` : ""}
+              </div>
+              <div class="card-sub" style="margin-top:3px">
+                出口 IP：<span class="mono">${esc(s.expected_exit_ip || "-")}</span> · 账号：${esc(email)}
+              </div>
+            </div>
+            <div class="action-bar">
+              ${isRun
+                ? `<button type="button" class="btn sm primary" ${busyDis} onclick="dispatchPendingUri('${escJs(s.id)}', false)">⚡ 立即投递到此槽位</button>`
+                : `<button type="button" class="btn sm blue" ${busyDis} onclick="dispatchPendingUri('${escJs(s.id)}', true)">🛡️ 过门禁启动并投递</button>`
+              }
+            </div>
+          </div>
+        `;
+      }).join("") : `<div class="card-sub">当前尚未创建任何隔离槽位，请先点击右上角「新建账号」。</div>`}
+    </div>
+  `;
+}
+
+async function dispatchPendingUri(sid, autoStart) {
+  const p = STATE.data && STATE.data.pending_uri;
+  if (!p || !p.id) return toast("待路由回调已过期，请回到浏览器重新点击登录链接", true);
+  STATE.pendingUriBusy = true;
+  renderPendingUriModal();
+  try {
+    const r = await api("/api/uri/pending_dispatch", {
+      method: "POST",
+      body: JSON.stringify({ slot_id: sid, pending_id: p.id, auto_start: Boolean(autoStart) }),
+    });
+    STATE.dismissedPendingUriModalId = null;
+    closeModal("pendingUriModal");
+    toast(r.message || "已精准投递 claude:// 登录回调 ✅");
+    await refreshAll(false);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    STATE.pendingUriBusy = false;
+    renderPendingUriModal();
+  }
+}
+
+async function dismissPendingUri() {
+  const p = STATE.data && STATE.data.pending_uri;
+  try {
+    await api("/api/uri/pending_dismiss", {
+      method: "POST",
+      body: JSON.stringify({ pending_id: p ? p.id : "" }),
+    });
+    STATE.dismissedPendingUriModalId = null;
+    closeModal("pendingUriModal");
+    toast("已销毁本次待路由 claude:// 回调");
+    await refreshAll(false);
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 async function syncOsTimezone(targetTz) {
   if (!confirm(`将把本机系统时区同步为 ${targetTz}（原时区会自动备份，随时可一键恢复），确认继续？`)) return;

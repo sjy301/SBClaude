@@ -64,6 +64,7 @@ class PanelState:
         self.slots_json = slots_json
         self.slots_dir = slots_dir
         base_dir = os.path.dirname(os.path.abspath(slots_json))
+        self.base_dir = base_dir
         self.prefs_json = os.path.join(base_dir, "app_prefs.json")
         self.port = int(port)
         self.store = config.SlotStore(slots_json)
@@ -84,7 +85,93 @@ class PanelState:
         self.cli_dl_state: dict = {"running": False, "stage": "idle", "message": "", "percent": 0, "version": "", "ok": None}
         self.upgrade_state: dict = {"running": False, "stage": "idle", "message": "", "percent": 0, "ok": None}
         self.last_running_slots_count: int = 0
+        self.pending_uri: dict | None = None
         self.stop_bg = threading.Event()
+
+    def set_pending_uri_direct(self, uri: str, decision: dict) -> dict:
+        """Stage an intercepted `claude://` callback strictly in RAM (180s TTL, zero plaintext on disk)."""
+        clean_uri = slot_watchdog.validate_claude_uri(uri)
+        rec = {
+            "id": secrets.token_hex(8),
+            "uri": clean_uri,
+            "uri_preview": slot_watchdog.mask_claude_uri(clean_uri),
+            "created_at": time.time(),
+            "ttl_sec": int(slot_watchdog.PENDING_URI_TTL_SEC),
+            "recommended_slot_id": str(decision.get("recommended_slot_id") or ""),
+            "recommended_reason": str(decision.get("recommended_reason") or ""),
+            "reason": str(decision.get("reason") or ""),
+            "running_slots": list(decision.get("running_slots") or []),
+            "browser_slots": list(decision.get("browser_slots") or []),
+        }
+        with self.lock:
+            self.pending_uri = rec
+        return self._public_pending_uri_dict(rec)
+
+    def _public_pending_uri_dict(self, rec: dict | None) -> dict | None:
+        if not isinstance(rec, dict):
+            return None
+        ttl = float(rec.get("ttl_sec") or slot_watchdog.PENDING_URI_TTL_SEC)
+        rem = int(max(0.0, ttl - (time.time() - float(rec.get("created_at") or 0.0))))
+        if rem <= 0:
+            return None
+        # Strictly NEVER expose raw `uri` / OAuth code in overview JSON
+        return {
+            "id": str(rec.get("id") or ""),
+            "uri_preview": str(rec.get("uri_preview") or "claude://[已脱敏]"),
+            "expires_in_sec": rem,
+            "recommended_slot_id": str(rec.get("recommended_slot_id") or ""),
+            "recommended_reason": str(rec.get("recommended_reason") or ""),
+            "reason": str(rec.get("reason") or ""),
+            "running_slots": list(rec.get("running_slots") or []),
+            "browser_slots": list(rec.get("browser_slots") or []),
+        }
+
+    def get_pending_uri_public(self) -> dict | None:
+        """Ingest any staged encrypted `pending-uri.enc` (immediately wiping disk file) and return masked metadata."""
+        staged = slot_watchdog.consume_pending_claude_uri(data_root=self.base_dir)
+        with self.lock:
+            if staged is not None:
+                self.pending_uri = staged
+            pub = self._public_pending_uri_dict(self.pending_uri)
+            if pub is None:
+                self.pending_uri = None
+            return pub
+
+    def pop_pending_uri(self, expected_id: str = "") -> dict | None:
+        staged = slot_watchdog.consume_pending_claude_uri(data_root=self.base_dir)
+        with self.lock:
+            if staged is not None:
+                self.pending_uri = staged
+            rec = self.pending_uri
+            if not isinstance(rec, dict):
+                return None
+            if expected_id and str(rec.get("id") or "") != expected_id:
+                return None
+            ttl = float(rec.get("ttl_sec") or slot_watchdog.PENDING_URI_TTL_SEC)
+            if (time.time() - float(rec.get("created_at") or 0.0)) > ttl:
+                self.pending_uri = None
+                return None
+            self.pending_uri = None
+            return dict(rec)
+
+    def restore_pending_uri_if_valid(self, rec: dict | None) -> None:
+        if not isinstance(rec, dict):
+            return
+        ttl = float(rec.get("ttl_sec") or slot_watchdog.PENDING_URI_TTL_SEC)
+        if (time.time() - float(rec.get("created_at") or 0.0)) < ttl:
+            with self.lock:
+                if self.pending_uri is None:
+                    self.pending_uri = rec
+
+    def dismiss_pending_uri(self, expected_id: str = "") -> bool:
+        slot_watchdog.consume_pending_claude_uri(data_root=self.base_dir)
+        with self.lock:
+            if not isinstance(self.pending_uri, dict):
+                return False
+            if expected_id and str(self.pending_uri.get("id") or "") != expected_id:
+                return False
+            self.pending_uri = None
+            return True
 
     def is_strict_mode(self) -> bool:
         return bool(config.load_prefs(self.prefs_json).get("strict_mode"))
@@ -413,7 +500,7 @@ def build_overview(state: PanelState) -> dict:
         pass
     return {
         "ok": True,
-        "version": "2.7.2",
+        "version": "2.7.3",
         "edition": "app" if config.IS_FROZEN else "lite",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
         "host_os_kind": slot_browser_fp.current_host_os_kind(),
@@ -441,6 +528,7 @@ def build_overview(state: PanelState) -> dict:
         "download_state": dl_st,
         "cli_download_state": cli_dl_st,
         "upgrade_state": upg_st,
+        "pending_uri": state.get_pending_uri_public(),
         "env_quick": env_quick,
         "slots": items,
     }
@@ -719,11 +807,15 @@ def _apply_slot_firewall(slot: dict, slots_dir: str, *, remove_only: bool = Fals
     }
 
 
-def _start_slot_desktop(state: PanelState, slot: dict) -> dict:
+def _start_slot_desktop(state: PanelState, slot: dict, *, uri_arg: str = "") -> dict:
     sid = slot["id"]
+    clean_uri = slot_watchdog.validate_claude_uri(uri_arg) if uri_arg else ""
     with state.get_slot_start_lock(sid):
         rt = slot_watchdog.is_slot_running(sid, state.slots_dir)
         if rt["running"]:
+            if clean_uri:
+                slot_watchdog.deliver_claude_uri(slot, clean_uri, state.slots_dir)
+                return {"ok": True, "delivered": True, "message": f"已精准投递登录回调到运行中的槽位「{slot['name']}」"}
             slot_watchdog.focus_slot_window(sid, state.slots_dir)
             return {"ok": True, "focused": True, "message": "桌面端已在运行，已切回前台窗口"}
 
@@ -747,9 +839,12 @@ def _start_slot_desktop(state: PanelState, slot: dict) -> dict:
         kwargs: dict = {"cwd": config.REPO_ROOT}
         if platform_util.IS_WINDOWS:
             kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        wd_args = ["--slot", sid, "--slots-json", state.slots_json, "--slots-dir", state.slots_dir]
+        if clean_uri:
+            wd_args.extend(["--uri", clean_uri])
         try:
             proc = subprocess.Popen(
-                platform_util.build_internal_cmd("slot_watchdog", ["--slot", sid, "--slots-json", state.slots_json, "--slots-dir", state.slots_dir]),
+                platform_util.build_internal_cmd("slot_watchdog", wd_args),
                 **kwargs,
             )
         except Exception:
@@ -777,9 +872,12 @@ def _rogue_hunter_loop(state: PanelState) -> None:
     """Ensure no SBClaude slot binary (Desktop, CLI, or Fingerprint Browser) runs without an active watchdog or while locked."""
     while not state.stop_bg.wait(3.0):
         try:
+            running_cnt = 0
             for slot in state.store.list_slots():
                 sid = slot["id"]
                 rt = slot_watchdog.is_slot_running(sid, state.slots_dir)
+                if rt["any_running"]:
+                    running_cnt += 1
                 if not (rt["app_pids"] or rt["cli_pids"] or rt["browser_pids"]):
                     continue
                 lk = slot_guard.get_lock_state(sid, state.slots_dir)
@@ -791,6 +889,8 @@ def _rogue_hunter_loop(state: PanelState) -> None:
                         "WARN",
                         state.slots_dir,
                     )
+            with state.lock:
+                state.last_running_slots_count = running_cnt
         except Exception:
             pass
 
@@ -1005,7 +1105,7 @@ def make_handler(state: PanelState):
                     self._send_json(200, {
                         "ok": True,
                         "app": "SBClaude",
-                        "version": "2.7.2",
+                        "version": "2.7.3",
                         "edition": "app" if config.IS_FROZEN else "lite",
                         "pid": os.getpid(),
                         "port": state.port,
@@ -1122,7 +1222,7 @@ def make_handler(state: PanelState):
                     os_tz = platform_util.get_os_timezone_and_region()
                     exit_geo = slot_guard.get_cached_geo(slot["expected_exit_ip"]) if slot else None
                     tz_cmp = platform_util.compare_os_tz_with_exit_geo(os_tz, exit_geo)
-                    uri_reg = slot_watchdog.read_claude_uri_reg() if platform_util.IS_WINDOWS else ""
+                    uri_reg = slot_watchdog.read_claude_uri_binding() or ""
                     self._send_json(200, {
                         "ok": True,
                         "platform": "windows" if platform_util.IS_WINDOWS else "macos",
@@ -1553,6 +1653,38 @@ def make_handler(state: PanelState):
                     if not slot:
                         raise ValueError("未找到槽位")
                     self._send_json(200, slot_watchdog.deliver_claude_uri(slot, str(body.get("uri") or ""), state.slots_dir))
+                    return
+
+                if path == "/api/uri/pending_dispatch":
+                    slot = state.store.get(str(body.get("slot_id") or ""))
+                    if not slot:
+                        raise ValueError("未找到目标槽位")
+                    pid_req = str(body.get("pending_id") or "").strip()
+                    auto_start = bool(body.get("auto_start"))
+                    slot_watchdog._invalidate_proc_cache()
+                    rt_now = slot_watchdog.is_slot_running(slot["id"], state.slots_dir)
+                    if (not rt_now["running"]) and (not auto_start):
+                        raise ValueError("该槽位桌面端尚未启动，请点击「过门禁启动并投递」或先启动桌面端")
+                    pending = state.pop_pending_uri(expected_id=pid_req)
+                    if not pending:
+                        raise RuntimeError("待路由的 claude:// 回调已过期或已被处理，请回到指纹浏览器重新点击登录链接")
+                    try:
+                        if rt_now["running"]:
+                            res = slot_watchdog.deliver_claude_uri(slot, pending["uri"], state.slots_dir)
+                            res["message"] = f"已定向投递登录回调到槽位「{slot['name']}」 ✅"
+                        else:
+                            res = _start_slot_desktop(state, slot, uri_arg=pending["uri"])
+                            res["message"] = f"槽位「{slot['name']}」已通过安全门禁启动并带入登录回调 ✅"
+                    except Exception:
+                        state.restore_pending_uri_if_valid(pending)
+                        raise
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/uri/pending_dismiss":
+                    pid_req = str(body.get("pending_id") or "").strip()
+                    cleared = state.dismiss_pending_uri(expected_id=pid_req)
+                    self._send_json(200, {"ok": True, "cleared": cleared})
                     return
 
                 if path == "/api/slot/open_browser":

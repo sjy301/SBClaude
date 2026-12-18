@@ -483,11 +483,21 @@ def run_deep_audit(slot: dict, all_slots: list[dict], *, slots_dir: str = config
             return exists, f"脏浏览器拦截脚本就绪 ({os.path.basename(config.BLOCKER_SCRIPT)})" if exists else "拦截脚本缺失"
 
         def _a5():
+            if platform_util.IS_MACOS:
+                cur_mac = (slot_watchdog.read_claude_uri_binding() or "").strip()
+                cur_ml = cur_mac.lower()
+                if cur_mac and ("anthropic" in cur_ml or "claudefordesktop" in cur_ml):
+                    return False, f"高危: macOS claude:// 当前指向未受保护的官方客户端 ({cur_mac})，请在网络防御中绑定 SBClaude 智能路由"
+                if "sbclaude" in cur_ml:
+                    return True, f"macOS claude:// 已绑定 SBClaude 智能路由 ({cur_mac})"
+                return True, f"macOS claude:// 路由: {cur_mac or '未指定默认应用(建议绑定 SBClaude.app 或使用保护台剪贴板定向投递)'}"
             if not platform_util.IS_WINDOWS:
-                return True, "macOS 协议回调由 .app 沙盒隔离管理"
+                return True, "当前系统由沙盒隔离管理 claude:// 回调"
             cur = slot_watchdog.read_claude_uri_reg() or ""
             cur_l = cur.lower()
-            is_sb = any(tok in cur_l for tok in ("sbclaude", "launch-desktop-silent.vbs", "--internal-slot_watchdog", "cg-claude-"))
+            is_sb = any(tok in cur_l for tok in ("sbclaude", "launch-desktop-silent.vbs", "--internal-slot_watchdog"))
+            if cur and ("cg-claude-" in cur_l) and not is_sb:
+                return False, f"警告: claude:// 被槽位裸程序抢占 ({cur[:96]})，绕过了防串号智能路由，请点击「绑定安全协议入口」"
             if cur and ("claude.exe" in cur_l) and not is_sb:
                 return False, f"高危: claude:// 指向未受保护的官方客户端 ({cur[:96]})，请点击「绑定安全协议入口」"
             return True, f"当前 claude:// 路由: {cur or '未绑定(建议在环境工具中绑定安全入口)'}"

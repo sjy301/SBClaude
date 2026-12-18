@@ -1147,6 +1147,55 @@ body:not(.scene-off) .callout.err { background: rgba(254, 242, 242, 0.78); }
   .span-4, .span-5, .span-7, .span-8 { grid-column: span 12; }
   .grid-3, .grid-4 { grid-template-columns: repeat(2, 1fr); }
 }
+.pending-uri-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: 14px;
+  background: rgba(255, 250, 235, 0.94);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
+  backdrop-filter: blur(10px);
+}
+.pending-uri-bar-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--ink-1);
+}
+.pending-slot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.pending-slot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-tint);
+  border: 1px solid var(--border);
+}
+.pending-slot-row.is-rec {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(236, 253, 245, 0.72);
+}
+.pending-slot-meta {
+  min-width: 200px;
+  flex: 1;
+}
+
 @media (max-width: 720px) {
   .main-canvas { padding: 14px 14px 40px; }
   .top-nav-inner { padding: 10px 14px; }

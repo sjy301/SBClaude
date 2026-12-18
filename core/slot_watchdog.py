@@ -15,12 +15,14 @@ import ctypes
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 if sys.version_info < (3, 10):
     _msg = f"SBClaude 需要 Python 3.10+（当前 {sys.version.split()[0]}），请从 python.org 升级后重试。"
@@ -40,12 +42,93 @@ if sys.version_info < (3, 10):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 import platform_util
+import secret_store
 import slot_browser_fp
 import slot_guard
 import slot_mihomo
 from slot_proxy import SlotProxyServer
 
+CLAUDE_URI_ROOT_REG_PATH = r"Software\Classes\claude"
 CLAUDE_URI_REG_PATH = r"Software\Classes\claude\shell\open\command"
+PENDING_URI_TTL_SEC = 180.0
+MACOS_SBCLAUDE_BUNDLE_ID = "com.sbclaude.desktop"
+
+
+def _macos_read_url_handler(scheme: str = "claude") -> str | None:
+    """Query macOS LaunchServices default handler bundle ID for a URL scheme via CoreServices ctypes."""
+    if not platform_util.IS_MACOS:
+        return None
+    try:
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cs = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cs.LSCopyDefaultHandlerForURLScheme.argtypes = [ctypes.c_void_p]
+        cs.LSCopyDefaultHandlerForURLScheme.restype = ctypes.c_void_p
+
+        kCFStringEncodingUTF8 = 0x08000100
+        cf_scheme = cf.CFStringCreateWithCString(None, scheme.encode("utf-8"), kCFStringEncodingUTF8)
+        if not cf_scheme:
+            return None
+        try:
+            cf_bid = cs.LSCopyDefaultHandlerForURLScheme(cf_scheme)
+            if not cf_bid:
+                return None
+            try:
+                buf = ctypes.create_string_buffer(512)
+                if cf.CFStringGetCString(cf_bid, buf, len(buf), kCFStringEncodingUTF8):
+                    val = buf.value.decode("utf-8", errors="ignore").strip()
+                    return val or None
+            finally:
+                cf.CFRelease(cf_bid)
+        finally:
+            cf.CFRelease(cf_scheme)
+    except Exception:
+        return None
+    return None
+
+
+def _macos_set_url_handler(scheme: str = "claude", bundle_id: str = MACOS_SBCLAUDE_BUNDLE_ID) -> tuple[bool, str]:
+    """Bind macOS per-user default handler for `claude://` via LaunchServices (only when user clicks Bind)."""
+    if not platform_util.IS_MACOS:
+        return False, "仅 macOS 支持 LaunchServices 绑定"
+    app_candidates = [
+        "/Applications/SBClaude.app",
+        os.path.expanduser("~/Applications/SBClaude.app"),
+    ]
+    if not config.IS_FROZEN and not any(os.path.isdir(p) for p in app_candidates):
+        return (
+            False,
+            "macOS 系统级 claude:// 协议接管需要已安装的 SBClaude.app（请下载 DMG 拖入“应用程序”），"
+            "或在轻量网页版中直接使用保护台内的「剪贴板一键定向投递」",
+        )
+    try:
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cs = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cs.LSSetDefaultHandlerForURLScheme.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cs.LSSetDefaultHandlerForURLScheme.restype = ctypes.c_int32
+
+        kCFStringEncodingUTF8 = 0x08000100
+        cf_scheme = cf.CFStringCreateWithCString(None, scheme.encode("utf-8"), kCFStringEncodingUTF8)
+        cf_bid = cf.CFStringCreateWithCString(None, bundle_id.encode("utf-8"), kCFStringEncodingUTF8)
+        if not cf_scheme or not cf_bid:
+            return False, "CoreFoundation 字符串初始化失败"
+        try:
+            status = int(cs.LSSetDefaultHandlerForURLScheme(cf_scheme, cf_bid))
+            if status != 0:
+                return False, f"macOS LaunchServices 绑定返回错误码 {status}"
+            return True, bundle_id
+        finally:
+            cf.CFRelease(cf_scheme)
+            cf.CFRelease(cf_bid)
+    except Exception as exc:
+        return False, f"macOS 协议绑定异常: {exc}"
 
 
 def read_claude_uri_reg() -> str | None:
@@ -60,19 +143,299 @@ def read_claude_uri_reg() -> str | None:
         return None
 
 
+def read_claude_uri_binding() -> str | None:
+    """Cross-platform reader for the current OS `claude://` protocol handler."""
+    if platform_util.IS_WINDOWS:
+        return read_claude_uri_reg()
+    if platform_util.IS_MACOS:
+        return _macos_read_url_handler("claude")
+    return None
+
+
 def bind_claude_uri_to_default_slot() -> tuple[bool, str]:
-    """Bind Windows HKCU claude:// URI handler to SBClaude's silent safe launcher."""
+    """Bind OS `claude://` URI handler to SBClaude's smart anti-cross-account router (Windows HKCU / macOS LaunchServices)."""
+    if platform_util.IS_MACOS:
+        return _macos_set_url_handler("claude", MACOS_SBCLAUDE_BUNDLE_ID)
     if not platform_util.IS_WINDOWS:
-        return False, "macOS 无需写入 Windows 注册表"
+        return False, "当前操作系统不支持自动注册 claude:// 协议"
     import winreg
     if config.IS_FROZEN:
         expected = f'"{sys.executable}" --internal-slot_watchdog --launch-default --uri "%1"'
     else:
         vbs = os.path.join(config.BUNDLE_DIR, "scripts", "windows", "Launch-Desktop-Silent.vbs")
         expected = f'wscript.exe "{vbs}" "%1"'
+    # Critical on fresh Windows machines that never installed native Claude:
+    # Windows Shell ignores `shell\open\command` unless parent key has `"URL Protocol" = ""`.
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CLAUDE_URI_ROOT_REG_PATH) as rk:
+        winreg.SetValueEx(rk, "", 0, winreg.REG_SZ, "URL:Claude Protocol")
+        winreg.SetValueEx(rk, "URL Protocol", 0, winreg.REG_SZ, "")
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CLAUDE_URI_REG_PATH) as k:
         winreg.SetValueEx(k, "", 0, winreg.REG_SZ, expected)
     return True, expected
+
+
+def validate_claude_uri(uri: str) -> str:
+    clean = str(uri or "").strip()
+    if not clean.lower().startswith("claude://") or len(clean) > 8192 or any(c in clean for c in ("\r", "\n", "\x00")):
+        raise ValueError("仅接受有效的 claude:// 官方回调链接")
+    return clean
+
+
+def mask_claude_uri(uri: str) -> str:
+    """Return a privacy-safe preview of a `claude://` callback without exposing OAuth tokens/codes."""
+    clean = str(uri or "").strip()
+    try:
+        sp = urllib.parse.urlsplit(clean)
+        base = f"{sp.scheme}://{sp.netloc}{sp.path}"
+        if sp.query:
+            params = urllib.parse.parse_qsl(sp.query, keep_blank_values=True)
+            return f"{base}?[已脱敏 {len(params)} 个认证参数]"
+        return base if base != "://" else "claude://[已脱敏]"
+    except Exception:
+        return "claude://[已脱敏]"
+
+
+def _get_foreground_window_pid() -> int:
+    """Return the PID owning the current OS foreground window (best-effort, 0 on failure)."""
+    if platform_util.IS_WINDOWS:
+        try:
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return 0
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            return int(pid.value or 0)
+        except Exception:
+            return 0
+    if platform_util.IS_MACOS:
+        try:
+            res = platform_util.run_quiet(
+                ["osascript", "-e", 'tell application "System Events" to unix id of first process whose frontmost is true'],
+                timeout=1.5,
+            )
+            txt = (res.stdout or "").strip()
+            return int(txt) if (res.returncode == 0 and txt.isdigit()) else 0
+        except Exception:
+            return 0
+    return 0
+
+
+def detect_foreground_browser_slot(all_slots: list[dict], slots_dir: str = config.SLOTS_DIR) -> str | None:
+    """Identify if the OS foreground window provably belongs to a specific slot's SBClaude isolated browser."""
+    fg_pid = _get_foreground_window_pid()
+    if fg_pid <= 0:
+        return None
+    _invalidate_proc_cache()
+    for s in all_slots:
+        sid = str(s.get("id") or "")
+        if not sid:
+            continue
+        pids = _list_slot_pids(sid, slots_dir)
+        if fg_pid in (pids.get("browser") or []):
+            return sid
+    return None
+
+
+def decide_claude_uri_route(
+    all_slots: list[dict],
+    *,
+    slots_dir: str = config.SLOTS_DIR,
+    default_slot_id: str = "",
+    fg_browser_slot: str | None = None,
+    runtime_map: dict[str, dict] | None = None,
+) -> dict:
+    """Fail-Closed anti-cross-account smart routing decision for incoming `claude://` callbacks.
+
+    Returns dict with `action` in:
+      - 'open_panel': no slots exist yet
+      - 'auto_deliver': provably unambiguous target slot whose desktop app is already running
+      - 'auto_launch': single-slot setup whose desktop app is stopped (will go through full 6-dim gate)
+      - 'intercept_pick': multi-slot ambiguity -> stage encrypted one-time URI and open 1-click picker modal
+    """
+    valid_ids = [str(s["id"]) for s in all_slots if s.get("id")]
+    if not valid_ids:
+        return {
+            "action": "open_panel",
+            "slot_id": "",
+            "recommended_slot_id": "",
+            "recommended_reason": "",
+            "reason": "尚未创建任何隔离账号槽位，请先在保护台新建槽位",
+            "running_slots": [],
+            "browser_slots": [],
+        }
+
+    rt_map: dict[str, dict] = {}
+    if runtime_map is not None:
+        rt_map = runtime_map
+    else:
+        _invalidate_proc_cache()
+        for sid in valid_ids:
+            rt_map[sid] = is_slot_running(sid, slots_dir)
+
+    running_desktop = [sid for sid in valid_ids if bool((rt_map.get(sid) or {}).get("running"))]
+    running_browsers = [sid for sid in valid_ids if bool((rt_map.get(sid) or {}).get("browser_running"))]
+    fg_sid = fg_browser_slot if (fg_browser_slot in valid_ids) else None
+
+    if len(valid_ids) == 1:
+        sole = valid_ids[0]
+        is_run = sole in running_desktop
+        return {
+            "action": "auto_deliver" if is_run else "auto_launch",
+            "slot_id": sole,
+            "recommended_slot_id": sole,
+            "recommended_reason": "单槽位环境自动精准匹配",
+            "reason": "单槽位环境，自动通过安全门禁路由",
+            "running_slots": running_desktop,
+            "browser_slots": running_browsers,
+        }
+
+    # Multi-slot setup: strict Fail-Closed anti-cross-account rules
+    if fg_sid:
+        if fg_sid in running_desktop:
+            return {
+                "action": "auto_deliver",
+                "slot_id": fg_sid,
+                "recommended_slot_id": fg_sid,
+                "recommended_reason": "前台窗口确认为该槽位的内置隔离指纹浏览器",
+                "reason": f"检测到前台活动窗口属于槽位 {fg_sid} 的内置隔离指纹浏览器且其桌面端运行中，精准直投",
+                "running_slots": running_desktop,
+                "browser_slots": running_browsers,
+            }
+        # Foreground isolated browser belongs to a stopped desktop slot -> NEVER deliver to another running slot!
+        return {
+            "action": "intercept_pick",
+            "slot_id": "",
+            "recommended_slot_id": fg_sid,
+            "recommended_reason": f"检测到回调来自「{fg_sid}」的内置隔离指纹浏览器，但该槽位桌面端尚未启动",
+            "reason": "回调来源隔离浏览器对应的槽位桌面端未启动，已拦截防串号，请确认后过门禁启动并投递",
+            "running_slots": running_desktop,
+            "browser_slots": running_browsers,
+        }
+
+    if len(running_desktop) == 1:
+        sole_run = running_desktop[0]
+        other_browsers = [b for b in running_browsers if b != sole_run]
+        if not other_browsers:
+            return {
+                "action": "auto_deliver",
+                "slot_id": sole_run,
+                "recommended_slot_id": sole_run,
+                "recommended_reason": "当前仅该槽位桌面端在运行",
+                "reason": f"多槽位环境下仅槽位 {sole_run} 桌面端运行中且无其他槽位隔离浏览器冲突，精准直投",
+                "running_slots": running_desktop,
+                "browser_slots": running_browsers,
+            }
+        # Another slot's isolated browser is running -> ambiguous, refuse to guess!
+        rec_sid = other_browsers[0] if len(other_browsers) == 1 else ""
+        rec_why = (
+            f"检测到槽位「{rec_sid}」的内置隔离指纹浏览器正在运行，但运行中桌面端为「{sole_run}」，请确认归属防串号"
+            if rec_sid
+            else "检测到多个槽位的内置隔离浏览器与桌面端交叉运行，请手动确认归属防串号"
+        )
+        return {
+            "action": "intercept_pick",
+            "slot_id": "",
+            "recommended_slot_id": rec_sid,
+            "recommended_reason": rec_why,
+            "reason": "检测到在运桌面端与其他槽位隔离浏览器交叉存在，已拦截防串号",
+            "running_slots": running_desktop,
+            "browser_slots": running_browsers,
+        }
+
+    # 0 running desktops OR >=2 running desktops without provable foreground isolated-browser match
+    rec_sid = ""
+    rec_why = ""
+    if len(running_browsers) == 1:
+        rec_sid = running_browsers[0]
+        rec_why = f"当前仅槽位「{rec_sid}」的内置隔离指纹浏览器在运行（建议核对后投递）"
+    elif default_slot_id and default_slot_id in running_desktop:
+        rec_sid = default_slot_id
+        rec_why = "当前多个槽位桌面端并行运行（已标出默认主槽位供参考，请务必核对账号防串号）"
+    return {
+        "action": "intercept_pick",
+        "slot_id": "",
+        "recommended_slot_id": rec_sid,
+        "recommended_reason": rec_why or "当前多槽位并行或均未启动桌面端，为防 OAuth 串号请手动选择目标槽位",
+        "reason": "多槽位歧义场景，Fail-Closed 拦截并交由用户一键确认目标槽位",
+        "running_slots": running_desktop,
+        "browser_slots": running_browsers,
+    }
+
+
+def pending_uri_file_path(data_root: str = config.DATA_ROOT) -> str:
+    return os.path.join(data_root, "runtime", "pending-uri.enc")
+
+
+def stage_pending_claude_uri(uri: str, decision: dict, *, data_root: str = config.DATA_ROOT) -> dict:
+    """Encrypt and atomically stage an intercepted `claude://` URI (0o600, zero plaintext on disk) for panel pickup."""
+    clean_uri = validate_claude_uri(uri)
+    now = time.time()
+    payload = {
+        "id": secrets.token_hex(8),
+        "uri": clean_uri,
+        "uri_preview": mask_claude_uri(clean_uri),
+        "created_at": now,
+        "ttl_sec": int(PENDING_URI_TTL_SEC),
+        "recommended_slot_id": str(decision.get("recommended_slot_id") or ""),
+        "recommended_reason": str(decision.get("recommended_reason") or ""),
+        "reason": str(decision.get("reason") or ""),
+        "running_slots": list(decision.get("running_slots") or []),
+        "browser_slots": list(decision.get("browser_slots") or []),
+    }
+    enc = secret_store.encrypt_secret(json.dumps(payload, ensure_ascii=False), key_hint="pending-claude-uri")
+    out_path = pending_uri_file_path(data_root)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    tmp_path = f"{out_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(enc)
+    if not platform_util.IS_WINDOWS:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+    os.replace(tmp_path, out_path)
+    meta = dict(payload)
+    meta.pop("uri", None)
+    return meta
+
+
+def consume_pending_claude_uri(*, data_root: str = config.DATA_ROOT, ttl_sec: float = PENDING_URI_TTL_SEC) -> dict | None:
+    """Read, securely zero-overwrite, and delete staged `pending-uri.enc` into RAM (rejects expired payloads)."""
+    p = pending_uri_file_path(data_root)
+    if not os.path.isfile(p):
+        return None
+    enc = ""
+    try:
+        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+            enc = f.read().strip()
+    finally:
+        try:
+            sz = os.path.getsize(p) if os.path.isfile(p) else 0
+            with open(p, "wb") as wf:
+                wf.write(b"\x00" * max(sz, 128))
+                wf.flush()
+            os.remove(p)
+        except OSError:
+            pass
+    if not enc:
+        return None
+    try:
+        raw = secret_store.decrypt_secret(enc)
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        clean_uri = validate_claude_uri(str(data.get("uri") or ""))
+        created = float(data.get("created_at") or 0.0)
+        age = time.time() - created
+        if age < -30.0 or age > float(ttl_sec):
+            return None
+        data["uri"] = clean_uri
+        data["uri_preview"] = str(data.get("uri_preview") or mask_claude_uri(clean_uri))
+        return data
+    except Exception:
+        return None
 
 
 def _restore_claude_uri_if_needed(original_val: str | None, slot_root: str, slot_id: str, slots_dir: str) -> None:
@@ -508,15 +871,15 @@ def build_desktop_args(slot: dict, slots_dir: str = config.SLOTS_DIR, extra_args
 
 
 def deliver_claude_uri(slot: dict, uri: str, slots_dir: str = config.SLOTS_DIR) -> dict:
-    clean_uri = str(uri or "").strip()
-    if not clean_uri.lower().startswith("claude://") or len(clean_uri) > 8192 or any(c in clean_uri for c in ("\r", "\n", "\x00")):
-        raise ValueError("仅接受有效的 claude:// 官方回调链接")
+    clean_uri = validate_claude_uri(uri)
+    _invalidate_proc_cache()
     if not is_slot_running(slot["id"], slots_dir)["running"]:
         raise RuntimeError("请先启动该槽位桌面端，再投递登录链接")
     paths = config.slot_paths(slot["id"], slots_dir)
     orig_reg = read_claude_uri_reg()
     env = build_slot_process_env(slot, slots_dir=slots_dir)
     if platform_util.IS_MACOS:
+        _invalidate_proc_cache()
         if not is_slot_running(slot["id"], slots_dir)["running"]:
             raise RuntimeError("该槽位桌面端已退出，拒绝冷启动裸连投递")
         app_bundle = os.path.join(paths["desktop_dir"], "Claude.app")
@@ -603,23 +966,88 @@ def build_windows_cli_cmd(slot: dict, cli_exe_path: str) -> str:
     return f'title {title} && echo [SBClaude] Slot={sid} Proxy=127.0.0.1:{port} ExitIP={exit_ip} && "{cli_exe_path}"'
 
 
-def _notify_user_and_open_panel(title: str, message: str) -> None:
-    """Visible alert + auto-open protection dashboard when a silent desktop shortcut is blocked."""
+def focus_panel_window() -> bool:
+    """Bring an already-open SBClaude native workbench window to foreground without opening duplicate browser tabs."""
+    if platform_util.IS_WINDOWS:
+        try:
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            found: list[int] = []
+
+            def _cb(hwnd, _lp):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                ln = user32.GetWindowTextLengthW(hwnd)
+                if ln <= 0 or ln > 256:
+                    return True
+                buf = ctypes.create_unicode_buffer(ln + 1)
+                user32.GetWindowTextW(hwnd, buf, ln + 1)
+                if "SBClaude" in buf.value and "工作台" in buf.value:
+                    found.append(hwnd)
+                    return False
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            if found:
+                hwnd = found[0]
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, 9)
+                user32.SetForegroundWindow(hwnd)
+                return True
+        except Exception:
+            return False
+        return False
+    if platform_util.IS_MACOS:
+        try:
+            res = platform_util.run_quiet(
+                ["osascript", "-e", 'tell application "System Events" to set frontmost of first process whose name is "SBClaude" to true'],
+                timeout=2.5,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
+    return False
+
+
+def focus_or_open_panel() -> None:
+    """Focus an existing SBClaude native window, or launch/open the workbench cleanly."""
     url = f"http://{config.PANEL_HOST}:{config.PANEL_PORT}/"
     try:
-        if not slot_guard.is_local_port_open(config.PANEL_PORT, timeout=0.4):
-            subprocess.Popen(platform_util.build_internal_cmd("panel_server"), cwd=config.REPO_ROOT)
-        else:
+        if slot_guard.is_local_port_open(config.PANEL_PORT, timeout=0.4):
+            if focus_panel_window():
+                return
             platform_util.open_app_window(url)
+            return
+        if config.IS_FROZEN:
+            kwargs: dict = {"cwd": config.DATA_ROOT}
+            if platform_util.IS_WINDOWS:
+                kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen([sys.executable], **kwargs)
+        else:
+            subprocess.Popen(platform_util.build_internal_cmd("panel_server"), cwd=config.REPO_ROOT)
     except Exception:
         pass
+
+
+def _notify_user_and_open_panel(title: str, message: str) -> None:
+    """Visible alert + auto-open protection dashboard when a silent desktop shortcut is blocked."""
+    focus_or_open_panel()
     try:
         if platform_util.IS_WINDOWS:
-            ctypes.windll.user32.MessageBoxW(None, message, title, 0x30)
+            ctypes.windll.user32.MessageBoxW(None, message, title, 0x50030)
         elif platform_util.IS_MACOS:
-            safe_msg = message.replace("\\", "\\\\").replace('"', '\\"')
-            safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
-            platform_util.run_quiet(["osascript", "-e", f'display dialog "{safe_msg}" buttons {{"好"}} default button 1 with icon caution with title "{safe_title}"'], timeout=8)
+            platform_util.run_quiet(
+                [
+                    "osascript",
+                    "-e", "on run argv",
+                    "-e", "activate",
+                    "-e", 'display dialog (item 1 of argv) buttons {"好"} default button 1 with icon caution with title (item 2 of argv)',
+                    "-e", "end run",
+                    "--", message, title,
+                ],
+                timeout=12,
+            )
     except Exception:
         pass
 
@@ -1541,17 +1969,35 @@ def main() -> int:
             else:
                 platform_util.open_app_window(url)
             return 0
-        # Prevent cross-account OAuth linkage when clicking claude:// on a multi-slot setup
-        if args.uri and args.uri.lower().startswith("claude://") and len(all_s) > 1:
-            running_slots = [s["id"] for s in all_s if is_slot_running(s["id"], args.slots_dir)["running"]]
-            if len(running_slots) == 1:
-                sid = running_slots[0]
-            else:
-                _notify_user_and_open_panel(
-                    "SBClaude 防串号拦截 (claude:// 回调)",
-                    "检测到多个账号槽位且当前未唯一运行单个桌面端，已拦截自动投递以防 OAuth 串号。\n\n请在打开的 SBClaude 保护台中选择目标槽位并粘贴/定向投递登录链接。",
-                )
+        # Smart Fail-Closed claude:// router (prevents cross-account OAuth linkage on multi-slot setups)
+        if args.uri and args.uri.lower().startswith("claude://"):
+            default_slot = store.get_default_slot()
+            default_id = default_slot["id"] if default_slot else all_s[0]["id"]
+            fg_slot = detect_foreground_browser_slot(all_s, args.slots_dir)
+            decision = decide_claude_uri_route(
+                all_s,
+                slots_dir=args.slots_dir,
+                default_slot_id=default_id,
+                fg_browser_slot=fg_slot,
+            )
+            if decision["action"] == "intercept_pick":
+                staged_ok = False
+                try:
+                    data_root_eff = os.path.dirname(os.path.abspath(args.slots_json))
+                    stage_pending_claude_uri(args.uri, decision, data_root=data_root_eff)
+                    staged_ok = True
+                except Exception:
+                    staged_ok = False
+                if staged_ok:
+                    focus_or_open_panel()
+                else:
+                    _notify_user_and_open_panel(
+                        "SBClaude 防串号拦截 (claude:// 回调)",
+                        "检测到多个账号槽位且当前无法唯一归属本次登录回调，已拦截自动投递以防 OAuth 串号。\n\n请在打开的 SBClaude 保护台中选择目标槽位并粘贴/定向投递登录链接。",
+                    )
                 return 0
+            sid = str(decision.get("slot_id") or default_id)
+            slot_guard.append_slot_log(sid, f"[SmartURI] {decision.get('reason', '自动精准路由 claude:// 回调')}", "INFO", args.slots_dir)
         else:
             default_slot = store.get_default_slot()
             sid = default_slot["id"] if default_slot else all_s[0]["id"]

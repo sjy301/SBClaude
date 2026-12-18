@@ -104,6 +104,90 @@ def _is_sbclaude_listening(host: str, port: int) -> bool:
         return False
 
 
+def _handle_incoming_claude_uri_in_app(uri: str, state: panel_server.PanelState | None) -> None:
+    """Handle macOS GURL `claude://` event directly inside the running SBClaude desktop process."""
+    try:
+        clean_uri = slot_watchdog.validate_claude_uri(uri)
+    except Exception:
+        return
+    if state is None:
+        # Panel is hosted in another process -> hand off via slot_watchdog CLI router
+        try:
+            subprocess.Popen(
+                platform_util.build_internal_cmd("slot_watchdog", ["--launch-default", "--uri", clean_uri]),
+                cwd=config.DATA_ROOT,
+            )
+        except Exception:
+            pass
+        return
+    try:
+        all_s = state.store.list_slots()
+        default_slot = state.store.get_default_slot(prefs_path=state.prefs_json)
+        default_id = default_slot["id"] if default_slot else (all_s[0]["id"] if all_s else "")
+        fg_slot = slot_watchdog.detect_foreground_browser_slot(all_s, state.slots_dir)
+        decision = slot_watchdog.decide_claude_uri_route(
+            all_s,
+            slots_dir=state.slots_dir,
+            default_slot_id=default_id,
+            fg_browser_slot=fg_slot,
+        )
+        act = decision.get("action")
+        if act == "auto_deliver":
+            target = state.store.get(str(decision.get("slot_id") or ""))
+            if target:
+                slot_watchdog.deliver_claude_uri(target, clean_uri, state.slots_dir)
+                return
+        elif act == "auto_launch":
+            target = state.store.get(str(decision.get("slot_id") or ""))
+            if target:
+                try:
+                    panel_server._start_slot_desktop(state, target, uri_arg=clean_uri)
+                    return
+                except Exception:
+                    pass
+        # Multi-slot ambiguity or gate blocked -> stage directly in RAM (zero disk touch!) and bring window to front
+        state.set_pending_uri_direct(clean_uri, decision)
+        slot_watchdog.focus_panel_window()
+    except Exception:
+        pass
+
+
+def _install_macos_gurl_handler(on_uri_cb) -> None:
+    """Register macOS NSAppleEventManager GURL handler (no-op if PyObjC unavailable)."""
+    if not platform_util.IS_MACOS:
+        return
+    try:
+        import objc  # type: ignore[import-not-found]
+        from Foundation import NSAppleEventManager, NSObject  # type: ignore[import-not-found]
+
+        kInternetEventClass = 0x4755524C  # 'GURL'
+        kAEGetURL = 0x4755524C            # 'GURL'
+        keyDirectObject = 0x2D2D2D2D      # '----'
+
+        class _SBClaudeGURLHandler(NSObject):
+            def handleGetURLEvent_withReplyEvent_(self, event, _reply):
+                try:
+                    desc = event.paramDescriptorForKeyword_(keyDirectObject)
+                    url_str = str(desc.stringValue() or "") if desc is not None else ""
+                    if url_str.lower().startswith("claude://"):
+                        threading.Thread(target=on_uri_cb, args=(url_str,), daemon=True).start()
+                except Exception:
+                    pass
+
+        handler = _SBClaudeGURLHandler.alloc().init()
+        mgr = NSAppleEventManager.sharedAppleEventManager()
+        mgr.setEventHandler_andSelector_forEventClass_andEventID_(
+            handler,
+            objc.selector(handler.handleGetURLEvent_withReplyEvent_, signature=b"v@:@@"),
+            kInternetEventClass,
+            kAEGetURL,
+        )
+        # Keep strong reference alive for process lifetime
+        globals()["_MACOS_GURL_HANDLER_REF"] = handler
+    except Exception:
+        pass
+
+
 def launch_desktop_gui() -> int:
     host, port = config.PANEL_HOST, config.PANEL_PORT
     url = f"http://{host}:{port}/"
@@ -195,6 +279,8 @@ def launch_desktop_gui() -> int:
             win.events.closing += _confirm_close_if_busy
         except Exception:
             pass
+        if platform_util.IS_MACOS:
+            _install_macos_gurl_handler(lambda u: _handle_incoming_claude_uri_in_app(u, state))
         webview.start(private_mode=False)
     except Exception:
         # Graceful fallback if OS WebView2/WKWebView runtime is unavailable: hand off cleanly to background panel + browser
@@ -237,6 +323,10 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "--internal-panel_server":
         sys.argv = [sys.argv[0], *args[1:]]
         return panel_server.main()
+    for a in args:
+        if isinstance(a, str) and a.lower().startswith("claude://"):
+            sys.argv = [sys.argv[0], "--launch-default", "--uri", a]
+            return slot_watchdog.main()
     return launch_desktop_gui()
 
 

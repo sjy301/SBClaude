@@ -809,12 +809,12 @@ rules:
                 h = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(h["ok"])
                 self.assertEqual(h["app"], "SBClaude")
-                self.assertEqual(h["version"], "2.7.2")
+                self.assertEqual(h["version"], "2.7.3")
 
                 c.request("GET", "/api/overview")
                 ov = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(ov["ok"])
-                self.assertEqual(ov["version"], "2.7.2")
+                self.assertEqual(ov["version"], "2.7.3")
                 self.assertIsInstance(ov["shortcuts_ready"], bool)
                 self.assertTrue(ov["disable_cowork"])
                 self.assertIsInstance(ov["host_tun_detected"], bool)
@@ -2556,6 +2556,210 @@ proxies:
                 revert_sh = f.read()
             self.assertIn("SUDO_USER", revert_sh)
             self.assertIn("launchctl bootout", revert_sh)
+
+    def test_v273_smart_claude_uri_routing_and_optimizations(self):
+        """Regression suite for v2.7.3: smart Fail-Closed claude:// routing, foreground isolated-browser attribution,
+        encrypted one-time pending URI handoff (zero plaintext on disk), /api/uri/pending_dispatch & dismiss,
+        fresh-Windows URL Protocol registration, A5 bare-exe guard, and macOS CFBundleURLTypes plist injection."""
+        import importlib.util
+        import plistlib
+        from unittest.mock import patch
+
+        slots_two = [
+            {"id": "slot-a", "name": "SlotA", "mode": "external", "local_port": 18301, "expected_exit_ip": "8.8.8.8", "tz": "America/Los_Angeles"},
+            {"id": "slot-b", "name": "SlotB", "mode": "external", "local_port": 18302, "expected_exit_ip": "1.1.1.1", "tz": "America/New_York"},
+        ]
+
+        # 1) Smart routing decision matrix (strict Fail-Closed anti-cross-account)
+        d_empty = slot_watchdog.decide_claude_uri_route([])
+        self.assertEqual(d_empty["action"], "open_panel")
+
+        d_single_stop = slot_watchdog.decide_claude_uri_route([slots_two[0]], runtime_map={"slot-a": {"running": False, "browser_running": False}})
+        self.assertEqual(d_single_stop["action"], "auto_launch")
+        self.assertEqual(d_single_stop["slot_id"], "slot-a")
+
+        d_single_run = slot_watchdog.decide_claude_uri_route([slots_two[0]], runtime_map={"slot-a": {"running": True, "browser_running": False}})
+        self.assertEqual(d_single_run["action"], "auto_deliver")
+        self.assertEqual(d_single_run["slot_id"], "slot-a")
+
+        # Multi-slot: sole running desktop with no conflicting isolated browser -> auto_deliver
+        d_sole = slot_watchdog.decide_claude_uri_route(
+            slots_two,
+            runtime_map={
+                "slot-a": {"running": True, "browser_running": False},
+                "slot-b": {"running": False, "browser_running": False},
+            },
+        )
+        self.assertEqual(d_sole["action"], "auto_deliver")
+        self.assertEqual(d_sole["slot_id"], "slot-a")
+
+        # Multi-slot: slot-a desktop running, BUT slot-b isolated browser running -> MUST intercept (never cross-deliver!)
+        d_cross_br = slot_watchdog.decide_claude_uri_route(
+            slots_two,
+            runtime_map={
+                "slot-a": {"running": True, "browser_running": False},
+                "slot-b": {"running": False, "browser_running": True},
+            },
+        )
+        self.assertEqual(d_cross_br["action"], "intercept_pick")
+        self.assertEqual(d_cross_br["recommended_slot_id"], "slot-b")
+
+        # Multi-slot: BOTH desktops running + exact foreground isolated browser belongs to slot-b -> auto_deliver to slot-b
+        d_fg_match = slot_watchdog.decide_claude_uri_route(
+            slots_two,
+            fg_browser_slot="slot-b",
+            runtime_map={
+                "slot-a": {"running": True, "browser_running": False},
+                "slot-b": {"running": True, "browser_running": True},
+            },
+        )
+        self.assertEqual(d_fg_match["action"], "auto_deliver")
+        self.assertEqual(d_fg_match["slot_id"], "slot-b")
+
+        # Multi-slot: foreground isolated browser is slot-b (desktop STOPPED) while slot-a desktop is running -> MUST intercept recommending slot-b
+        d_fg_stopped = slot_watchdog.decide_claude_uri_route(
+            slots_two,
+            fg_browser_slot="slot-b",
+            runtime_map={
+                "slot-a": {"running": True, "browser_running": False},
+                "slot-b": {"running": False, "browser_running": True},
+            },
+        )
+        self.assertEqual(d_fg_stopped["action"], "intercept_pick")
+        self.assertEqual(d_fg_stopped["recommended_slot_id"], "slot-b")
+
+        # Multi-slot: BOTH desktops running, NO foreground isolated browser (e.g. AdsPower/daily Chrome) -> Fail-Closed intercept!
+        d_both_ambig = slot_watchdog.decide_claude_uri_route(
+            slots_two,
+            fg_browser_slot=None,
+            default_slot_id="slot-a",
+            runtime_map={
+                "slot-a": {"running": True, "browser_running": False},
+                "slot-b": {"running": True, "browser_running": False},
+            },
+        )
+        self.assertEqual(d_both_ambig["action"], "intercept_pick")
+
+        # 2) URI preview masks OAuth parameters completely
+        raw_uri = "claude://claude.ai/login?code=supersecretcode999&state=xyzstate888"
+        masked = slot_watchdog.mask_claude_uri(raw_uri)
+        self.assertNotIn("supersecretcode999", masked)
+        self.assertNotIn("xyzstate888", masked)
+        self.assertIn("claude://claude.ai/login", masked)
+
+        # 3) Encrypted pending-uri.enc staging (zero plaintext on disk), one-time consume & wipe, and TTL expiry
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = os.path.join(tmp, "slots")
+            test_mkey = "a" * 64
+            use_kcaes_mock = not platform_util.IS_WINDOWS
+            enc_patch = (
+                patch.object(secret_store, "encrypt_secret", side_effect=lambda s, key_hint="default": secret_store._seal_with_master_key(test_mkey, s.encode("utf-8")))
+                if use_kcaes_mock else patch.object(secret_store, "encrypt_secret", wraps=secret_store.encrypt_secret)
+            )
+            dec_patch = (
+                patch.object(secret_store, "decrypt_secret", side_effect=lambda p: secret_store._open_with_master_key(test_mkey, p).decode("utf-8"))
+                if use_kcaes_mock else patch.object(secret_store, "decrypt_secret", wraps=secret_store.decrypt_secret)
+            )
+            with enc_patch, dec_patch:
+                meta = slot_watchdog.stage_pending_claude_uri(raw_uri, d_fg_stopped, data_root=tmp)
+                self.assertNotIn("uri", meta)
+                self.assertEqual(meta["recommended_slot_id"], "slot-b")
+                pfile = slot_watchdog.pending_uri_file_path(tmp)
+                self.assertTrue(os.path.isfile(pfile))
+                with open(pfile, "r", encoding="utf-8", errors="ignore") as f:
+                    raw_disk = f.read()
+                self.assertNotIn("supersecretcode999", raw_disk)
+                self.assertNotIn("claude://claude.ai/login", raw_disk)
+
+                got = slot_watchdog.consume_pending_claude_uri(data_root=tmp)
+                self.assertIsNotNone(got)
+                self.assertEqual(got["uri"], raw_uri)
+                self.assertFalse(os.path.exists(pfile))
+                self.assertIsNone(slot_watchdog.consume_pending_claude_uri(data_root=tmp))
+
+                # Expired pending URI is rejected and still wiped from disk
+                slot_watchdog.stage_pending_claude_uri(raw_uri, d_fg_stopped, data_root=tmp)
+                self.assertIsNone(slot_watchdog.consume_pending_claude_uri(data_root=tmp, ttl_sec=-1.0))
+                self.assertFalse(os.path.exists(pfile))
+
+                # 4) Panel HTTP /api/overview (masks raw URI) + /api/uri/pending_dispatch + /api/uri/pending_dismiss
+                s_json = os.path.join(tmp, "slots.json")
+                st = panel_server.PanelState(s_json, sdir, 0)
+                st.store.upsert(slot_id="slot-a", name="SlotA", mode="external", local_port=18301, expected_exit_ip="8.8.8.8")
+                st.store.upsert(slot_id="slot-b", name="SlotB", mode="external", local_port=18302, expected_exit_ip="1.1.1.1")
+                slot_watchdog.stage_pending_claude_uri(raw_uri, d_fg_stopped, data_root=tmp)
+
+                srv = panel_server._DaemonThreadingHTTPServer(("127.0.0.1", 0), panel_server.make_handler(st))
+                pport = srv.server_address[1]
+                st.port = pport
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", pport, timeout=10)
+                    hdr = {"Content-Type": "application/json", "X-SBClaude-Token": st.api_token}
+                    c.request("GET", "/api/overview")
+                    ov_raw = c.getresponse().read().decode("utf-8")
+                    self.assertNotIn("supersecretcode999", ov_raw)
+                    ov_j = json.loads(ov_raw)
+                    self.assertIsNotNone(ov_j.get("pending_uri"))
+                    pid_val = ov_j["pending_uri"]["id"]
+                    self.assertEqual(ov_j["pending_uri"]["recommended_slot_id"], "slot-b")
+                    self.assertFalse(os.path.exists(pfile))
+
+                    # Stopped slot with auto_start=False returns 400 and preserves pending_uri in RAM
+                    with patch.object(slot_watchdog, "is_slot_running", return_value={"running": False, "browser_running": False, "any_running": False}):
+                        c.request("POST", "/api/uri/pending_dispatch", body=json.dumps({"slot_id": "slot-b", "pending_id": pid_val, "auto_start": False}), headers=hdr)
+                        r_stop = c.getresponse()
+                        r_stop.read()
+                        self.assertEqual(r_stop.status, 400)
+                        self.assertIsNotNone(st.get_pending_uri_public())
+
+                    # Running slot dispatches exact raw URI and immediately wipes RAM
+                    with patch.object(slot_watchdog, "is_slot_running", return_value={"running": True, "browser_running": True, "any_running": True}), \
+                         patch.object(slot_watchdog, "deliver_claude_uri", return_value={"ok": True}) as mock_del:
+                        c.request("POST", "/api/uri/pending_dispatch", body=json.dumps({"slot_id": "slot-b", "pending_id": pid_val, "auto_start": False}), headers=hdr)
+                        r_ok = c.getresponse()
+                        d_ok = json.loads(r_ok.read().decode("utf-8"))
+                        self.assertEqual(r_ok.status, 200)
+                        self.assertTrue(d_ok["ok"])
+                        mock_del.assert_called_once()
+                        self.assertEqual(mock_del.call_args[0][1], raw_uri)
+                        self.assertIsNone(st.get_pending_uri_public())
+
+                    # Direct RAM stage + dismiss clears immediately
+                    pub2 = st.set_pending_uri_direct(raw_uri, d_both_ambig)
+                    self.assertIsNotNone(pub2)
+                    c.request("POST", "/api/uri/pending_dismiss", body=json.dumps({"pending_id": pub2["id"]}), headers=hdr)
+                    r_dis = c.getresponse()
+                    d_dis = json.loads(r_dis.read().decode("utf-8"))
+                    self.assertEqual(r_dis.status, 200)
+                    self.assertTrue(d_dis["cleared"])
+                    self.assertIsNone(st.get_pending_uri_public())
+                    c.close()
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+            # 5) Fresh Windows URL Protocol key + A5 bare cg-claude- rejection + macOS CFBundleURLTypes injection
+            with open(os.path.join(REPO_ROOT, "core", "slot_watchdog.py"), "r", encoding="utf-8") as f:
+                wd_src = f.read()
+            self.assertIn('"URL Protocol"', wd_src)
+            self.assertIn("CLAUDE_URI_ROOT_REG_PATH", wd_src)
+            with open(os.path.join(REPO_ROOT, "core", "slot_audit.py"), "r", encoding="utf-8") as f:
+                aud_src = f.read()
+            self.assertIn('("cg-claude-" in cur_l) and not is_sb', aud_src)
+
+            spec = importlib.util.spec_from_file_location("build_app_test", os.path.join(REPO_ROOT, "packaging", "build_app.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            plist_file = os.path.join(tmp, "Info.plist")
+            with open(plist_file, "wb") as f:
+                plistlib.dump({"CFBundleIdentifier": "com.sbclaude.desktop"}, f)
+            mod._inject_macos_url_scheme(plist_file)
+            mod._inject_macos_url_scheme(plist_file)  # idempotent
+            with open(plist_file, "rb") as f:
+                pl = plistlib.load(f)
+            self.assertEqual(len(pl["CFBundleURLTypes"]), 1)
+            self.assertEqual(pl["CFBundleURLTypes"][0]["CFBundleURLSchemes"], ["claude"])
 
     def test_repo_privacy_sanitization(self):
         """Assert ZERO real secrets, private keys, personal paths, or non-allowlisted public IPs exist anywhere in the repo."""
