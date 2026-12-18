@@ -16,13 +16,17 @@ REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 WORK_DIR="${DATA_ROOT:-$REPO_DIR}"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/Library/Frameworks/Python.framework/Versions/Current/bin:$PATH"
 PY_BIN=""
-for cand in "$(command -v python3 2>/dev/null || true)" /opt/homebrew/bin/python3 /usr/local/bin/python3 /Library/Frameworks/Python.framework/Versions/Current/bin/python3; do
+for cand in \
+  /opt/homebrew/bin/python3.13 /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3.11 /opt/homebrew/bin/python3.10 /opt/homebrew/bin/python3 \
+  /usr/local/bin/python3.13 /usr/local/bin/python3.12 /usr/local/bin/python3.11 /usr/local/bin/python3.10 /usr/local/bin/python3 \
+  /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
+  "$(command -v python3 2>/dev/null || true)"; do
   if [ -n "$cand" ] && [ -x "$cand" ] && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
     PY_BIN="$cand"
     break
   fi
 done
-PY_BIN="${PY_BIN:-/opt/homebrew/bin/python3}"
+PY_BIN="${PY_BIN:-python3}"
 PNG_SRC="$REPO_DIR/assets/claudeguard.png"
 APPS_DIR="$HOME/Applications"
 mkdir -p "$APPS_DIR"
@@ -46,7 +50,12 @@ make_app() {
   local app_name="$1"
   local bundle_id="$2"
   local exec_line="$3"
+  local lsui="${4:-true}"
   local app_dir="$APPS_DIR/${app_name}.app"
+  local lsui_tag="<true/>"
+  if [ "$lsui" = "false" ]; then
+    lsui_tag="<false/>"
+  fi
 
   mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
   cat > "$app_dir/Contents/Info.plist" <<EOF
@@ -61,7 +70,7 @@ make_app() {
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>launcher</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>LSUIElement</key><true/>
+  <key>LSUIElement</key>${lsui_tag}
 </dict>
 </plist>
 EOF
@@ -80,11 +89,11 @@ EOF
 }
 
 if [ -n "$APP_EXE" ] && [ -x "$APP_EXE" ]; then
-  make_app "Claude 网络保护台" "com.sbclaude.panel.app" "exec \"${APP_EXE}\""
-  make_app "Claude 桌面版 (安全防护)" "com.sbclaude.desktop.app" "exec \"${APP_EXE}\" --internal-slot_watchdog --launch-default"
+  make_app "Claude 网络保护台" "com.sbclaude.panel.app" "exec \"${APP_EXE}\"" "false"
+  make_app "Claude 桌面版 (安全防护)" "com.sbclaude.desktop.app" "exec \"${APP_EXE}\" --internal-slot_watchdog --launch-default" "true"
 else
-  make_app "Claude 网络保护台" "com.sbclaude.panel.app" "exec \"${PY_BIN}\" \"$REPO_DIR/core/panel_server.py\""
-  make_app "Claude 桌面版 (安全防护)" "com.sbclaude.desktop.app" "exec \"${PY_BIN}\" \"$REPO_DIR/core/slot_watchdog.py\" --launch-default"
+  make_app "Claude 网络保护台" "com.sbclaude.panel.app" "exec \"${PY_BIN}\" \"$REPO_DIR/core/panel_server.py\"" "true"
+  make_app "Claude 桌面版 (安全防护)" "com.sbclaude.desktop.app" "exec \"${PY_BIN}\" \"$REPO_DIR/core/slot_watchdog.py\" --launch-default" "true"
 fi
 
 echo "[OK] macOS 启动器已生成至 $APPS_DIR，可直接拖到 Dock 或桌面替身使用（全程无黑框）。"

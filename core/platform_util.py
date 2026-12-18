@@ -24,9 +24,12 @@ IANA_TO_WIN_TZ: dict[str, str] = {
     "America/Detroit": "Eastern Standard Time",
     "America/Indiana/Indianapolis": "Eastern Standard Time",
     "America/Toronto": "Eastern Standard Time",
+    "America/Halifax": "Atlantic Standard Time",
     "America/Chicago": "Central Standard Time",
     "America/Winnipeg": "Central Standard Time",
+    "America/Mexico_City": "Central Standard Time (Mexico)",
     "America/Denver": "Mountain Standard Time",
+    "America/Boise": "Mountain Standard Time",
     "America/Edmonton": "Mountain Standard Time",
     "America/Phoenix": "US Mountain Standard Time",
     "America/Los_Angeles": "Pacific Standard Time",
@@ -34,14 +37,33 @@ IANA_TO_WIN_TZ: dict[str, str] = {
     "America/Anchorage": "Alaskan Standard Time",
     "Pacific/Honolulu": "Hawaiian Standard Time",
     "Europe/London": "GMT Standard Time",
+    "Europe/Dublin": "GMT Standard Time",
+    "Europe/Lisbon": "GMT Standard Time",
     "Europe/Berlin": "W. Europe Standard Time",
-    "Europe/Paris": "Romance Standard Time",
+    "Europe/Zurich": "W. Europe Standard Time",
     "Europe/Amsterdam": "W. Europe Standard Time",
+    "Europe/Vienna": "W. Europe Standard Time",
+    "Europe/Stockholm": "W. Europe Standard Time",
+    "Europe/Rome": "W. Europe Standard Time",
+    "Europe/Paris": "Romance Standard Time",
+    "Europe/Madrid": "Romance Standard Time",
+    "Europe/Brussels": "Romance Standard Time",
+    "Europe/Warsaw": "Central European Standard Time",
+    "Europe/Prague": "Central Europe Standard Time",
     "Asia/Tokyo": "Tokyo Standard Time",
     "Asia/Singapore": "Singapore Standard Time",
     "Asia/Seoul": "Korea Standard Time",
     "Asia/Taipei": "Taipei Standard Time",
+    "Asia/Hong_Kong": "China Standard Time",
+    "Asia/Shanghai": "China Standard Time",
+    "Asia/Manila": "Singapore Standard Time",
+    "Asia/Bangkok": "SE Asia Standard Time",
+    "Asia/Jakarta": "SE Asia Standard Time",
     "Australia/Sydney": "AUS Eastern Standard Time",
+    "Australia/Melbourne": "AUS Eastern Standard Time",
+    "Australia/Brisbane": "E. Australia Standard Time",
+    "Australia/Perth": "W. Australia Standard Time",
+    "Pacific/Auckland": "New Zealand Standard Time",
 }
 
 WIN_GEOID_TO_COUNTRY: dict[str, str] = {
@@ -137,9 +159,34 @@ def kill_pid_tree(pid: int) -> bool:
         if IS_WINDOWS:
             r = run_quiet(["taskkill", "/F", "/PID", str(int(pid)), "/T"], timeout=6)
             return r.returncode == 0
-        # macOS / POSIX: terminate child group then PID
-        run_quiet(["pkill", "-TERM", "-P", str(int(pid))], timeout=4)
-        os.kill(int(pid), 9)
+        # macOS / POSIX: walk full descendant process tree (children + grandchildren) so no helper survives reparented to PID 1
+        root_pid = int(pid)
+        children_map: dict[int, list[int]] = {}
+        try:
+            ps_res = run_quiet(["ps", "-axo", "pid=,ppid="], timeout=4)
+            for ln in ps_res.stdout.splitlines():
+                parts = ln.split()
+                if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                    children_map.setdefault(int(parts[1]), []).append(int(parts[0]))
+        except Exception:
+            pass
+        tree: list[int] = []
+        queue = [root_pid]
+        seen = {root_pid}
+        while queue:
+            cur = queue.pop(0)
+            tree.append(cur)
+            for ch in children_map.get(cur, ()):
+                if ch not in seen and ch != os.getpid():
+                    seen.add(ch)
+                    queue.append(ch)
+        for target_p in reversed(tree):
+            try:
+                os.kill(target_p, 9)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                pass
         return True
     except Exception:
         return False
@@ -150,10 +197,19 @@ def get_os_timezone_and_region() -> dict:
     if IS_WINDOWS:
         try:
             tz = run_quiet(["tzutil", "/g"], timeout=5).stdout.strip()
-            geo_id = run_quiet(
-                ["powershell.exe", "-NoProfile", "-Command", "(Get-WinHomeLocation).GeoId"],
-                timeout=5,
-            ).stdout.strip()
+            geo_id = ""
+            try:
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\International\Geo", 0, winreg.KEY_READ) as k:
+                    val, _ = winreg.QueryValueEx(k, "Nation")
+                    geo_id = str(val or "").strip()
+            except OSError:
+                geo_id = ""
+            if not geo_id:
+                geo_id = run_quiet(
+                    ["powershell.exe", "-NoProfile", "-Command", "(Get-WinHomeLocation).GeoId"],
+                    timeout=5,
+                ).stdout.strip()
             country = WIN_GEOID_TO_COUNTRY.get(geo_id, "")
             return {
                 "ok": bool(tz),
@@ -407,6 +463,8 @@ def apply_os_timezone(target_tz: str) -> dict:
         if r.returncode != 0:
             raise RuntimeError(f"macOS 时区同步失败（或已取消管理员授权）: {(r.stderr or r.stdout).strip()}")
         after = get_os_timezone_and_region()
+        if after.get("tz") and after.get("tz") != resolved:
+            raise RuntimeError(f"macOS 时区同步后被系统自动还原（当前={after.get('tz')}，目标={resolved}），请先在系统设置中关闭「自动设置时区」")
         return {"ok": True, "before": before.get("tz", ""), "after": after.get("tz", ""), "resolved": resolved}
 
     raise RuntimeError("当前操作系统暂不支持一键同步系统时区")
@@ -539,6 +597,7 @@ def acquire_os_mutex(tag: str) -> tuple[bool, object | None, str]:
     mname = f"Local\\SBClaudeUpgrade_{h}"
     if IS_WINDOWS:
         k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
         k32.CreateMutexW.restype = ctypes.c_void_p
         k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
         k32.WaitForSingleObject.restype = ctypes.c_uint32
@@ -554,7 +613,9 @@ def acquire_os_mutex(tag: str) -> tuple[bool, object | None, str]:
         return False, None, f"另一个进程正在更新模板 ({mname})"
 
     import fcntl
-    lock_path = os.path.join("/tmp", f"sbclaude-upgrade-{h}.lock")
+    lock_dir = os.path.join(os.path.expanduser("~"), ".sbclaude-locks")
+    os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+    lock_path = os.path.join(lock_dir, f"sbclaude-upgrade-{h}.lock")
     fp = open(lock_path, "w", encoding="utf-8")
     try:
         fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

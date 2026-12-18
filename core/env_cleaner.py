@@ -10,6 +10,7 @@ import os
 import shutil
 import sys
 import time
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
@@ -178,6 +179,8 @@ def scan_legacy_residue(
     candidates = [
         ("旧 CLI 身份文件", os.path.join(home, ".claude.json")),
         ("旧 CLI 二进制", os.path.join(home, ".local", "bin", "claude")),
+        ("macOS 官方未保护桌面程序", "/Applications/Claude.app"),
+        ("macOS 用户目录未保护桌面程序", os.path.join(home, "Applications", "Claude.app")),
         ("macOS 桌面数据目录", os.path.join(home, "Library", "Application Support", "Claude")),
         ("macOS 桌面缓存", os.path.join(home, "Library", "Caches", "com.anthropic.claudefordesktop")),
         ("macOS ShipIt 更新缓存", os.path.join(home, "Library", "Caches", "com.anthropic.claudefordesktop.ShipIt")),
@@ -210,7 +213,7 @@ def archive_legacy_residue(
 ) -> dict:
     """Safely move legacy Claude files/dirs into cleanup-archive-<stamp>/ (NEVER permanently deletes)."""
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    archive_dir = os.path.join(archive_parent, f"cleanup-archive-{stamp}")
+    archive_dir = os.path.join(archive_parent, f"cleanup-archive-{stamp}-{uuid.uuid4().hex[:6]}")
     moved: list[dict] = []
     errors: list[str] = []
 

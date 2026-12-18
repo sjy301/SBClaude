@@ -61,8 +61,10 @@ def _dir_size_bytes(path: str, *, use_cache: bool = True) -> int:
     try:
         for root, _, files in os.walk(path):
             for fn in files:
+                fp = os.path.join(root, fn)
                 try:
-                    total += os.path.getsize(os.path.join(root, fn))
+                    if not os.path.islink(fp):
+                        total += os.path.getsize(fp)
                 except OSError:
                     pass
     except OSError:
@@ -518,11 +520,16 @@ _SAFE_ARCHIVE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 def _read_backup_version(path: str) -> str:
     if not os.path.isdir(path):
         return ""
-    for meta_fn in ("template-meta.json", "cli-template-meta.json", "slot-version.json"):
+    for meta_fn in ("template-meta.json", "cli-meta.json", "cli-template-meta.json", "slot-version.json"):
         meta = _read_json_safe(os.path.join(path, meta_fn))
         if meta and meta.get("version"):
             return str(meta["version"]).strip()
     return ""
+
+
+def _clear_size_cache() -> None:
+    with _SIZE_CACHE_LOCK:
+        _SIZE_CACHE.clear()
 
 
 def _classify_archive_entry(name: str, scope: str) -> tuple[str, str, str]:
@@ -655,6 +662,7 @@ def delete_upgrade_backups(
         deleted.append({"path": abs_p, "name": os.path.basename(abs_p), "kind": kind, "scope": scope, "size_mb": _bytes_to_mb(sz)})
         if scope != "global":
             slot_guard.append_slot_log(scope, f"[Disk] 用户已确认删除升级旧版备份 {os.path.basename(abs_p)} (释放 {_bytes_to_mb(sz)} MB)", "INFO", slots_dir)
+    _clear_size_cache()
     return {"ok": True, "deleted": deleted, "count": len(deleted), "freed_mb": _bytes_to_mb(freed_bytes)}
 
 
@@ -690,12 +698,14 @@ def restore_upgrade_backup(
         live = os.path.join(data_root, "desktop-template")
         prev = os.path.join(data_root, f"template-archive-{tag}")
         archived_cur = _swap_target(live, prev)
+        _clear_size_cache()
         return {"ok": True, "kind": kind, "scope": "global", "version": restored_ver, "restored_to": live, "archived_current": archived_cur, "needs_firewall_refresh": False}
 
     if kind == "cli_template":
         live = os.path.join(data_root, "cli-template")
         prev = os.path.join(data_root, f"cli-template-archive-{tag}")
         archived_cur = _swap_target(live, prev)
+        _clear_size_cache()
         return {"ok": True, "kind": kind, "scope": "global", "version": restored_ver, "restored_to": live, "archived_current": archived_cur, "needs_firewall_refresh": False}
 
     import slot_watchdog
@@ -706,6 +716,7 @@ def restore_upgrade_backup(
         live = paths["desktop_dir"]
         prev = os.path.join(paths["root"], f"desktop-archive-{tag}")
         archived_cur = _swap_target(live, prev)
+        _clear_size_cache()
         slot_guard.append_slot_log(scope, f"[Rollback] 已回滚桌面端至旧版备份 {os.path.basename(abs_p)} (v{restored_ver or 'unknown'})", "WARN", slots_dir)
         return {"ok": True, "kind": kind, "scope": scope, "slot_id": scope, "version": restored_ver, "restored_to": live, "archived_current": archived_cur, "needs_firewall_refresh": platform_util.IS_WINDOWS}
 
@@ -714,6 +725,7 @@ def restore_upgrade_backup(
         os.makedirs(os.path.dirname(live), exist_ok=True)
         prev = os.path.join(paths["root"], f"cli-archive-{tag}")
         archived_cur = _swap_target(live, prev)
+        _clear_size_cache()
         if not platform_util.IS_WINDOWS and os.path.isfile(live):
             os.chmod(live, 0o755)
         slot_guard.append_slot_log(scope, f"[Rollback] 已回滚 CLI 至旧版备份 {os.path.basename(abs_p)}", "WARN", slots_dir)

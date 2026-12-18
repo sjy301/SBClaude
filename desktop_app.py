@@ -157,42 +157,38 @@ def launch_desktop_gui() -> int:
                 return True
             with state.lock:
                 busy_job = bool(state.dl_state.get("running") or state.cli_dl_state.get("running") or state.upgrade_state.get("running"))
-            running_slots = []
-            try:
-                for s in state.store.list_slots():
-                    if slot_watchdog.is_slot_running(s["id"], state.slots_dir).get("any_running"):
-                        running_slots.append(s.get("name") or s["id"])
-            except Exception:
-                pass
-            if not busy_job and not running_slots:
+                running_cnt = int(getattr(state, "last_running_slots_count", 0) or 0)
+            if not busy_job and running_cnt <= 0:
                 return True
             reasons = []
             if busy_job:
                 reasons.append("客户端安全下载/升级任务仍在进行中")
-            if running_slots:
-                reasons.append(f"仍有 {len(running_slots)} 个隔离槽位运行中（关闭窗口将停止后台游离进程猎手）")
+            if running_cnt > 0:
+                reasons.append(f"仍有 {running_cnt} 个隔离槽位运行中（关闭窗口将停止后台游离进程猎手）")
             prompt = "确定退出 SBClaude 保护台？\n\n• " + "\n• ".join(reasons)
             if platform_util.IS_WINDOWS:
                 import ctypes
-                # MB_YESNO (0x04) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100) -> IDYES == 6
-                return ctypes.windll.user32.MessageBoxW(None, prompt, "确认退出 SBClaude", 0x134) == 6
+                # MB_YESNO (0x04) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100) | MB_SETFOREGROUND (0x10000) | MB_TOPMOST (0x40000)
+                return ctypes.windll.user32.MessageBoxW(None, prompt, "确认退出 SBClaude", 0x50134) == 6
             if platform_util.IS_MACOS:
                 try:
                     res = subprocess.run(
                         [
                             "osascript",
                             "-e", "on run argv",
+                            "-e", "activate",
                             "-e", 'display dialog (item 1 of argv) buttons {"取消", "仍要退出"} default button "取消" with icon caution with title "确认退出 SBClaude"',
                             "-e", "end run",
                             "--", prompt,
                         ],
                         capture_output=True,
                         text=True,
-                        timeout=30,
+                        timeout=60,
                     )
                     return res.returncode == 0 and "仍要退出" in (res.stdout or "")
                 except Exception:
-                    return True
+                    # Fail-safe: on timeout or osascript error, cancel close instead of silently killing active protection!
+                    return False
             return True
 
         try:

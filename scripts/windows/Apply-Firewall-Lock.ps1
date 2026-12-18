@@ -84,42 +84,40 @@ $otherPorts = @()
 if ($AllowedPort -gt 1) { $otherPorts += "1-$($AllowedPort - 1)" }
 if ($AllowedPort -lt 65535) { $otherPorts += "$($AllowedPort + 1)-65535" }
 
-# Atomic generation swap: create all new rules first, rollback partial rules on error, remove old rules only after success
+# Atomic generation swap: create all new rules first, rollback partial rules by unique rule Name (immune to [] wildcards) on error
 $gen = [Guid]::NewGuid().ToString('N').Substring(0, 6)
-$createdNames = New-Object System.Collections.Generic.List[string]
+$createdIds = New-Object System.Collections.Generic.List[string]
 try {
     $idx = 0
     foreach ($exe in $exes) {
         $idx++
-        $tag = "${idx}_${gen}_$([IO.Path]::GetFileNameWithoutExtension($exe))"
+        $safeBase = ([IO.Path]::GetFileNameWithoutExtension($exe) -replace '[^A-Za-z0-9._-]', '_')
+        if ($safeBase.Length -gt 64) { $safeBase = $safeBase.Substring(0, 64) }
+        $tag = "${idx}_${gen}_${safeBase}"
 
-        $n1 = "${prefix}Block_PublicIPv4_${tag}"
-        New-NetFirewallRule -DisplayName $n1 `
+        $r1 = New-NetFirewallRule -DisplayName "${prefix}Block_PublicIPv4_${tag}" `
             -Direction Outbound -Action Block -Enabled True -Profile Any `
-            -Program $exe -RemoteAddress @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255') | Out-Null
-        $createdNames.Add($n1)
+            -Program $exe -RemoteAddress @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255')
+        if ($r1 -and $r1.Name) { $createdIds.Add($r1.Name) }
 
-        $n2 = "${prefix}Block_AllIPv6_${tag}"
-        New-NetFirewallRule -DisplayName $n2 `
+        $r2 = New-NetFirewallRule -DisplayName "${prefix}Block_AllIPv6_${tag}" `
             -Direction Outbound -Action Block -Enabled True -Profile Any `
-            -Program $exe -RemoteAddress '::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff' | Out-Null
-        $createdNames.Add($n2)
+            -Program $exe -RemoteAddress '::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+        if ($r2 -and $r2.Name) { $createdIds.Add($r2.Name) }
 
-        $n3 = "${prefix}Block_LoopbackUDP_${tag}"
-        New-NetFirewallRule -DisplayName $n3 `
+        $r3 = New-NetFirewallRule -DisplayName "${prefix}Block_LoopbackUDP_${tag}" `
             -Direction Outbound -Action Block -Enabled True -Profile Any `
-            -Program $exe -Protocol UDP -RemoteAddress '127.0.0.0/8' | Out-Null
-        $createdNames.Add($n3)
+            -Program $exe -Protocol UDP -RemoteAddress '127.0.0.0/8'
+        if ($r3 -and $r3.Name) { $createdIds.Add($r3.Name) }
 
-        $n4 = "${prefix}Block_LoopbackOtherPorts_${tag}"
-        New-NetFirewallRule -DisplayName $n4 `
+        $r4 = New-NetFirewallRule -DisplayName "${prefix}Block_LoopbackOtherPorts_${tag}" `
             -Direction Outbound -Action Block -Enabled True -Profile Any `
-            -Program $exe -Protocol TCP -RemoteAddress '127.0.0.0/8' -RemotePort $otherPorts | Out-Null
-        $createdNames.Add($n4)
+            -Program $exe -Protocol TCP -RemoteAddress '127.0.0.0/8' -RemotePort $otherPorts
+        if ($r4 -and $r4.Name) { $createdIds.Add($r4.Name) }
     }
 } catch {
-    foreach ($rn in $createdNames) {
-        Get-NetFirewallRule -DisplayName $rn -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    foreach ($rid in $createdIds) {
+        Remove-NetFirewallRule -Name $rid -ErrorAction SilentlyContinue
     }
     throw
 }

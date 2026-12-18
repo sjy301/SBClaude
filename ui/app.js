@@ -245,7 +245,8 @@ async function api(url, opts = {}) {
         if (confirm("保护台安全令牌已过期（可能刚重启过保护台），是否立即重新加载页面恢复连接？")) {
           window.location.reload();
         } else {
-          STATE._reloading403 = false;
+          if (STATE.pollTimer) { clearTimeout(STATE.pollTimer); STATE.pollTimer = null; }
+          toast("已暂停自动轮询；请按 F5 或重新打开保护台窗口恢复连接", true);
         }
       }, 50);
     }
@@ -365,12 +366,19 @@ function renderProgressBlock(st, titlePrefix) {
 }
 
 async function refreshAll(silent = false) {
+  if (silent && STATE._nonSilentInFlight) return;
+  if (!silent) {
+    STATE._nonSilentInFlight = true;
+    STATE._pendingForceRefresh = true;
+  }
   const mySeq = (STATE._pollSeq = (STATE._pollSeq || 0) + 1);
   try {
     const prevDl = STATE.prevDlRunning;
     const prevCliDl = STATE.prevCliDlRunning;
     const freshData = await api("/api/overview");
     if (mySeq < (STATE._pollSeq || 0)) return;
+    const effectiveSilent = silent && !STATE._pendingForceRefresh;
+    if (!effectiveSilent) STATE._pendingForceRefresh = false;
     STATE.data = freshData;
     if (!STATE.selectedSlotId && STATE.data.slots && STATE.data.slots.length) {
       STATE.selectedSlotId = STATE.data.default_slot_id || STATE.data.slots[0].id;
@@ -381,9 +389,9 @@ async function refreshAll(silent = false) {
     STATE.prevCliDlRunning = Boolean(cliDlSt.running);
 
     updateTopChrome();
-    const skipSilentRender = silent && (isTypingInView() || STATE.view === "guide" || STATE.view === "cleanup");
+    const skipSilentRender = effectiveSilent && (isTypingInView() || STATE.view === "guide" || STATE.view === "cleanup");
     const hasActiveSlot = Boolean(activeSlot());
-    const willRenderInSupplements = silent && (
+    const willRenderInSupplements = effectiveSilent && (
       (STATE.view === "overview" && hasActiveSlot)
       || STATE.view === "routes"
       || (STATE.view === "network" && hasActiveSlot && (STATE.netSubTab === "takeover" || STATE.netSubTab === "host"))
@@ -391,7 +399,7 @@ async function refreshAll(silent = false) {
     if (!skipSilentRender && !willRenderInSupplements) {
       renderCurrentView();
     }
-    await fetchViewSupplements(silent);
+    await fetchViewSupplements(effectiveSilent);
 
     // Resume one-click auto-prepare pipeline OR auto-pop firewall confirmation right after template download finishes
     const tplReadyNow = Boolean(STATE.data && STATE.data.template && STATE.data.template.ready);
@@ -415,9 +423,11 @@ async function refreshAll(silent = false) {
         }
       }
     }
-    if (!silent) scheduleNextPoll();
+    if (!effectiveSilent) scheduleNextPoll();
   } catch (e) {
     if (!silent) toast("连接保护台失败：" + e.message, true);
+  } finally {
+    if (!silent) STATE._nonSilentInFlight = false;
   }
 }
 

@@ -440,7 +440,10 @@ def run_deep_audit(slot: dict, all_slots: list[dict], *, slots_dir: str = config
 
         def _a2():
             disable_cowork = slot_guard.is_disable_cowork_enabled()
-            cc_ok = os.path.isfile(os.path.join(paths["user_data_dir"], "claude-code"))
+            cc_ok = (
+                os.path.isfile(os.path.join(paths["user_data_dir"], "claude-code"))
+                and os.path.isfile(os.path.join(paths["user_data_dir"], "claude-code-fixed"))
+            )
             cw_ok = (not disable_cowork) or all(
                 os.path.isfile(os.path.join(paths["user_data_dir"], name))
                 for name in ("claude-code-vm", "vm_bundles", "ssh-cli-cache")

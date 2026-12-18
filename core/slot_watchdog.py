@@ -82,15 +82,15 @@ def _restore_claude_uri_if_needed(original_val: str | None, slot_root: str, slot
     if not cur:
         return
     if os.path.normcase(os.path.abspath(slot_root)) in os.path.normcase(cur):
-        import winreg
         try:
             if original_val is not None:
+                import winreg
                 with winreg.CreateKey(winreg.HKEY_CURRENT_USER, CLAUDE_URI_REG_PATH) as k:
                     winreg.SetValueEx(k, "", 0, winreg.REG_SZ, original_val)
                 slot_guard.append_slot_log(slot_id, "[ProtocolGuard] 已恢复 claude:// 协议指向防槽位抢占", "INFO", slots_dir)
             else:
                 # Fresh Windows machine had no claude:// key before Electron registered its bare unshielded .exe -> bind safely to SBClaude!
-                ensure_claude_uri_bound_to_sbclaude()
+                bind_claude_uri_to_default_slot()
                 slot_guard.append_slot_log(slot_id, "[ProtocolGuard] 检测到新机 claude:// 被槽位裸路径抢占，已自动改绑为 SBClaude 安全入口", "INFO", slots_dir)
         except OSError:
             pass
@@ -185,6 +185,13 @@ _PROC_CACHE_LOCK = threading.Lock()
 _PROC_CACHE_TS = 0.0
 _PROC_CACHE_ROWS: list[tuple[int, int, str, str]] = []
 _PROC_CACHE_TTL = 1.5
+
+
+def _invalidate_proc_cache() -> None:
+    global _PROC_CACHE_TS, _PROC_CACHE_ROWS
+    with _PROC_CACHE_LOCK:
+        _PROC_CACHE_TS = 0.0
+        _PROC_CACHE_ROWS = []
 
 
 def _get_os_proc_rows(*, force_refresh: bool = False) -> list[tuple[int, int, str, str]]:
@@ -388,11 +395,12 @@ def focus_slot_window(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> bool:
 
 def stop_slot_browser_processes(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> int:
     """Terminate ONLY this slot's isolated fingerprint browser & CDP guardian (never touches user's daily browser)."""
-    pids = _list_slot_pids(slot_id, slots_dir)
+    pids = _list_slot_pids(slot_id, slots_dir, force_refresh=True)
     killed = 0
     for pid in pids.get("fp_guardian", []) + pids.get("browser", []):
         if pid != os.getpid() and platform_util.kill_pid_tree(pid):
             killed += 1
+    _invalidate_proc_cache()
     return killed
 
 
@@ -430,7 +438,7 @@ def _clear_watchdog_state_fields(paths: dict[str, str]) -> None:
 
 
 def stop_slot_processes(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict:
-    pids = _list_slot_pids(slot_id, slots_dir)
+    pids = _list_slot_pids(slot_id, slots_dir, force_refresh=True)
     killed = 0
     for pid in pids["app"] + pids["cli"] + pids["browser"] + pids.get("fp_guardian", []):
         if pid != os.getpid() and platform_util.kill_pid_tree(pid):
@@ -450,6 +458,7 @@ def stop_slot_processes(slot_id: str, slots_dir: str = config.SLOTS_DIR) -> dict
             pass
     _wipe_slot_mihomo_runtime_config(paths)
     _clear_watchdog_state_fields(paths)
+    _invalidate_proc_cache()
     slot_guard.append_slot_log(slot_id, f"[Stop] 已停止本槽位进程 (terminated={killed})", "INFO", slots_dir)
     return {"ok": True, "terminated": killed}
 
@@ -762,9 +771,9 @@ def launch_slot_isolated_browser(
     if not browser_exe:
         raise RuntimeError("未检测到本机 Chrome / Edge / Brave 浏览器，请先安装或使用 AdsPower")
 
-    # If a stale browser instance for THIS slot is already running without our fresh CDP port, keep it isolated cleanly
+    # Always bypass the 1.5s process cache here so a rapid reset+relaunch NEVER mistakes a just-killed browser for live!
     cdp_port = slot_browser_fp.find_free_loopback_port()
-    already_running = bool(_list_slot_pids(sid, slots_dir).get("browser"))
+    already_running = bool(_list_slot_pids(sid, slots_dir, force_refresh=True).get("browser"))
     use_cdp = not already_running
 
     if use_cdp:
@@ -788,6 +797,7 @@ def launch_slot_isolated_browser(
     if platform_util.IS_WINDOWS:
         kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0)
     br_proc = subprocess.Popen(args, **kwargs)
+    _invalidate_proc_cache()
 
     cdp_attached = False
     if use_cdp:
@@ -832,6 +842,11 @@ def launch_slot_isolated_browser(
             except Exception:
                 pass
             stop_slot_browser_processes(sid, slots_dir)
+            try:
+                if os.path.isfile(paths["browser_cdp_path"]):
+                    os.remove(paths["browser_cdp_path"])
+            except OSError:
+                pass
             slot_guard.append_slot_log(sid, "[BrowserFP] CDP 隐匿注入超时，已按 Fail-Closed 关闭未伪装浏览器", "ERROR", slots_dir)
             raise RuntimeError("指纹浏览器安全 CDP 注入超时（未完成时区/WebRTC 伪装），已按 Fail-Closed 自动关闭防泄露；请关闭残留窗口后重试")
 
@@ -1267,9 +1282,16 @@ def run_slot_watchdog(
 
             def _write_wd_state(desktop_pid: int | None) -> None:
                 tmp_st = f"{paths['watchdog_state_path']}.tmp.{os.getpid()}"
-                mh_pid = mihomo_runner.proc.pid if (mihomo_runner and mihomo_runner.proc) else existing_wd_state.get("mihomo_pid")
-                mh_cport = mihomo_runner.ctrl_port if mihomo_runner else int(existing_wd_state.get("mihomo_ctrl_port") or 0)
-                mh_csec = mihomo_runner.ctrl_secret if mihomo_runner else str(existing_wd_state.get("mihomo_ctrl_secret") or "")
+                if mihomo_runner and mihomo_runner.proc:
+                    mh_pid = mihomo_runner.proc.pid
+                    mh_cport = mihomo_runner.ctrl_port
+                    mh_csec = mihomo_runner.ctrl_secret
+                elif reused_guard_proxy:
+                    mh_pid = existing_wd_state.get("mihomo_pid")
+                    mh_cport = int(existing_wd_state.get("mihomo_ctrl_port") or 0)
+                    mh_csec = str(existing_wd_state.get("mihomo_ctrl_secret") or "")
+                else:
+                    mh_pid, mh_cport, mh_csec = None, 0, ""
                 with open(tmp_st, "w", encoding="utf-8") as f:
                     json.dump(
                         {
@@ -1305,10 +1327,22 @@ def run_slot_watchdog(
                 env = build_slot_process_env(slot, slots_dir=slots_dir)
                 err_fp = open(paths["stderr_log_path"], "wb")
                 proc = subprocess.Popen(args, cwd=paths["desktop_dir"], env=env, stderr=err_fp)
+                _invalidate_proc_cache()
                 _write_wd_state(proc.pid)
             slot_guard.append_slot_log(sid, f"[Watchdog] 受保护启动完成 (port={port}, exit={slot['expected_exit_ip']})", "OK", slots_dir)
 
             shutdown_flag = threading.Event()
+            holding_desktop_lock = not guard_only
+
+            def _try_handoff_desktop_to_guard_lock() -> None:
+                nonlocal lock_fp, holding_desktop_lock
+                if not holding_desktop_lock:
+                    return
+                new_g_fp = _acquire_slot_lock(os.path.join(paths["root"], "guard.lock"))
+                if new_g_fp is not None:
+                    _release_slot_lock(lock_fp)
+                    lock_fp = new_g_fp
+                    holding_desktop_lock = False
 
             def _emergency(reason: str, lock: bool = True) -> None:
                 nonlocal emergency_triggered
@@ -1318,10 +1352,11 @@ def run_slot_watchdog(
                 emergency_triggered = True
                 if proc is not None:
                     platform_util.kill_pid_tree(proc.pid)
-                live_now = _list_slot_pids(sid, slots_dir)
+                live_now = _list_slot_pids(sid, slots_dir, force_refresh=True)
                 for cpid in live_now["app"] + live_now["cli"] + live_now["browser"] + live_now["fp_guardian"]:
                     if cpid != os.getpid():
                         platform_util.kill_pid_tree(cpid)
+                _invalidate_proc_cache()
                 if proxy_srv is not None:
                     proxy_srv.shutdown_and_sever()
                 if mihomo_runner is not None:
@@ -1371,23 +1406,26 @@ def run_slot_watchdog(
                             proc = None
                             guard_only = True
                             _write_wd_state(None)
-                            new_g_fp = _acquire_slot_lock(os.path.join(paths["root"], "guard.lock"))
-                            if new_g_fp is not None:
-                                _release_slot_lock(lock_fp)
-                                lock_fp = new_g_fp
+                            _try_handoff_desktop_to_guard_lock()
                         else:
                             proc = None
                             guard_only = True
                             _write_wd_state(None)
 
-                    if guard_only and tick > 10:
+                    if guard_only:
                         st_chk = _list_slot_pids(sid, slots_dir)
-                        if not st_chk["app"] and not st_chk["cli"] and not st_chk["browser"]:
-                            idle_ticks += 1
-                            if idle_ticks >= 10:
+                        if holding_desktop_lock and not st_chk["app"]:
+                            if reused_guard_proxy:
+                                slot_guard.append_slot_log(sid, "[Watchdog] 派生桌面进程已全部退出，交还守卫代理继续运行", "INFO", slots_dir)
                                 break
-                        else:
-                            idle_ticks = 0
+                            _try_handoff_desktop_to_guard_lock()
+                        if tick > 10:
+                            if not st_chk["app"] and not st_chk["cli"] and not st_chk["browser"]:
+                                idle_ticks += 1
+                                if idle_ticks >= 10:
+                                    break
+                            else:
+                                idle_ticks = 0
 
                     if mihomo_runner is not None and (mihomo_runner.proc is None or mihomo_runner.proc.poll() is not None):
                         _emergency("本槽位独立 Mihomo 内核意外退出")

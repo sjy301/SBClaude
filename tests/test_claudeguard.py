@@ -809,12 +809,12 @@ rules:
                 h = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(h["ok"])
                 self.assertEqual(h["app"], "SBClaude")
-                self.assertEqual(h["version"], "2.7.1")
+                self.assertEqual(h["version"], "2.7.2")
 
                 c.request("GET", "/api/overview")
                 ov = json.loads(c.getresponse().read().decode("utf-8"))
                 self.assertTrue(ov["ok"])
-                self.assertEqual(ov["version"], "2.7.1")
+                self.assertEqual(ov["version"], "2.7.2")
                 self.assertIsInstance(ov["shortcuts_ready"], bool)
                 self.assertTrue(ov["disable_cowork"])
                 self.assertIsInstance(ov["host_tun_detected"], bool)
@@ -2272,7 +2272,7 @@ proxies:
 
             old_cli_tpl = os.path.join(tmp, "cli-template-archive-20261217-100000-def456")
             os.makedirs(old_cli_tpl, exist_ok=True)
-            with open(os.path.join(old_cli_tpl, "cli-template-meta.json"), "w", encoding="utf-8") as f:
+            with open(os.path.join(old_cli_tpl, "cli-meta.json"), "w", encoding="utf-8") as f:
                 json.dump({"version": "1.0.50"}, f)
 
             old_slot_desk = os.path.join(paths["root"], "desktop-archive-20261217-100000")
@@ -2391,11 +2391,12 @@ proxies:
                 finally:
                     runner.stop()
 
-            # 10) Apply-Firewall-Lock.ps1 atomic generation swap & legacy regex guard
+            # 10) Apply-Firewall-Lock.ps1 atomic generation swap (by rule Name ID, immune to wildcard brackets) & legacy regex guard
             ps1_path = os.path.join(REPO_ROOT, "scripts", "windows", "Apply-Firewall-Lock.ps1")
             with open(ps1_path, "r", encoding="utf-8-sig") as f:
                 ps1_src = f.read()
-            self.assertIn("$createdNames", ps1_src)
+            self.assertIn("$createdIds", ps1_src)
+            self.assertIn("Remove-NetFirewallRule -Name", ps1_src)
             self.assertIn(r"\d+(_|$)", ps1_src)
             self.assertNotIn("::/0", ps1_src)
 
@@ -2431,6 +2432,130 @@ proxies:
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_v272_regressions_and_cross_platform_fixes(self):
+        """Regression suite for v2.7.2: P0 fresh-Win URI crash & /api/slot/open_folder 404, P1 proc-cache invalidation,
+        claude-code-fixed audit/diagnose, space-safe & POSIX cwd redaction, disk symlink/cache clearing, concurrency guards,
+        and cross-platform timezone/macOS launcher/revert scripts."""
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = os.path.join(tmp, "slots")
+            sid = "slot-r272"
+            slot = {"id": sid, "name": "Reg272", "mode": "external", "local_port": 18295, "expected_exit_ip": "8.8.8.8", "tz": "America/Los_Angeles"}
+            paths = config.slot_paths(sid, sdir)
+            os.makedirs(paths["desktop_dir"], exist_ok=True)
+            os.makedirs(os.path.dirname(paths["exe_path"]), exist_ok=True)
+            os.makedirs(paths["user_data_dir"], exist_ok=True)
+            with open(paths["exe_path"], "wb") as f:
+                f.write(b"MZ-test")
+
+            # 1) P0 #1: _restore_claude_uri_if_needed(None, ...) on fresh Windows must call bind_claude_uri_to_default_slot() cleanly (no NameError)
+            with patch.object(platform_util, "IS_WINDOWS", True), \
+                 patch.object(slot_watchdog, "read_claude_uri_reg", return_value=f'"{paths["exe_path"]}" "%1"'), \
+                 patch.object(slot_watchdog, "bind_claude_uri_to_default_slot", return_value=(True, "bound")) as mock_bind:
+                slot_watchdog._restore_claude_uri_if_needed(None, paths["root"], sid, sdir)
+                mock_bind.assert_called_once()
+
+            # 2) P1 #3: _invalidate_proc_cache clears cached process rows and timestamp
+            with slot_watchdog._PROC_CACHE_LOCK:
+                slot_watchdog._PROC_CACHE_TS = 999999.0
+                slot_watchdog._PROC_CACHE_ROWS = [(1, 0, "dummy", "dummy")]
+            slot_watchdog._invalidate_proc_cache()
+            self.assertEqual(slot_watchdog._PROC_CACHE_TS, 0.0)
+            self.assertEqual(slot_watchdog._PROC_CACHE_ROWS, [])
+
+            # 3) P1 #6: diagnose_slot_issues & slot_audit flag missing claude-code-fixed blocker
+            slot_guard.heal_slot_settings_env(slot, slots_dir=sdir)
+            slot_guard.ensure_claude_code_blocker_file(paths["user_data_dir"], disable_cowork=True)
+            s_json = os.path.join(tmp, "slots.json")
+            st = panel_server.PanelState(s_json, sdir, 0)
+            st.store.upsert(slot_id=sid, name="Reg272", mode="external", local_port=18295, expected_exit_ip="8.8.8.8", tz="America/Los_Angeles")
+            diag_ok = panel_server.diagnose_slot_issues(st, slot)
+            chk_ok = next(c for c in diag_ok["checks"] if c["key"] == "settings_blocker")
+            self.assertTrue(chk_ok["ok"])
+            ccf = os.path.join(paths["user_data_dir"], "claude-code-fixed")
+            os.chmod(ccf, 0o666)
+            os.remove(ccf)
+            diag_bad = panel_server.diagnose_slot_issues(st, slot)
+            chk_bad = next(c for c in diag_bad["checks"] if c["key"] == "settings_blocker")
+            self.assertFalse(chk_bad["ok"])
+            with open(os.path.join(REPO_ROOT, "core", "slot_audit.py"), "r", encoding="utf-8") as f:
+                self.assertIn('"claude-code-fixed"', f.read())
+
+            # 4) P1 #9: _redact_public_ips scrubs both Windows paths with spaces and POSIX paths in cwd=
+            red = panel_server._redact_public_ips("spawn(cwd=D:\\My Projects\\secret repo, cwd=/Users/demo/My Work/app)")
+            self.assertNotIn("My Projects", red)
+            self.assertNotIn("secret repo", red)
+            self.assertNotIn("My Work", red)
+            self.assertIn("cwd=[REDACTED_PATH]", red)
+
+            # 5) P2 #12: _dir_size_bytes cache clear + symlink non-double-count
+            sz_dir = os.path.join(tmp, "sz")
+            os.makedirs(sz_dir, exist_ok=True)
+            real_f = os.path.join(sz_dir, "payload.bin")
+            with open(real_f, "wb") as f:
+                f.write(b"a" * 4096)
+            try:
+                os.symlink(real_f, os.path.join(sz_dir, "payload-link.bin"))
+                has_sym = True
+            except OSError:
+                has_sym = False
+            sz_val = slot_account._dir_size_bytes(sz_dir, use_cache=True)
+            if has_sym:
+                self.assertEqual(sz_val, 4096)
+            self.assertTrue(len(slot_account._SIZE_CACHE) >= 1)
+            slot_account._clear_size_cache()
+            self.assertEqual(slot_account._SIZE_CACHE, {})
+
+            # 6) P0 #2 + P2 #13: /api/slot/open_folder returns 200 for slot_id (not 404) & concurrency guards reject conflicting tasks
+            srv = panel_server._DaemonThreadingHTTPServer(("127.0.0.1", 0), panel_server.make_handler(st))
+            pport = srv.server_address[1]
+            st.port = pport
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", pport, timeout=10)
+                hdr = {"Content-Type": "application/json", "X-SBClaude-Token": st.api_token}
+                with patch.object(platform_util, "open_folder_in_file_manager") as mock_open:
+                    c.request("POST", "/api/slot/open_folder", body=json.dumps({"slot_id": sid, "subdir": ""}), headers=hdr)
+                    r_of = c.getresponse()
+                    d_of = json.loads(r_of.read().decode("utf-8"))
+                    self.assertEqual(r_of.status, 200)
+                    self.assertTrue(d_of["ok"])
+                    mock_open.assert_called_once()
+
+                st.upgrade_state["running"] = True
+                c.request("POST", "/api/template/download", body=json.dumps({}), headers=hdr)
+                r_td = c.getresponse()
+                d_td = json.loads(r_td.read().decode("utf-8"))
+                self.assertEqual(r_td.status, 400)
+                self.assertFalse(d_td["ok"])
+                st.upgrade_state["running"] = False
+
+                st.dl_state["running"] = True
+                c.request("POST", "/api/disk/restore_upgrade_backup", body=json.dumps({"path": tmp}), headers=hdr)
+                r_rb = c.getresponse()
+                d_rb = json.loads(r_rb.read().decode("utf-8"))
+                self.assertEqual(r_rb.status, 400)
+                self.assertFalse(d_rb["ok"])
+                st.dl_state["running"] = False
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 7) P2 #14: Expanded IANA timezone map + macOS scripts (LSUIElement=false for panel, SUDO_USER/bootout for revert)
+            for tz_key in ("Europe/Zurich", "Europe/Dublin", "Australia/Melbourne", "Pacific/Auckland", "America/Toronto"):
+                self.assertIn(tz_key, platform_util.IANA_TO_WIN_TZ)
+            with open(os.path.join(REPO_ROOT, "scripts", "macos", "create_app_launchers.sh"), "r", encoding="utf-8") as f:
+                launcher_sh = f.read()
+            self.assertIn("python3.13", launcher_sh)
+            self.assertIn('make_app "Claude 网络保护台" "com.sbclaude.panel.app"', launcher_sh)
+            self.assertIn("<false/>", launcher_sh)
+            with open(os.path.join(REPO_ROOT, "scripts", "macos", "revert_system_changes.sh"), "r", encoding="utf-8") as f:
+                revert_sh = f.read()
+            self.assertIn("SUDO_USER", revert_sh)
+            self.assertIn("launchctl bootout", revert_sh)
 
     def test_repo_privacy_sanitization(self):
         """Assert ZERO real secrets, private keys, personal paths, or non-allowlisted public IPs exist anywhere in the repo."""

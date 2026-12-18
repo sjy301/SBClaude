@@ -83,6 +83,7 @@ class PanelState:
         self.dl_state: dict = {"running": False, "stage": "idle", "message": "", "percent": 0, "version": "", "ok": None}
         self.cli_dl_state: dict = {"running": False, "stage": "idle", "message": "", "percent": 0, "version": "", "ok": None}
         self.upgrade_state: dict = {"running": False, "stage": "idle", "message": "", "percent": 0, "ok": None}
+        self.last_running_slots_count: int = 0
         self.stop_bg = threading.Event()
 
     def is_strict_mode(self) -> bool:
@@ -325,7 +326,7 @@ def _redact_public_ips(text: str) -> str:
     s = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", s)
     s = re.sub(r"://[^/\s:@]+:[^/\s@]+@", "://[REDACTED]@", s)
     s = re.sub(r"(?i)claude://[^\s\"'<>]+", "claude://[REDACTED_URI]", s)
-    s = re.sub(r"(?i)(cwd=)[A-Z]:[\\/][^\s,)\r\n]+", r"\1[REDACTED_PATH]", s)
+    s = re.sub(r"(?i)(cwd=)(?:[A-Z]:[\\/]|/)[^,)\r\n]+", r"\1[REDACTED_PATH]", s)
     return s
 
 
@@ -393,6 +394,7 @@ def build_overview(state: PanelState) -> dict:
         dl_st = dict(state.dl_state)
         cli_dl_st = dict(state.cli_dl_state)
         upg_st = dict(state.upgrade_state)
+        state.last_running_slots_count = sum(1 for it in items if (it.get("runtime") or {}).get("any_running"))
 
     host_route_ip = platform_util.get_local_route_ip()
     upg_backup_cnt = 0
@@ -411,7 +413,7 @@ def build_overview(state: PanelState) -> dict:
         pass
     return {
         "ok": True,
-        "version": "2.7.1",
+        "version": "2.7.2",
         "edition": "app" if config.IS_FROZEN else "lite",
         "platform": "windows" if platform_util.IS_WINDOWS else ("macos" if platform_util.IS_MACOS else sys.platform),
         "host_os_kind": slot_browser_fp.current_host_os_kind(),
@@ -504,9 +506,13 @@ def diagnose_slot_issues(state: PanelState, slot: dict) -> dict:
 
     exe_ok = os.path.exists(paths["exe_path"])
     disable_cowork = state.is_disable_cowork()
-    blocker_ok = os.path.isfile(os.path.join(paths["user_data_dir"], "claude-code")) and (
-        (not disable_cowork)
-        or all(os.path.isfile(os.path.join(paths["user_data_dir"], n)) for n in ("claude-code-vm", "vm_bundles", "ssh-cli-cache"))
+    blocker_ok = (
+        os.path.isfile(os.path.join(paths["user_data_dir"], "claude-code"))
+        and os.path.isfile(os.path.join(paths["user_data_dir"], "claude-code-fixed"))
+        and (
+            (not disable_cowork)
+            or all(os.path.isfile(os.path.join(paths["user_data_dir"], n)) for n in ("claude-code-vm", "vm_bundles", "ssh-cli-cache"))
+        )
     )
     settings_ok = False
     if os.path.isfile(paths["settings_path"]):
@@ -999,7 +1005,7 @@ def make_handler(state: PanelState):
                     self._send_json(200, {
                         "ok": True,
                         "app": "SBClaude",
-                        "version": "2.7.1",
+                        "version": "2.7.2",
                         "edition": "app" if config.IS_FROZEN else "lite",
                         "pid": os.getpid(),
                         "port": state.port,
@@ -1378,43 +1384,6 @@ def make_handler(state: PanelState):
                         self._send_json(200, {"ok": True, "path": os.path.abspath(open_target)})
                         return
 
-                if path == "/api/disk/delete_upgrade_backups":
-                    del_all = bool(body.get("delete_all") or body.get("delete_all_upgrade_backups"))
-                    raw_paths = body.get("paths")
-                    if not del_all and (not isinstance(raw_paths, list) or not raw_paths):
-                        raise ValueError("请选择要删除的升级旧版备份目录")
-                    res = slot_account.delete_upgrade_backups(
-                        raw_paths if isinstance(raw_paths, list) else None,
-                        slots_dir=state.slots_dir,
-                        data_root=config.DATA_ROOT,
-                        delete_all=del_all,
-                        slots=state.store.list_slots(),
-                    )
-                    self._send_json(200, res)
-                    return
-
-                if path == "/api/disk/restore_upgrade_backup":
-                    bpath = str(body.get("path") or "").strip()
-                    if not bpath:
-                        raise ValueError("请指定要回滚的升级旧版备份路径")
-                    res = slot_account.restore_upgrade_backup(
-                        bpath,
-                        slots_dir=state.slots_dir,
-                        data_root=config.DATA_ROOT,
-                    )
-                    re_sid = str(res.get("slot_id") or "")
-                    if re_sid:
-                        state.invalidate_fw_cache(re_sid)
-                        state.invalidate_slot_gate(re_sid)
-                        if res.get("needs_firewall_refresh") and bool(body.get("apply_firewall", False)):
-                            slot_obj = state.store.get(re_sid)
-                            if slot_obj:
-                                _apply_slot_firewall(slot_obj, state.slots_dir, remove_only=False)
-                                state.invalidate_fw_cache(re_sid)
-                                res["firewall_refreshed"] = True
-                    self._send_json(200, res)
-                    return
-
                     sid = config.validate_slot_id(str(body.get("slot_id") or ""))
                     paths = config.slot_paths(sid, state.slots_dir)
                     subdir = str(body.get("subdir") or "").strip()
@@ -1432,6 +1401,49 @@ def make_handler(state: PanelState):
                     os.makedirs(target_dir, exist_ok=True)
                     platform_util.open_folder_in_file_manager(target_dir)
                     self._send_json(200, {"ok": True, "path": target_dir})
+                    return
+
+                if path == "/api/disk/delete_upgrade_backups":
+                    del_all = bool(body.get("delete_all") or body.get("delete_all_upgrade_backups"))
+                    raw_paths = body.get("paths")
+                    if not del_all and (not isinstance(raw_paths, list) or not raw_paths):
+                        raise ValueError("请选择要删除的升级旧版备份目录")
+                    res = slot_account.delete_upgrade_backups(
+                        raw_paths if isinstance(raw_paths, list) else None,
+                        slots_dir=state.slots_dir,
+                        data_root=config.DATA_ROOT,
+                        delete_all=del_all,
+                        slots=state.store.list_slots(),
+                    )
+                    self._send_json(200, res)
+                    return
+
+                if path == "/api/disk/restore_upgrade_backup":
+                    with state.lock:
+                        if state.upgrade_state.get("running") or state.dl_state.get("running") or state.cli_dl_state.get("running"):
+                            raise RuntimeError("当前有下载或升级任务正在进行中，请完成后再回滚旧版")
+                    bpath = str(body.get("path") or "").strip()
+                    if not bpath:
+                        raise ValueError("请指定要回滚的升级旧版备份路径")
+                    _, _, scope = slot_account._validate_upgrade_backup_path(bpath, state.slots_dir, config.DATA_ROOT)
+                    op_lock = state.get_slot_probe_lock(scope) if scope != "global" else state.get_slot_probe_lock("__global_tpl__")
+                    with op_lock:
+                        res = slot_account.restore_upgrade_backup(
+                            bpath,
+                            slots_dir=state.slots_dir,
+                            data_root=config.DATA_ROOT,
+                        )
+                        re_sid = str(res.get("slot_id") or "")
+                        if re_sid:
+                            state.invalidate_fw_cache(re_sid)
+                            state.invalidate_slot_gate(re_sid)
+                            if res.get("needs_firewall_refresh") and bool(body.get("apply_firewall", False)):
+                                slot_obj = state.store.get(re_sid)
+                                if slot_obj:
+                                    _apply_slot_firewall(slot_obj, state.slots_dir, remove_only=False)
+                                    state.invalidate_fw_cache(re_sid)
+                                    res["firewall_refreshed"] = True
+                    self._send_json(200, res)
                     return
 
                 if path == "/api/slot/check":
@@ -1861,8 +1873,8 @@ def make_handler(state: PanelState):
 
                 if path == "/api/template/download":
                     with state.lock:
-                        if state.dl_state.get("running"):
-                            raise RuntimeError("桌面端模板正在下载中，请稍候")
+                        if state.dl_state.get("running") or state.upgrade_state.get("running"):
+                            raise RuntimeError("桌面端模板正在下载或安全升级中，请稍候")
                     mode, up_raw, ext_port = _resolve_proxy_source(state, body)
                     with state.lock:
                         state.dl_state = {"running": True, "stage": "starting", "message": "准备下载官方桌面模板...", "percent": 1, "version": "", "ok": None}
@@ -1931,8 +1943,8 @@ def make_handler(state: PanelState):
 
                 if path == "/api/cli/download":
                     with state.lock:
-                        if state.cli_dl_state.get("running"):
-                            raise RuntimeError("CLI 模板正在下载中，请稍候")
+                        if state.cli_dl_state.get("running") or state.upgrade_state.get("running"):
+                            raise RuntimeError("CLI 模板正在下载或安全升级中，请稍候")
                     mode, up_raw, ext_port = _resolve_proxy_source(state, body)
                     with state.lock:
                         state.cli_dl_state = {"running": True, "stage": "starting", "message": "准备下载官方 Claude Code CLI...", "percent": 1, "version": "", "ok": None}
